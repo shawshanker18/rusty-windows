@@ -96,6 +96,7 @@ struct State {
     icons: HashMap<String, Vec<u8>>,
     active: Option<String>,
     hover: Option<Hit>,
+    pressed: Option<Hit>, // the mouse is down on it: its icon shrinks, as Windows' does
     pins: Option<Vec<(String, String)>>, // (key, launch target), read once from the pins file
     flashing: Vec<isize>,                // windows asking for attention (FlashWindow): their button turns orange
     gfx: Option<(ID2D1DCRenderTarget, IDWriteTextFormat, IDWriteTextFormat, IDWriteTextFormat, IDWriteTextFormat)>,
@@ -547,7 +548,11 @@ unsafe fn draw(st: &mut State, mem: HDC, rc: &RECT, dpi: f32) -> windows::core::
         if let Some(px) = st.icons.get(&a.icon) {
 
             if let Some(b) = crate::flyout::icon_bitmap(&rt, px) {
-                crate::flyout::draw_icon(&rt, &b, l + 10.0, 12.0, 24.0);
+                if st.pressed == Some(Hit::App(i)) {
+                    crate::flyout::draw_icon(&rt, &b, l + 12.0, 14.0, 20.0); // pressed: a little smaller
+                } else {
+                    crate::flyout::draw_icon(&rt, &b, l + 10.0, 12.0, 24.0);
+                }
             }
         } else {
             icon(0xE737, rect(l + 10.0, 12.0, l + 34.0, 36.0), &white);
@@ -782,13 +787,22 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 show_tip(hwnd, tip);
             }
         }
+        WM_LBUTTONDOWN => {
+            let (x, y) = dips(lp);
+            let w = width();
+            ST.with(|s| { let mut st = s.borrow_mut(); let h = hit_test(&st, w, x, y); st.pressed = h; });
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
         WM_MOUSELEAVE => {
+            ST.with(|s| s.borrow_mut().pressed = None);
             show_tip(hwnd, None);
             crate::peek::hover(None);
             ST.with(|s| s.borrow_mut().hover = None);
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
         WM_LBUTTONUP => {
+            ST.with(|s| s.borrow_mut().pressed = None);
+            let _ = InvalidateRect(Some(hwnd), None, false);
             let (x, y) = dips(lp);
             let w = width();
             let hit = ST.with(|s| hit_test(&s.borrow(), w, x, y));
