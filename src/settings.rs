@@ -3824,11 +3824,13 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                 let top_align = fmt(14.0, n, ui_font)?;
                 top_align.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
                 let mut y = r.top + ROW_H + 9.0;
+                // the label column fits the longest label (About keeps Windows' 112 px)
+                let key_w = list.iter().map(|l| l.0.chars().count()).max().map_or(112.0, |n| (n as f32 * 7.4).clamp(112.0, 330.0));
                 for (key, value, _, _) in &list {
                     let lines = 1 + value.matches('\n').count();
-                    txt(key, &top_align, rect(r.left + 58.0, y, r.left + 170.0, y + 22.0), &white);
+                    txt(key, &top_align, rect(r.left + 58.0, y, r.left + 58.0 + key_w, y + 22.0), &white);
                     for (k, part) in value.split('\n').enumerate() {
-                        txt(part, &top_align, rect(r.left + 172.0, y + 19.0 * k as f32, r.right - 20.0, y + 19.0 * k as f32 + 22.0), &dim);
+                        txt(part, &top_align, rect(r.left + 60.0 + key_w, y + 19.0 * k as f32, r.right - 20.0, y + 19.0 * k as f32 + 22.0), &dim);
                     }
                     y += 25.0 + 19.0 * (lines - 1) as f32;
                 }
