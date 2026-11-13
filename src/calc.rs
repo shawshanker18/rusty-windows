@@ -387,6 +387,7 @@ pub enum Hit {
     Tab(usize), // History / Memory
     Row(usize), // a row of the side panel's list, top one = 0
     Clear,      // the bin at the foot of the side panel: clear history / memory
+    Tool(usize), // a key or field of the Programmer / Date / converter pages (calctools::hit codes)
 }
 
 /// The bin button at the bottom-right of the side panel.
@@ -499,6 +500,9 @@ struct State {
     tab: usize,   // side panel: 0 History, 1 Memory
     on_top: bool, // keep on top
     second: bool, // Scientific: the 2nd switch
+    tool: u8,     // 0 the calculator; 1 Programmer, 2 Date calculation, 3 Length, 4 Temperature
+    tools: crate::calctools::Tools,
+    before_compact: Option<RECT>, // the window's rectangle before keep-on-top made it compact
     gfx: Option<Gfx>,
 }
 
@@ -580,7 +584,12 @@ unsafe fn draw(st: &State, g: &Gfx, w: f32, h: f32, maximized: bool) -> windows:
     let icon16 = font(icons, 16.0, n, up, mid)?;
     hot(MENU, Hit::Menu)?;
     rt.DrawText(&glyph(0xE700), &icon16, &rect(9.0, 41.0, 41.0, 73.0), &white, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
-    text(if sci { "Scientific" } else { "Standard" }, &font(disp, 20.0, sb, up, lead)?, rect(48.0, 40.0, 180.0, 72.0), &white);
+    let mode_name = if st.tool > 0 { crate::calctools::NAMES[st.tool as usize - 1] } else if sci { "Scientific" } else { "Standard" };
+    text(mode_name, &font(disp, 20.0, sb, up, lead)?, rect(48.0, 40.0, 300.0, 72.0), &white);
+    if st.tool > 0 {
+        let hover = match st.hover { Some(Hit::Tool(i)) => Some(i), _ => None };
+        return crate::calctools::draw(&st.tools, st.tool, hover, g.accent, rt, &g.dw, w, h);
+    }
     if !sci {
         hot(PIN, Hit::Pin)?;
         let pin = if st.on_top { brush(g.accent)? } else { white.clone() };
@@ -750,14 +759,44 @@ unsafe fn press(hwnd: HWND, h: Hit) {
         }),
         // the menus run their own message loop, so nothing of ours is borrowed while they are open
         Hit::Menu => {
-            let now = ST.with(|st| st.borrow().calc.sci) as usize;
-            if let Some(i) = menu(hwnd, s, MENU.left, MENU.bottom, &["Standard", "Scientific"], Some(now)) {
+            let now = ST.with(|st| { let st = st.borrow(); if st.tool > 0 { st.tool as usize + 1 } else { st.calc.sci as usize } });
+            let items = ["Standard", "Scientific", "Programmer", "Date calculation", "Length", "Temperature"];
+            if let Some(i) = menu(hwnd, s, MENU.left, MENU.bottom, &items, Some(now)) {
                 let angle = ST.with(|st| {
                     let st = &mut *st.borrow_mut();
-                    set_mode(st, i == 1);
+                    st.tool = if i >= 2 { i as u8 - 1 } else { 0 };
+                    if i >= 4 {
+                        st.tools.units = if i == 4 { [5, 2] } else { [0, 1] }; // feet -> metres, Celsius -> Fahrenheit
+                    }
+                    if i < 2 {
+                        set_mode(st, i == 1);
+                    }
                     st.calc.angle
                 });
-                save_prefs(i == 1, angle);
+                if i < 2 {
+                    save_prefs(i == 1, angle);
+                }
+            }
+        }
+        Hit::Tool(code) => {
+            let tool = ST.with(|st| st.borrow().tool);
+            match code {
+                // Programmer: pick the input base; Date: pick the field; converters: unit lists
+                100..=103 if tool == 1 => ST.with(|st| { let st = &mut *st.borrow_mut(); st.tools.prog.base = [16, 10, 8, 2][code - 100]; }),
+                100 | 101 if tool == 2 => ST.with(|st| st.borrow_mut().tools.field = code - 100),
+                100 | 101 => {
+                    let names = crate::calctools::Tools::unit_names(tool);
+                    let cur = ST.with(|st| st.borrow().tools.units[code - 100]);
+                    let y = 170.0 + (code - 100) as f32 * 110.0 + 32.0;
+                    if let Some(u) = menu(hwnd, s, 16.0, y, &names, Some(cur)) {
+                        ST.with(|st| st.borrow_mut().tools.units[code - 100] = u);
+                    }
+                }
+                c => {
+                    if let Some(k) = crate::calctools::key_of(tool, c) {
+                        ST.with(|st| st.borrow_mut().tools.key(tool, k));
+                    }
+                }
             }
         }
         Hit::Trig | Hit::Func => {
@@ -784,6 +823,15 @@ unsafe fn press(hwnd: HWND, h: Hit) {
                 st.on_top
             });
             let _ = SetWindowPos(hwnd, Some(if on { HWND_TOPMOST } else { HWND_NOTOPMOST }), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            // keep on top also shrinks to Windows' compact view, and the old size comes back after
+            if on {
+                let mut r = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut r);
+                ST.with(|st| st.borrow_mut().before_compact = Some(r));
+                let _ = SetWindowPos(hwnd, None, r.left, r.top, (330.0 * s) as i32, (520.0 * s) as i32, SWP_NOZORDER | SWP_NOACTIVATE);
+            } else if let Some(r) = ST.with(|st| st.borrow_mut().before_compact.take()) {
+                let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
         }
     }
     let _ = InvalidateRect(Some(hwnd), None, false);
@@ -800,8 +848,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     let at = |lp: LPARAM| {
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
-        let sci = ST.with(|st| st.borrow().calc.sci);
-        hit((lp.0 & 0xFFFF) as i16 as f32 / s, ((lp.0 >> 16) & 0xFFFF) as i16 as f32 / s, sci, rc.right as f32 / s, rc.bottom as f32 / s)
+        let (sci, tool) = ST.with(|st| { let st = st.borrow(); (st.calc.sci, st.tool) });
+        let (x, y, w, h) = ((lp.0 & 0xFFFF) as i16 as f32 / s, ((lp.0 >> 16) & 0xFFFF) as i16 as f32 / s, rc.right as f32 / s, rc.bottom as f32 / s);
+        if tool > 0 && y > 80.0 {
+            return crate::calctools::hit(tool, x, y, w, h).map(Hit::Tool);
+        }
+        hit(x, y, sci, w, h).filter(|h| tool == 0 || matches!(h, Hit::Min | Hit::Max | Hit::Close | Hit::Menu))
     };
     let key = |k: char| {
         ST.with(|st| st.borrow_mut().calc.key(k));
@@ -897,6 +949,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 press(hwnd, h);
             }
         }
+        WM_CHAR if ST.with(|st| st.borrow().tool) > 0 => {
+            let tool = ST.with(|st| st.borrow().tool);
+            let c = char::from_u32(wp.0 as u32).unwrap_or(' ');
+            let k = match c {
+                '\r' => '=',
+                '\u{1B}' => 'X',
+                ',' => '.',
+                c if tool == 1 && c.is_ascii_hexdigit() => c.to_ascii_lowercase(),
+                c => c,
+            };
+            ST.with(|st| st.borrow_mut().tools.key(tool, k));
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
         WM_CHAR => {
             let sci = ST.with(|st| st.borrow().calc.sci);
             let k = match (char::from_u32(wp.0 as u32).unwrap_or(' '), sci) {
@@ -986,6 +1051,9 @@ pub unsafe fn snapshot(path: &str, keys: &str) -> windows::core::Result<()> {
             'Z' => set_mode(&mut st, true),
             'V' => st.second = true,
             'K' => st.calc.history.clear(),
+            // snapshot-only: G Programmer, J Date calculation, W Length, Y Temperature; keys after go to that page
+            'G' | 'J' | 'W' | 'Y' => { st.tool = match k { 'G' => 1, 'J' => 2, 'W' => 3, _ => 4 }; if st.tool == 4 { st.tools.units = [0, 1]; } }
+            k if st.tool > 0 => st.tools.key(st.tool, k),
             k => st.calc.key(k),
         }
     }

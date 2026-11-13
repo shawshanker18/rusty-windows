@@ -6,6 +6,7 @@
 
 mod alttab;
 mod calc;
+mod calctools;
 mod claude;
 mod term;
 mod tex;

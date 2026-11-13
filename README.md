@@ -85,12 +85,14 @@ difficulty for every line are in [GOALS.md](docs/GOALS.md).
 
 **Built-in apps**
 - [x] Settings, every top-level page
-- [x] Calculator, Standard and Scientific
+- [x] Calculator: Standard, Scientific, Programmer, Date calculation, Length and Temperature converters
 - [ ] Settings sub-pages (partial), Control Panel
 - [ ] File Explorer (partial: tabs, preview, commands), Open and Save dialogs
-- [ ] Notepad (partial: no tabs or spell check)
+- [x] Notepad: tabs, session restore, find and replace, spell check with suggestions, font picker
 - [ ] Screen snip (partial: Win+Shift+S rectangle to clipboard and PNG; no editor or other modes)
-- [ ] Task Manager, Photos, Media Player, Paint, Terminal
+- [x] Task Manager (Processes grouped by app, Performance, Startup apps, Details)
+- [x] Photos viewer (zoom, pan, rotate, film strip, file info, slideshow)
+- [ ] Media Player, Paint, Terminal
 - [ ] Clock, Sound Recorder, Camera, Sticky Notes, Magnifier, On-Screen Keyboard
 - [ ] Registry Editor, Event Viewer, Services, Device Manager, Disk Management, Task Scheduler
 - [ ] Resource Monitor, Remote Desktop, Store, Windows Security dashboard, Game Bar

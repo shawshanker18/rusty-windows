@@ -58,6 +58,16 @@ pub struct Nid {
     pub state_mask: u32,
     pub version: u32,
     pub guid: Option<GUID>,
+    pub info: String,       // balloon text (NIF_INFO)
+    pub info_title: String, // balloon title
+}
+
+const NIF_INFO: u32 = 0x10;
+
+/// UTF-16 text at byte offset `o`, at most `n` units, up to the first 0.
+fn wide_at(b: &[u8], o: usize, n: usize) -> String {
+    let v: Vec<u16> = (0..n).map_while(|i| b.get(o + 2 * i..o + 2 * i + 2).map(|s| u16::from_le_bytes([s[0], s[1]]))).take_while(|&c| c != 0).collect();
+    String::from_utf16_lossy(&v)
 }
 
 /// Parse the WM_COPYDATA payload. Layout (bytes): 0 signature, 4 message, then NOTIFYICONDATA32:
@@ -94,6 +104,8 @@ pub fn parse(b: &[u8]) -> Option<(u32, Nid)> {
             state_mask: u(292)?,
             version: u(808).unwrap_or(0),
             guid,
+            info: if flags & NIF_INFO != 0 { wide_at(b, 296, 256) } else { String::new() },
+            info_title: if flags & NIF_INFO != 0 { wide_at(b, 812, 64) } else { String::new() },
         },
     ))
 }
@@ -115,6 +127,12 @@ pub fn build(msg: u32, n: &Nid) -> Vec<u8> {
     put(808, n.version);
     for (i, c) in n.tip.encode_utf16().take(127).enumerate() {
         b[32 + 2 * i..34 + 2 * i].copy_from_slice(&c.to_le_bytes());
+    }
+    for (i, c) in n.info.encode_utf16().take(255).enumerate() {
+        b[296 + 2 * i..298 + 2 * i].copy_from_slice(&c.to_le_bytes());
+    }
+    for (i, c) in n.info_title.encode_utf16().take(63).enumerate() {
+        b[812 + 2 * i..814 + 2 * i].copy_from_slice(&c.to_le_bytes());
     }
     if let Some(g) = n.guid {
         b[944..948].copy_from_slice(&g.data1.to_le_bytes());
@@ -364,6 +382,11 @@ pub unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         if cds.dwData == 1 && !cds.lpData.is_null() {
             let b = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
             if let Some((m, n)) = parse(b) {
+                // an app's balloon: as the shell, we show it as one of our notification banners
+                if !n.info.is_empty() || !n.info_title.is_empty() {
+                    let app = if n.tip.is_empty() { owner_exe(n.owner) } else { n.tip.clone() };
+                    crate::toast::show_balloon(&app, &n.info_title, &n.info);
+                }
                 let vis = apply(&mut ICONS.lock().unwrap(), m, n, icon_px, owner_exe);
                 if vis {
                     changed();
@@ -667,6 +690,9 @@ mod tests {
         assert_eq!(m, NIM_MODIFY);
         assert_eq!(p, n);
         assert!(parse(&[0u8; 400]).is_none(), "wrong signature is rejected");
+        let b = Nid { flags: NIF_INFO, info: "Backup finished".into(), info_title: "OneDrive".into(), ..Default::default() };
+        let (_, q) = parse(&build(NIM_MODIFY, &b)).unwrap();
+        assert_eq!((q.info.as_str(), q.info_title.as_str()), ("Backup finished", "OneDrive"));
     }
 
     #[test]

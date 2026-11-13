@@ -73,6 +73,18 @@ pub fn selftest(path: &str) {
     let _ = std::fs::write(path, log.join("\n"));
 }
 
+/// A tray icon's balloon (Shell_NotifyIcon with NIF_INFO), shown as a banner like any notification;
+/// do not disturb is respected.
+pub fn show_balloon(app: &str, title: &str, body: &str) {
+    if crate::notify::dnd_get() {
+        return;
+    }
+    *CUR.lock().unwrap() = Some((app.to_string(), title.to_string(), body.to_string(), String::new()));
+    unsafe {
+        let _ = PostMessageW(Some(HWND(TOAST.load(Relaxed) as *mut c_void)), WM_TOAST, WPARAM(0), LPARAM(0));
+    }
+}
+
 /// Watch for new notifications.
 pub fn watch() {
     std::thread::spawn(|| unsafe {

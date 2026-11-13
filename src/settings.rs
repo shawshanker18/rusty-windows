@@ -1316,6 +1316,77 @@ fn set_mic_ok(on: bool) { set_consent("microphone", on) }
 fn location_ok() -> bool { consent("location") }
 fn set_location_ok(on: bool) { set_consent("location", on) }
 
+// Accessibility > Text size: Windows' text scale (100-225%); apps pick it up when they next start
+reg_choice!(text_size, text_sizes, set_text_size, r"Software\Microsoft\Accessibility", "TextScaleFactor",
+    [("100%", 100), ("110%", 110), ("125%", 125), ("150%", 150), ("175%", 175), ("200%", 200), ("225%", 225)], missing = 0);
+// Accessibility > Mouse pointer: read only (Windows applies a new pointer size through a private call)
+fn pointer_size() -> String {
+    format!("{}", hkcu_u32(r"Software\Microsoft\Accessibility", "CursorSize").unwrap_or(1))
+}
+fn pointer_style() -> String {
+    match hkcu_u32(r"Software\Microsoft\Accessibility", "CursorType").unwrap_or(0) { 1 => "Black", 2 => "Inverted", 6 => "Custom", _ => "White" }.into()
+}
+// Accessibility > Contrast themes: on or off (choosing a theme stays in Windows' page)
+fn high_contrast() -> bool {
+    spi_flags(0x0042, 16) & 1 != 0 // SPI_GETHIGHCONTRAST, HCF_HIGHCONTRASTON
+}
+fn contrast_text() -> String {
+    if high_contrast() { "On".into() } else { "None".into() }
+}
+// Accessibility > Mouse: mouse keys (move the pointer with the number pad)
+fn mouse_keys() -> bool { spi_flags(0x0036, 28) & 1 != 0 } // SPI_GETMOUSEKEYS, MOUSEKEYS is 28 bytes
+fn set_mouse_keys(on: bool) { set_spi_flag(0x0036, 0x0037, 28, on) }
+// Captions: caption style in use (read only)
+fn caption_style() -> String {
+    let v = reg_str(HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\CurrentVersion\\ClosedCaptioning"), w!("CaptionStyle"));
+    if v.is_empty() { "Default".into() } else { v }
+}
+// Privacy & security > Speech: online speech recognition
+reg_switch!(online_speech, set_online_speech, r"Software\Microsoft\Speech_OneCore\Settings\OnlineSpeechPrivacy", "HasAccepted", on = 1, off = 0, missing = false);
+
+// Windows Update: pause state, active hours, other switches (machine-wide: read here, changed in Windows' page)
+const WU_UX: PCWSTR = w!("SOFTWARE\\Microsoft\\WindowsUpdate\\UX\\Settings");
+fn pause_state() -> String {
+    let until = reg_str(HKEY_LOCAL_MACHINE, WU_UX, w!("PauseUpdatesExpiryTime"));
+    match until.get(..10) {
+        Some(d) if !until.is_empty() => format!("Paused until {d}"),
+        _ => "Not paused".into(),
+    }
+}
+fn active_hours() -> String {
+    match (reg_u32(HKEY_LOCAL_MACHINE, WU_UX, w!("ActiveHoursStart")), reg_u32(HKEY_LOCAL_MACHINE, WU_UX, w!("ActiveHoursEnd"))) {
+        (Some(a), Some(b)) => format!("{a}:00 to {b}:00"),
+        _ => "Set automatically".into(),
+    }
+}
+fn other_products() -> bool { reg_u32(HKEY_LOCAL_MACHINE, WU_UX, w!("AllowMUUpdateService")).unwrap_or(0) == 1 }
+fn restart_notify() -> bool { reg_u32(HKEY_LOCAL_MACHINE, WU_UX, w!("RestartNotificationsAllowed2")).unwrap_or(0) == 1 }
+fn metered_updates() -> bool { reg_u32(HKEY_LOCAL_MACHINE, WU_UX, w!("AllowAutoWindowsUpdateDownloadOverMeteredNetwork")).unwrap_or(0) == 1 }
+
+/// Windows Update's own history, newest first: title, then "Installed on 13/11/2026" / "Failed ...".
+fn update_history() -> Vec<crate::qsx::Item> {
+    use windows::Win32::System::UpdateAgent::*;
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(session) = windows::Win32::System::Com::CoCreateInstance::<_, IUpdateSession>(&UpdateSession, None, windows::Win32::System::Com::CLSCTX_INPROC_SERVER) else { return out };
+        let Ok(searcher) = session.CreateUpdateSearcher() else { return out };
+        let n = searcher.GetTotalHistoryCount().unwrap_or(0).min(60);
+        let Ok(list) = searcher.QueryHistory(0, n) else { return out };
+        for i in 0..list.Count().unwrap_or(0) {
+            let Ok(e) = list.get_Item(i) else { continue };
+            let title = e.Title().map(|t| t.to_string()).unwrap_or_default();
+            if title.is_empty() { continue; }
+            let (y, m, d) = civil(e.Date().unwrap_or(0.0) as i64 - 25569); // OLE dates count from 1899-12-30
+            let state = match e.ResultCode().map(|r| r.0).unwrap_or(0) { 2 => "Successfully installed", 3 => "Installed with errors", 4 => "Failed to install", 5 => "Cancelled", _ => "In progress" };
+            out.push(crate::qsx::Item { key: format!("wu\t{i}"), name: title, sub: format!("{state} on {d}/{m}/{y}"), ..Default::default() });
+        }
+    }
+    out
+}
+fn copy_update(_: &str, name: &str) {
+    copy_text(name);
+}
+
 fn mono() -> bool {
     access(3)
 }
@@ -1868,6 +1939,40 @@ fn pages() -> Vec<Page> {
             r(0xE81D, "Location services", "Let apps use your location (the device-wide switch needs an administrator)", Toggle(location_ok, set_location_ok)),
             r(0xE713, "Choose which apps can use your location", "In Windows' own page", Link("ms-settings:privacy-location")),
         ]),
+        sub("Text size", "Accessibility", vec![
+            r(0xE8E9, "Text size", "Apps pick a new size up when they next start", Choice(text_size, text_sizes, set_text_size)),
+        ]),
+        sub("Mouse pointer and touch", "Accessibility", vec![
+            r(0xE7C9, "Mouse pointer style", "", Info(pointer_style)),
+            r(0xE7C9, "Size", "1 to 15", Info(pointer_size)),
+            r(0xE713, "Change the pointer's style and size", "In Windows' own page, which applies them straight away", Link("ms-settings:easeofaccess-mousepointer")),
+        ]),
+        sub("Contrast themes", "Accessibility", vec![
+            r(0xE7A1, "Contrast themes", "Left Alt + left Shift + Print Screen turns them on and off", Info(contrast_text)),
+            r(0xE713, "Choose a contrast theme", "In Windows' own page", Link("ms-settings:easeofaccess-highcontrast")),
+        ]),
+        sub("Captions", "Accessibility", vec![
+            r(0xE7F0, "Caption style", "", Info(caption_style)),
+            r(0xE713, "Edit caption styles", "In Windows' own page. Live captions: Windows logo key + Ctrl + L", Link("ms-settings:easeofaccess-closedcaptioning")),
+        ]),
+        sub("Mouse keys", "Accessibility", vec![
+            r(0xE962, "Mouse keys", "Use the number pad to move the mouse pointer", Toggle(mouse_keys, set_mouse_keys)),
+            r(0xE713, "Speed and acceleration", "In Windows' own page", Link("ms-settings:easeofaccess-mouse")),
+        ]),
+        sub("Speech privacy", "Privacy & security", vec![
+            r(0xEFA9, "Online speech recognition", "Use your voice for apps that use Microsoft's online speech recognition technology", Toggle(online_speech, set_online_speech)),
+        ]),
+        sub("Update history", "Windows Update", vec![
+            r(0, "", "", Actions(update_history, "Copy name", copy_update)),
+            r(0xE74D, "Uninstall updates", "In Windows' own page (needs an administrator)", Link("ms-settings:windowsupdate-history")),
+        ]),
+        sub("Advanced options", "Windows Update", vec![
+            r(0xE789, "Receive updates for other Microsoft products", "", State(other_products, "ms-settings:windowsupdate-options")),
+            r(0xE789, "Get me up to date", "Restart as soon as possible to finish updating", State(restart_notify, "ms-settings:windowsupdate-options")),
+            r(0xE789, "Download updates over metered connections", "", State(metered_updates, "ms-settings:windowsupdate-options")),
+            r(0xE823, "Active hours", "", Info(active_hours)),
+            r(0xE713, "Delivery Optimization, optional updates, recovery", "In Windows' own page (machine-wide settings need an administrator)", Link("ms-settings:windowsupdate-options")),
+        ]),
         sub("Visual effects", "Accessibility", vec![
             r(0xE794, "Always show scrollbars", "", Toggle(always_scrollbars, set_always_scrollbars)),
             r(0xE794, "Transparency effects", "", Toggle(transparency, set_transparency)),
@@ -1948,23 +2053,23 @@ fn pages() -> Vec<Page> {
         ]),
         top("Accessibility", 0xE776, vec![
             r(0, "Vision", "", Header),
-            r(0xE8E9, "Text size", "Text size that appears throughout Windows and your apps", Link("ms-settings:easeofaccess-display")),
+            r(0xE8E9, "Text size", "Text size that appears throughout Windows and your apps", Sub("Text size")),
             r(0xE794, "Visual effects", "Scroll bars, transparency, animations, notification timeout", Sub("Visual effects")),
-            r(0xE7C9, "Mouse pointer and touch", "Mouse pointer color, size", Link("ms-settings:easeofaccess-mousepointer")),
+            r(0xE7C9, "Mouse pointer and touch", "Mouse pointer color, size", Sub("Mouse pointer and touch")),
             r(SET | 0xE330, "Text cursor", "Appearance and thickness, text cursor indicator", Link("ms-settings:easeofaccess-cursor")),
             r(0xE8A3, "Magnifier", "Magnifier reading, zoom increment", Link("ms-settings:easeofaccess-magnifier")),
             r(0xE790, "Color filters", "Colorblindness filters, grayscale, inverted", Sub("Color filters")),
             r(0xE81E, "Screen tint", "Add a subtle color overlay to make your screen more comfortable to view", Link("ms-settings:easeofaccess-colorfilter")),
-            r(0xE7A1, "Contrast themes", "Color themes for low vision, light sensitivity", Link("ms-settings:easeofaccess-highcontrast")),
+            r(0xE7A1, "Contrast themes", "Color themes for low vision, light sensitivity", Sub("Contrast themes")),
             r(0xED4D, "Narrator", "Voice, verbosity, keyboard, braille", Sub("Narrator")),
             r(0, "Hearing", "", Header),
             r(0xE767, "Audio", "Mono audio, audio notifications", Sub("Audio")),
-            r(0xE7F0, "Captions", "Styles, live captions", Link("ms-settings:easeofaccess-closedcaptioning")),
+            r(0xE7F0, "Captions", "Styles, live captions", Sub("Captions")),
             r(0, "Interaction", "", Header),
             r(0xE720, "Speech", "Voice access, voice typing, Windows Speech Recognition", Link("ms-settings:easeofaccess-speechrecognition")),
             r(0xE765, "Keyboard", "Sticky, Filter, and Toggle keys, on-screen keyboard", Sub("Keyboard")),
             r(0xE765, "Sticky keys", "Press one key at a time for keyboard shortcuts", Toggle(sticky, set_sticky)),
-            r(0xE962, "Mouse", "Mouse keys, speed, acceleration", Link("ms-settings:easeofaccess-mouse")),
+            r(0xE962, "Mouse", "Mouse keys, speed, acceleration", Sub("Mouse keys")),
             r(0xE7B3, "Eye control", "Eye tracker, text-to-speech", Link("ms-settings:easeofaccess-eyecontrol")),
         ]),
         top("Privacy & security", 0xE72E, vec![
@@ -1973,7 +2078,7 @@ fn pages() -> Vec<Page> {
             r(0xE707, "Find my device", "Track your device if you think you've lost it", Link("ms-settings:findmydevice")),
             r(0, "Windows permissions", "", Section),
             r(0xE72E, "Recommendations & offers", "Advertising ID, personalized offers, local content, app launches, settings suggestions, productivity tools", Sub("Recommendations & offers")),
-            r(0xEFA9, "Speech", "Online speech recognition for dictation and other voice-based interactions", Link("ms-settings:privacy-speech")),
+            r(0xEFA9, "Speech", "Online speech recognition for dictation and other voice-based interactions", Sub("Speech privacy")),
             r(0xEADF, "Inking & typing personalization", "Custom dictionary, words in your dictionary", Link("ms-settings:privacy-speechtyping")),
             r(0xE9D9, "Diagnostics & feedback", "Diagnostic data, inking and typing data, feedback frequency", Link("ms-settings:privacy-feedback")),
             r(0xE773, "Search", "Search history, search apps, cloud content search, search indexing", Link("ms-settings:search")),
@@ -1989,9 +2094,9 @@ fn pages() -> Vec<Page> {
             r(0, "More options", "", Header),
             // ponytail: read-only; this switch is a machine-wide setting that needs administrator rights to change
             r(0xE789, "Get the latest updates as soon as they're available", "Be among the first to get the latest non-security updates, fixes, and improvements as they roll out.", State(early_updates, "ms-settings:windowsupdate")),
-            r(0xE769, "Pause updates", "Select the date to pause updates until.", Link("ms-settings:windowsupdate")),
-            r(0xE81C, "Update history", "", Link("ms-settings:windowsupdate-history")),
-            r(0xE9F5, "Advanced options", "Delivery optimization, optional updates, active hours, other update settings", Link("ms-settings:windowsupdate-options")),
+            r(0xE769, "Pause updates", "", Info(pause_state)),
+            r(0xE81C, "Update history", "", Sub("Update history")),
+            r(0xE9F5, "Advanced options", "Delivery optimization, optional updates, active hours, other update settings", Sub("Advanced options")),
             r(0xF1AD, "Windows Insider Program", "Get preview builds of Windows to share feedback on new features and updates", Link("ms-settings:windowsinsider")),
         ]),
     ]
@@ -3298,6 +3403,12 @@ pub unsafe fn snapshot(path: &str, page: &str) -> windows::core::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn civil_dates() {
+        assert_eq!(super::civil(0), (1970, 1, 1));
+        assert_eq!(super::civil(20405), (2025, 11, 13));
+    }
+
     use super::*;
 
     #[test]

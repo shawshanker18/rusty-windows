@@ -1147,7 +1147,12 @@ pub struct AppInfo {
     pub archived: bool,
     pub status: String, // completed / review_ready / blocked ... from the app's last summary
     pub last: u64,      // last activity, seconds
+    pub effort: String, // the effort the app ran it with ("" unknown)
+    pub mode: String,   // its permission mode ("" unknown)
 }
+
+/// Session id -> (effort, permission mode) the desktop app last used for it.
+static APP_MODES: Mutex<Option<std::collections::HashMap<String, (String, String)>>> = Mutex::new(None);
 
 /// One of the app's `local_<id>.json` session records -> (the CLI session id it belongs to, its details).
 pub fn parse_app_session(json: &str) -> Option<(String, AppInfo)> {
@@ -1163,6 +1168,8 @@ pub fn parse_app_session(json: &str) -> Option<(String, AppInfo)> {
         archived: v["isArchived"] == true,
         status: text(&v["postTurnSummary"]["status_category"]),
         last: v["lastActivityAt"].as_u64().unwrap_or(0) / 1000,
+        effort: text(&v["effort"]),
+        mode: text(&v["permissionMode"]),
     }))
 }
 
@@ -1282,6 +1289,7 @@ pub fn scan_sessions() -> Vec<SessionInfo> {
     let _ = std::fs::write(cache, sessions_to_text(&out));
     let app = app_sessions();
     *STATUS.lock().unwrap() = Some(app.iter().map(|(id, a)| (id.clone(), a.status.clone())).collect());
+    *APP_MODES.lock().unwrap() = Some(app.iter().map(|(id, a)| (id.clone(), (a.effort.clone(), a.mode.clone()))).collect());
     let (out, starred) = overlay(out, &app);
     *STARRED.lock().unwrap() = starred;
     out
@@ -1685,7 +1693,7 @@ struct Ui {
 }
 
 thread_local! {
-    static UI: RefCell<Ui> = RefCell::new(Ui { stick: true, panel: true, ..Default::default() });
+    static UI: RefCell<Ui> = RefCell::new(Ui { stick: true, panel: true, folded: saved_folded(), ..Default::default() });
 }
 
 struct Gfx {
@@ -1964,7 +1972,7 @@ unsafe fn text_layout_links(g: &Gfx, md: &str, width: f32) -> Option<(IDWriteTex
 enum Part {
     Text(IDWriteTextLayout, Vec<(u32, u32, String)>), // layout, its links
     Code(IDWriteTextLayout, String), // layout, the code itself (for its copy button)
-    Table { widths: Vec<f32>, rows: Vec<(f32, Vec<IDWriteTextLayout>)> }, // row height, its cells
+    Table { widths: Vec<f32>, rows: Vec<(f32, Vec<(IDWriteTextLayout, Vec<(u32, u32, String)>)>)> }, // row height, its cells and their links
 }
 const CELL_PAD: f32 = 12.0; // around a table cell's text
 
@@ -2028,15 +2036,15 @@ unsafe fn build(g: &Gfx, log: &[Entry], width: f32, ui: &Ui) -> Vec<(Item, f32)>
                             Seg::Table(cells) => {
                                 // lay every cell out unconstrained to learn the columns' natural widths, then fit them
                                 let ncols = cells.iter().map(Vec::len).max().unwrap_or(0);
-                                let mut rows: Vec<Vec<IDWriteTextLayout>> = Vec::new();
+                                let mut rows: Vec<Vec<(IDWriteTextLayout, Vec<(u32, u32, String)>)>> = Vec::new();
                                 let mut natural = vec![0f32; ncols];
                                 for (r, row) in cells.iter().enumerate() {
                                     let mut ls = Vec::new();
                                     for (c, cell) in row.iter().enumerate() {
                                         let src = if r == 0 { format!("**{}**", cell.replace("**", "")) } else { cell.clone() };
-                                        if let Some(l) = text_layout(g, &src, 4000.0) {
+                                        if let Some((l, links)) = text_layout_links(g, &src, 4000.0) {
                                             natural[c] = natural[c].max(metrics(&l).widthIncludingTrailingWhitespace + CELL_PAD * 2.0);
-                                            ls.push(l);
+                                            ls.push((l, links));
                                         }
                                     }
                                     rows.push(ls);
@@ -2045,7 +2053,7 @@ unsafe fn build(g: &Gfx, log: &[Entry], width: f32, ui: &Ui) -> Vec<(Item, f32)>
                                 let mut laid = Vec::new();
                                 for row in rows {
                                     let mut rh = 0f32;
-                                    for (c, l) in row.iter().enumerate() {
+                                    for (c, (l, _)) in row.iter().enumerate() {
                                         let _ = l.SetMaxWidth((widths[c] - CELL_PAD * 2.0).max(20.0));
                                         rh = rh.max(metrics(l).height);
                                     }
@@ -2703,7 +2711,18 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                                 let total: f32 = widths.iter().sum();
                                 for (r, (rh, cells)) in rows.iter().enumerate() {
                                     let mut cx = x0;
-                                    for (c, l) in cells.iter().enumerate() {
+                                    for (c, (l, cell_links)) in cells.iter().enumerate() {
+                                        // links in a cell are click zones too
+                                        for (start, len, url) in cell_links {
+                                            let mut boxes = [DWRITE_HIT_TEST_METRICS::default(); 8];
+                                            let mut n = 0u32;
+                                            if safe_link(url) && l.HitTestTextRange(*start, *len, cx + CELL_PAD, yy + 8.0, Some(&mut boxes), &mut n).is_ok() {
+                                                for m in &boxes[..(n as usize).min(8)] {
+                                                    hits.push((rect(m.left, m.top, m.left + m.width, m.top + m.height), Act::Link(links.len())));
+                                                }
+                                                links.push(url.clone());
+                                            }
+                                        }
                                         rt.DrawTextLayout(windows_numerics::Vector2 { X: cx + CELL_PAD, Y: yy + 8.0 }, l, &white, D2D1_DRAW_TEXT_OPTIONS_CLIP);
                                         cx += widths[c];
                                     }
@@ -3295,6 +3314,18 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             return LRESULT(0);
         }
     }
+    let ctrl_only = GetKeyState(VK_CONTROL.0 as i32) < 0 && GetKeyState(VK_SHIFT.0 as i32) >= 0 && GetKeyState(VK_MENU.0 as i32) >= 0;
+    if msg == WM_KEYDOWN && ctrl_only && matches!(wp.0, 0x4B | 0x4E | 0xBC) {
+        // Ctrl+K: search sessions for what is typed; Ctrl+N: new session; Ctrl+,: the Settings pane
+        let main = GetParent(hwnd).unwrap_or_default();
+        match wp.0 {
+            0x4B => click(main, Act::Search),
+            0x4E => click(main, Act::New),
+            _ => UI.with(|u| u.borrow_mut().pane = Some(Pane::Settings)),
+        }
+        let _ = InvalidateRect(Some(main), None, false);
+        return LRESULT(0);
+    }
     if msg == WM_KEYDOWN && wp.0 == 'N' as usize && GetKeyState(VK_CONTROL.0 as i32) < 0 && GetKeyState(VK_SHIFT.0 as i32) < 0 {
         new_window();
         return LRESULT(0);
@@ -3455,6 +3486,13 @@ fn new_session(folder: Option<String>) {
     });
 }
 
+fn folded_file() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("shellbits").join("claude-folded.txt")
+}
+fn saved_folded() -> std::collections::HashSet<String> {
+    std::fs::read_to_string(folded_file()).unwrap_or_default().lines().filter(|l| !l.is_empty()).map(String::from).collect()
+}
+
 unsafe fn click(hwnd: HWND, act: Act) {
     match act {
         Act::New => {
@@ -3475,9 +3513,19 @@ unsafe fn click(hwnd: HWND, act: Act) {
             stop_proc();
             *LOG.lock().unwrap() = load_history(&info);
             *LIVE.lock().unwrap() = None;
+            // the effort and permission mode the app last used for this session come with it
+            let modes = APP_MODES.lock().unwrap().as_ref().and_then(|m| m.get(&info.id).cloned());
             set_settings(|s| {
                 s.folder = info.cwd.clone();
                 s.session = Some(info.id.clone());
+                if let Some((effort, mode)) = &modes {
+                    if matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max") {
+                        s.effort = effort.clone();
+                    }
+                    if matches!(mode.as_str(), "default" | "acceptEdits" | "plan" | "bypassPermissions" | "auto" | "dontAsk") {
+                        s.mode = mode.clone();
+                    }
+                }
             });
             UI.with(|u| {
                 let mut u = u.borrow_mut();
@@ -3636,6 +3684,10 @@ unsafe fn click(hwnd: HWND, act: Act) {
                 if !u.folded.remove(&name) {
                     u.folded.insert(name);
                 }
+                // kept for next time, one group name per line
+                let mut names: Vec<&String> = u.folded.iter().collect();
+                names.sort();
+                let _ = std::fs::write(folded_file(), names.into_iter().cloned().collect::<Vec<_>>().join("\n"));
             }
         }),
         Act::Link(i) => {

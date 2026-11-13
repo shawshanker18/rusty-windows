@@ -72,7 +72,7 @@ struct Ui {
     editing: bool,           // address box is in typing mode
     searching: bool,         // search box has focus
     renaming: Option<usize>, // row being renamed in place
-    view: u8,                // 0 details, 1 large icons, 2 list. ponytail: not remembered between runs
+    view: u8,                // 0 details, 1 large icons, 2 list (remembered in files-view.txt)
     big: HashMap<String, (u32, u32, Vec<u8>)>, // 48px icons and picture thumbnails for the icons view
     no_preview: bool,        // preview pane closed. ponytail: starts open, not saved; persist when someone asks
     thumb: Option<(String, u32, u32, Vec<u8>)>, // preview of the selected file: path, width, height, pixels
@@ -93,7 +93,7 @@ struct Ui {
 }
 
 thread_local! {
-    static UI: RefCell<Ui> = RefCell::new(Ui { sort: (0, true), ..Default::default() });
+    static UI: RefCell<Ui> = RefCell::new(Ui { sort: (0, true), view: saved_view(), ..Default::default() });
 }
 
 // ======================= data =======================
@@ -151,6 +151,42 @@ unsafe fn recent_files(max: usize) -> Vec<(String, String, u64, u64)> {
 /// Where item `i` of `n` sits in the list area before scrolling, as (x, y, width, height) from the
 /// list's top-left corner, and how tall the whole list is. `view`: 0 details, 1 large icons, 2 list.
 // ponytail: the list view fills rows left to right and scrolls down; Windows' fills columns and scrolls sideways
+fn view_file() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("shellbits").join("files-view.txt")
+}
+fn saved_view() -> u8 {
+    std::fs::read_to_string(view_file()).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0).min(2)
+}
+fn save_view(v: u8) {
+    let _ = std::fs::create_dir_all(view_file().parent().unwrap());
+    let _ = std::fs::write(view_file(), v.to_string());
+}
+
+// ---- thumbnails made off the window's thread ----
+/// Pictures and icons waiting to be made, and the ones that are done (key -> pixels).
+static THUMB_QUEUE: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+static THUMB_DONE: std::sync::Mutex<Vec<(String, (u32, u32, Vec<u8>))>> = std::sync::Mutex::new(Vec::new());
+static THUMB_WORKER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Ask for a 48px image of `path` under `key`; one worker thread makes them in order and repaints.
+fn want_thumb(key: String, path: String) {
+    THUMB_QUEUE.lock().unwrap().push((key, path));
+    if THUMB_WORKER.swap(true, Relaxed) {
+        return;
+    }
+    std::thread::spawn(|| unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        loop {
+            let next = THUMB_QUEUE.lock().unwrap().pop(); // newest first: what is on screen now
+            let Some((key, path)) = next else { break };
+            let im = image(&path, 48, SIIGBF_RESIZETOFIT).unwrap_or((0, 0, Vec::new()));
+            THUMB_DONE.lock().unwrap().push((key, im));
+            let _ = PostMessageW(Some(HWND(WIN.load(Relaxed) as *mut c_void)), WM_APP + 78, WPARAM(0), LPARAM(0));
+        }
+        THUMB_WORKER.store(false, Relaxed);
+    });
+}
+
 pub fn cell(view: u8, i: usize, n: usize, width: f32) -> ((f32, f32, f32, f32), f32) {
     let (w, h) = match view {
         1 => (104.0, 112.0),
@@ -437,7 +473,9 @@ fn load(ui: &mut Ui) {
 fn refilter(ui: &mut Ui) {
     let q = ui.filter.to_lowercase();
     ui.entries = ui.all.iter().filter(|e| q.is_empty() || e.name.to_lowercase().contains(&q)).cloned().collect();
-    sort(&mut ui.entries, ui.sort.0, ui.sort.1);
+    if ui.path != HOME {
+        sort(&mut ui.entries, ui.sort.0, ui.sort.1); // Home stays as built: pinned folders, then newest opened first
+    }
     ui.sel = None;
     ui.more.clear();
 }
@@ -954,8 +992,8 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         rt.FillRectangle(&rect(NAVW - 11.0, t0 + at, NAVW - 9.0, t0 + at + len), &bar);
     }
 
-    // ---- column headers ----
-    for (i, (name, x0)) in COLS.iter().enumerate() {
+    // ---- column headers (details view only, as in Explorer) ----
+    for (i, (name, x0)) in COLS.iter().enumerate().filter(|_| ui.view == 0) {
         let x1 = if i + 1 < COLS.len() { COLS[i + 1].1 } else { COLS_END };
         let r = rect(*x0, CMD + 1.0, x1, LIST_TOP - 4.0);
         gtxt(name, &ui9, rect(x0 + if i == 0 { 16.0 } else { 6.0 }, CMD + 1.0, x1 - 4.0, LIST_TOP - 5.0), &b(if hover == Some(Hit::Column(i)) { 0xFFFFFF } else { 0xDEDEDE })?);
@@ -999,9 +1037,12 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             // large icons: the picture itself for pictures, else the 48px icon; name centred underneath
             // ponytail: thumbnails are made as they come into view, on this thread; a folder of big photos stutters once
             let bk = if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ico") { format!("big:{p}") } else { format!("big:{key}") };
+            for (k, im) in THUMB_DONE.lock().unwrap().drain(..) {
+                ui.big.insert(k, im);
+            }
             if !ui.big.contains_key(&bk) {
-                let im = image(&p, 48, SIIGBF_RESIZETOFIT).unwrap_or((0, 0, Vec::new()));
-                ui.big.insert(bk.clone(), im);
+                ui.big.insert(bk.clone(), (0, 0, Vec::new())); // asked for: drawn once it is made
+                want_thumb(bk.clone(), p.clone());
             }
             if let Some((w_, h_, px)) = ui.big.get(&bk).filter(|b| b.0 > 0) {
                 if let Ok(bm) = rt.CreateBitmap(D2D_SIZE_U { width: *w_, height: *h_ }, Some(px.as_ptr() as *const c_void), w_ * 4, &bp) {
@@ -1047,10 +1088,17 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         status.push_str(&format!("  {k} item{} selected  |", if k == 1 { "" } else { "s" }));
     }
     // the view this list is in (details), marked like Explorer's two corner buttons
+    // Explorer's two corner buttons: Details and Large icons; the current one outlined, both clickable
     let vb = rect(cw - 50.0, ch - STATUS + 1.0, cw - 28.0, ch - 1.0);
-    rt.DrawRectangle(&rect(vb.left + 0.5, vb.top + 0.5, vb.right - 0.5, vb.bottom - 0.5), &b(0x9F9F9F)?, 1.0, None);
+    let ib = rect(cw - 27.0, ch - STATUS + 1.0, cw - 5.0, ch - 1.0);
+    let on = if ui.view == 1 { ib } else { vb };
+    if ui.view != 2 {
+        rt.DrawRectangle(&rect(on.left + 0.5, on.top + 0.5, on.right - 0.5, on.bottom - 0.5), &b(0x9F9F9F)?, 1.0, None);
+    }
     ico(0xE8FD, &icons10, vb, &white);
-    ico(0xE91B, &icons10, rect(cw - 27.0, ch - STATUS + 1.0, cw - 5.0, ch - 1.0), &white);
+    ico(0xE91B, &icons10, ib, &white);
+    hits.push((vb, Hit::Cmd(30)));
+    hits.push((ib, Hit::Cmd(31)));
     gtxt(&status, &ui9, rect(14.0, ch - STATUS, cw - 80.0, ch), &white);
     ui.hits = hits;
     Ok(())
@@ -1391,6 +1439,12 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
                 match VIRTUAL_KEY(wp.0 as u16) {
                     VIRTUAL_KEY(0x54) if ctrl => new_tab(&mut ui), // Ctrl+T
+                    VIRTUAL_KEY(0x4E) if ctrl && GetKeyState(VK_SHIFT.0 as i32) < 0 => {
+                        // Ctrl+Shift+N: new folder, straight into renaming it
+                        drop(ui);
+                        command(hwnd, Hit::Cmd(0), s);
+                        return;
+                    }
                     VIRTUAL_KEY(0x57) if ctrl => {
                         // Ctrl+W
                         let k = ui.tab;
@@ -1454,8 +1508,18 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             });
             redraw();
         }
+        WM_SYSKEYDOWN if wp.0 == VK_UP.0 as usize => {
+            // Alt+Up: the folder above
+            UI.with(|u| { let mut ui = u.borrow_mut(); let p = parent(&ui.path); go(&mut ui, p, true); });
+            redraw();
+        }
         WM_ERASEBKGND => return LRESULT(1),
         // for the checks: switch the view without opening the menu (wParam 0 details, 1 icons, 2 list)
+        m if m == WM_APP + 78 => {
+            // a thumbnail is ready
+            UI.with(|u| { if let Ok(mut ui) = u.try_borrow_mut() { for (k, im) in THUMB_DONE.lock().unwrap().drain(..) { ui.big.insert(k, im); } } });
+            redraw();
+        }
         m if m == WM_APP + 77 => {
             UI.with(|u| { let mut ui = u.borrow_mut(); ui.view = (wp.0 as u8).min(2); ui.scroll = 0.0; });
             redraw();
@@ -1586,6 +1650,11 @@ unsafe fn command(hwnd: HWND, h: Hit, s: f32) {
             }
         }
         Hit::Cmd(8) if !items.is_empty() => shell_verb(hwnd, &folder, &items, b"Windows.ModernShare "),
+        Hit::Cmd(30) | Hit::Cmd(31) => {
+            let v = if h == Hit::Cmd(30) { 0 } else { 1 };
+            UI.with(|u| { let mut ui = u.borrow_mut(); ui.view = v; ui.scroll = 0.0; });
+            save_view(v);
+        }
         Hit::Cmd(10) => UI.with(|u| {
             let mut ui = u.borrow_mut();
             ui.no_preview = !ui.no_preview;
@@ -1636,7 +1705,7 @@ unsafe fn command(hwnd: HWND, h: Hit, s: f32) {
                 match cmd {
                     1 => crate::qsx::set_reg_dword(ADVANCED, w!("HideFileExt"), ext as u32),
                     2 => crate::qsx::set_reg_dword(ADVANCED, w!("Hidden"), if hid { 2 } else { 1 }),
-                    10..=12 => UI.with(|u| { let mut ui = u.borrow_mut(); ui.view = [0, 1, 2][(cmd - 10) as usize]; ui.scroll = 0.0; }),
+                    10..=12 => { UI.with(|u| { let mut ui = u.borrow_mut(); ui.view = [0, 1, 2][(cmd - 10) as usize]; ui.scroll = 0.0; }); save_view((cmd - 10) as u8); }
                     _ => {}
                 }
                 UI.with(|u| load(&mut u.borrow_mut()));

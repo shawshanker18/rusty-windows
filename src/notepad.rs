@@ -1561,8 +1561,8 @@ pub unsafe fn snapshot(out: &str, file: &str) -> windows::core::Result<()> {
     let _ = DeleteObject(dib.into());
     let _ = DeleteDC(mdc);
     ReleaseDC(Some(h), wdc);
-    let _ = DestroyWindow(h);
-    Ok(())
+    // done: leave at once (closing the window here ran into its own close handling and never returned)
+    std::process::exit(0)
 }
 
 /// From a second `shellbits --notepad <file>` process: leave the file name for the running one.
