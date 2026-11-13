@@ -36,6 +36,21 @@ const T_ANIM: usize = 7;
 // measured from the desktop app (DIPs)
 const TOP: f32 = 36.0;
 const SIDE_W: f32 = 266.0;
+/// Ctrl+= / Ctrl+- / Ctrl+0 zoom, in percent (the app's own zoom steps 50..200).
+static ZOOM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
+/// The window's DPI with the zoom applied: everything draws and hit-tests in these units.
+unsafe fn eff_dpi(hwnd: HWND) -> f32 {
+    GetDpiForWindow(hwnd) as f32 * ZOOM.load(Relaxed) as f32 / 100.0
+}
+/// The next zoom step up or down (or back to 100).
+pub fn zoom_step(now: u32, key: usize) -> u32 {
+    const STEPS: [u32; 9] = [50, 67, 75, 80, 90, 100, 110, 125, 150];
+    match key {
+        0xBB | 0x6B => STEPS.iter().copied().find(|&z| z > now).unwrap_or(200.min(now.max(150) + 25)),
+        0xBD | 0x6D => STEPS.iter().rev().copied().find(|&z| z < now).unwrap_or(50),
+        _ => 100,
+    }
+}
 /// The session sidebar folded away (the panel button at the top left).
 static SIDE_HIDDEN: AtomicBool = AtomicBool::new(false);
 fn side() -> f32 {
@@ -3464,7 +3479,7 @@ unsafe fn paint_inner(hwnd: HWND) {
     let mut mem = HDC::default();
     let pb = BeginBufferedPaint(hdc, &rc, BPBF_TOPDOWNDIB, Some(&params), &mut mem);
     if !mem.is_invalid() {
-        let dpi = GetDpiForWindow(hwnd) as f32;
+        let dpi = eff_dpi(hwnd);
         let maximized = IsZoomed(hwnd).as_bool();
         UI.with(|u| {
             let mut ui = u.borrow_mut();
@@ -3487,7 +3502,7 @@ unsafe fn paint_inner(hwnd: HWND) {
 unsafe fn place_edit(hwnd: HWND) {
     let mut rc = RECT::default();
     let _ = GetClientRect(hwnd, &mut rc);
-    let s = GetDpiForWindow(hwnd) as f32 / 96.0;
+    let s = eff_dpi(hwnd) / 96.0;
     let (cw, ch) = (rc.right as f32 / s, rc.bottom as f32 / s);
     let (right, term) = UI.with(|u| {
         let u = u.borrow();
@@ -3684,6 +3699,15 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             click(main, Act::Session(next));
             let _ = InvalidateRect(Some(main), None, false);
         }
+        return LRESULT(0);
+    }
+    if msg == WM_KEYDOWN && ctrl_only && matches!(wp.0, 0xBB | 0xBD | 0x6B | 0x6D | 0x30 | 0x60) {
+        // Ctrl+= / Ctrl+- / Ctrl+0: zoom the whole window
+        let main = GetParent(hwnd).unwrap_or_default();
+        ZOOM.store(zoom_step(ZOOM.load(Relaxed), wp.0), Relaxed);
+        UI.with(|u| u.borrow_mut().items_key = None);
+        place_edit(main);
+        let _ = InvalidateRect(Some(main), None, false);
         return LRESULT(0);
     }
     if msg == WM_KEYDOWN && ctrl_only && matches!(wp.0, 0x4B | 0x4E | 0xBC) {
@@ -3895,7 +3919,7 @@ unsafe fn gear_menu(hwnd: HWND) {
                 let _ = PostMessageW(Some(fly), WM_HOTKEY, WPARAM(crate::NOTEPAD_ID as usize), LPARAM(0));
             }
         }
-        "keys" => say("Keyboard shortcuts", "Enter  send\nShift+Enter  new line\nCtrl+Enter  queue while Claude is working\nEsc  stop the reply\nUp (empty box)  edit your last message\nShift+Tab  switch permission mode\nCtrl+K  search sessions\nCtrl+N  new session\nCtrl+Shift+N  new window\nCtrl+,  settings\nCtrl+Alt+C  open this window\nRight-click a session  pin, rename, archive\nRight-click a message  copy"),
+        "keys" => say("Keyboard shortcuts", "Enter  send\nShift+Enter  new line\nCtrl+Enter  queue while Claude is working\nEsc  stop the reply\nUp (empty box)  edit your last message\nShift+Tab  switch permission mode\nCtrl+K  search sessions\nCtrl+N  new session\nCtrl+Shift+N  new window\nCtrl+,  settings\nCtrl+= / Ctrl+- / Ctrl+0  zoom\nCtrl+Alt+C  open this window\nRight-click a session  pin, rename, archive\nRight-click a message  copy"),
         "help" => open("https://support.claude.com", ""),
         "learn" => open("https://docs.claude.com/en/docs/claude-code/overview", ""),
         _ => {
@@ -4261,7 +4285,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     if UI.with(|u| u.try_borrow_mut().is_err()) && !matches!(msg, WM_NCCREATE | WM_CREATE | WM_NCDESTROY | WM_DESTROY) {
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
-    let s = GetDpiForWindow(hwnd) as f32 / 96.0;
+    let s = eff_dpi(hwnd) / 96.0;
     let dips = |lp: LPARAM| ((lp.0 & 0xFFFF) as i16 as f32 / s, ((lp.0 >> 16) & 0xFFFF) as i16 as f32 / s);
     match msg {
         WM_CREATE => {
@@ -4419,7 +4443,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             // the wheel scrolls whatever is under the mouse: the session list or the conversation
             let mut pt = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
             let _ = ScreenToClient(hwnd, &mut pt);
-            let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
+            let scale = eff_dpi(hwnd) / 96.0;
             let over_list = (pt.x as f32) < side() * scale;
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
@@ -5159,5 +5183,18 @@ mod branch_tests {
         std::fs::write(root.join("wt/.git"), format!("gitdir: {}\n", root.join("gd").display())).unwrap();
         assert_eq!(super::git_branch(root.join("wt").to_str().unwrap()).as_deref(), Some("0123456"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod zoom_tests {
+    #[test]
+    fn zoom_steps() {
+        assert_eq!(super::zoom_step(100, 0xBB), 110);
+        assert_eq!(super::zoom_step(100, 0xBD), 90);
+        assert_eq!(super::zoom_step(150, 0xBB), 175);
+        assert_eq!(super::zoom_step(200, 0xBB), 200);
+        assert_eq!(super::zoom_step(50, 0xBD), 50);
+        assert_eq!(super::zoom_step(125, 0x30), 100);
     }
 }
