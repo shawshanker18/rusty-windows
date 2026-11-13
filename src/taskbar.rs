@@ -203,12 +203,14 @@ fn refresh(st: &mut State) {
         let apps = merge_pins(apps, &pins);
         let fg = GetForegroundWindow();
         st.active = apps.iter().find(|a| a.windows.contains(&fg)).map(|a| a.key.clone()).or(st.active.take().filter(|_| false));
-        // icons for new apps (24px at 100%)
+        // icons for new apps: 24 at 100%, made at the screen's real size so they stay sharp (36 at 150%);
+        // one that fails (shell not ready yet just after sign-in) is simply asked for again next second
         if apps.iter().any(|a| !a.icon.is_empty() && !st.icons.contains_key(&a.icon)) {
+            let px_size = (24.0 * crate::flyout::primary_scale()).round() as u32;
             if let Ok(wic) = CoCreateInstance::<_, IWICImagingFactory>(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) {
                 for a in &apps {
                     if !a.icon.is_empty() && !st.icons.contains_key(&a.icon) {
-                        if let Ok(px) = crate::launcher::icon_pixels(&wic, &a.icon, 24) {
+                        if let Ok(px) = crate::launcher::icon_pixels(&wic, &a.icon, px_size) {
                             st.icons.insert(a.icon.clone(), px);
                         }
                     }
@@ -474,7 +476,7 @@ unsafe fn draw(st: &mut State, mem: HDC, rc: &RECT, dpi: f32) -> windows::core::
 
     // ---- running apps ----
     let ax = sx + SEARCH_W + GAP;
-    let bp = D2D1_BITMAP_PROPERTIES {
+    let _bp = D2D1_BITMAP_PROPERTIES {
         pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
         dpiX: 96.0,
         dpiY: 96.0,
@@ -489,7 +491,8 @@ unsafe fn draw(st: &mut State, mem: HDC, rc: &RECT, dpi: f32) -> windows::core::
             rt.DrawRoundedRectangle(&rrect(rect(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5), 4.0), &brush(C_ACTIVE_EDGE)?, 1.0, None);
         }
         if let Some(px) = st.icons.get(&a.icon) {
-            if let Ok(b) = rt.CreateBitmap(D2D_SIZE_U { width: 24, height: 24 }, Some(px.as_ptr() as *const c_void), 24 * 4, &bp) {
+
+            if let Some(b) = crate::flyout::icon_bitmap(&rt, px) {
                 crate::flyout::draw_icon(&rt, &b, l + 10.0, 12.0, 24.0);
             }
         } else {
@@ -519,17 +522,15 @@ unsafe fn draw(st: &mut State, mem: HDC, rc: &RECT, dpi: f32) -> windows::core::
         }
     }
     icon(0xE971, get(Tray::Chevron), &white); // the heavier chevron, as on the real taskbar
-    let bp = D2D1_BITMAP_PROPERTIES {
+    let _bp = D2D1_BITMAP_PROPERTIES {
         pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
         dpiX: 96.0,
         dpiY: 96.0,
     };
     for (t, r) in &rects {
         if let Tray::Icon(i) = t {
-            if let Some(px) = crate::tray::pixels(*i).filter(|p| p.len() == 16 * 16 * 4) {
-                if let Ok(b) = rt.CreateBitmap(D2D_SIZE_U { width: 16, height: 16 }, Some(px.as_ptr() as *const c_void), 64, &bp) {
-                    crate::flyout::draw_icon(&rt, &b, r.left + 4.0, 16.0, 16.0);
-                }
+            if let Some(b) = crate::tray::pixels(*i).and_then(|px| crate::flyout::icon_bitmap(&rt, &px)) {
+                crate::flyout::draw_icon(&rt, &b, r.left + 4.0, 16.0, 16.0);
             }
         }
     }
@@ -833,10 +834,12 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 /// Live preview: our taskbar on top of Explorer's (Esc-free: quit shellbits with Ctrl+Alt+Q).
 pub unsafe fn show_preview(inst: HINSTANCE) -> windows::core::Result<HWND> {
     let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+    // 48 at 100%, 60 at 125%, 72 at 150% - the height follows the screen's scale
+    let th = (H * crate::flyout::primary_scale()).round() as i32;
     let h = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
         w!("shellbits_taskbar"), w!(""), WS_POPUP | WS_VISIBLE,
-        0, sh - 48, sw, 48, None, None, Some(inst), None,
+        0, sh - th, sw, th, None, None, Some(inst), None,
     )?;
     TASKBAR.store(h.0 as isize, Relaxed);
     let _ = crate::peek::create(inst);
@@ -849,7 +852,8 @@ pub unsafe fn snapshot(path: &str) -> windows::core::Result<()> {
     ST.with(|s| -> windows::core::Result<()> {
         let mut st = s.borrow_mut();
         refresh(&mut st);
-        let (w, h) = (GetSystemMetrics(SM_CXSCREEN), 48);
+        let sc = crate::flyout::primary_scale();
+        let (w, h) = (GetSystemMetrics(SM_CXSCREEN), (48.0 * sc).round() as i32);
         let bi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() },
             ..Default::default()
@@ -858,7 +862,7 @@ pub unsafe fn snapshot(path: &str) -> windows::core::Result<()> {
         let dib = CreateDIBSection(None, &bi, DIB_RGB_COLORS, &mut bits, None, 0)?;
         let dc = CreateCompatibleDC(None);
         let old = SelectObject(dc, dib.into());
-        draw(&mut st, dc, &RECT { left: 0, top: 0, right: w, bottom: h }, 96.0)?;
+        draw(&mut st, dc, &RECT { left: 0, top: 0, right: w, bottom: h }, 96.0 * sc)?;
         let _ = GdiFlush();
         let px = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize);
         let mut out = Vec::with_capacity(54 + px.len());
@@ -896,6 +900,22 @@ unsafe fn tray_screen_rect(hwnd: HWND, t: Tray) -> RECT {
 }
 
 /// Shell mode: keep maximized windows off the taskbar (Explorer does this as an app bar).
+/// The screen changed (another monitor, resolution, orientation or scale): put the bar along the
+/// bottom of the main screen at its scale's height, reserve its space again, reload its icons.
+pub unsafe fn relayout() {
+    let h = HWND(TASKBAR.load(Relaxed) as *mut c_void);
+    if h.is_invalid() {
+        return;
+    }
+    let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+    let th = (H * crate::flyout::primary_scale()).round() as i32;
+    let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, sh - th, sw, th, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    reserve_space();
+    ST.with(|s| { if let Ok(mut st) = s.try_borrow_mut() { st.icons.clear(); } }); // remade at the new size
+    crate::tray::rerender();
+    let _ = InvalidateRect(Some(h), None, false);
+}
+
 pub unsafe fn reserve_space() {
     let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
     let h = TASKBAR.load(Relaxed);

@@ -48,6 +48,23 @@ impl IMFMediaEngineNotify_Impl for Notify_Impl {
 
 pub static WALL: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
+/// The screen changed: cover the whole desktop area (every monitor) again.
+pub unsafe fn relayout() {
+    let h = HWND(WALL.load(std::sync::atomic::Ordering::Relaxed) as *mut core::ffi::c_void);
+    if h.is_invalid() {
+        return;
+    }
+    let (x, y, cx, cy) = (
+        GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN),
+        GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN),
+    );
+    // a child of Explorer's desktop layer is placed in that layer's coordinates (its origin is the virtual screen's)
+    let child = GetWindowLongPtrW(h, GWL_STYLE) as u32 & WS_CHILD.0 != 0;
+    let (px, py) = if child { (0, 0) } else { (x, y) };
+    let _ = SetWindowPos(h, None, px, py, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE);
+    let _ = InvalidateRect(Some(h), None, false);
+}
+
 /// Shell mode (no Explorer, no Progman): our own bottom-most full-screen window.
 pub unsafe fn attach_shell(inst: HINSTANCE) -> Option<HWND> {
     let (x, y, cx, cy) = (

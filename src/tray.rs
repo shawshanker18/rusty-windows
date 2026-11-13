@@ -267,8 +267,23 @@ fn owner_exe(owner: isize) -> String {
 
 /// 16x16 premultiplied BGRA from any HICON (alpha icons and old masked icons alike): draw it on
 /// black and on white; alpha = 255 - (white - black), colour = the black render.
+/// Every tray icon drawn again at the current scale (after the screen changed).
+pub fn rerender() {
+    let mut list = ICONS.lock().unwrap();
+    for ic in list.iter_mut() {
+        let px = icon_px(ic.nid.hicon);
+        if !px.is_empty() {
+            ic.px = px;
+        }
+    }
+}
+
+/// An app's tray icon as premultiplied BGRA, 16 px at 100% and larger on scaled screens (apps that
+/// follow the screen's scale hand over a bigger icon, so it stays sharp).
 pub fn icon_px(hicon: isize) -> Vec<u8> {
-    const S: i32 = 16;
+    let s_: i32 = (16.0 * crate::flyout::primary_scale()).round() as i32;
+    #[allow(non_snake_case)]
+    let S = s_;
     unsafe {
         let h = HICON(hicon as *mut c_void);
         let render = |bg: u8| -> Option<Vec<u8>> {
@@ -475,8 +490,8 @@ unsafe fn draw_flow(rt: &ID2D1DCRenderTarget, hidden: &[usize], hover: Option<us
         if hover == Some(k) {
             rt.FillRoundedRectangle(&rrect(rect(cx + 2.0, cy + 2.0, cx + CELL - 2.0, cy + CELL - 2.0), 4.0), &rt.CreateSolidColorBrush(&rgb(0x3D3D3D), None)?);
         }
-        if let Some(px) = pixels(i).filter(|p| p.len() == 16 * 16 * 4) {
-            let b = rt.CreateBitmap(D2D_SIZE_U { width: 16, height: 16 }, Some(px.as_ptr() as *const c_void), 64, &bp)?;
+        let _ = &bp;
+        if let Some(b) = pixels(i).and_then(|px| crate::flyout::icon_bitmap(rt, &px)) {
             crate::flyout::draw_icon(rt, &b, cx + 12.0, cy + 12.0, 16.0);
         }
     }

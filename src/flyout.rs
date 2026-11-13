@@ -638,6 +638,34 @@ pub const WM_DISMISS: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 40
 
 /// Draw an app icon pixel-exact: snapped to whole pixels, and unsmoothed when the bitmap already has
 /// the exact size (smoothing a same-size bitmap at a half-pixel offset is what makes icons look blurry).
+/// The main screen's scale (1.0 at 100%, 1.5 at 150%): what the shell's own surfaces are sized by.
+pub(crate) fn primary_scale() -> f32 {
+    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    // renders can ask for a scale to check how things look on other screens
+    if let Some(v) = std::env::var("SHELLBITS_SCALE").ok().and_then(|v| v.parse::<f32>().ok()).filter(|v| *v >= 1.0) {
+        return v;
+    }
+    unsafe {
+        let m = MonitorFromPoint(windows::Win32::Foundation::POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let (mut x, mut y) = (96u32, 96u32);
+        if GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut x, &mut y).is_ok() && x >= 96 { x as f32 / 96.0 } else { 1.0 }
+    }
+}
+
+/// A square premultiplied BGRA icon of any size (side worked out from its length) as a bitmap.
+pub(crate) unsafe fn icon_bitmap(rt: &windows::Win32::Graphics::Direct2D::ID2D1DCRenderTarget, px: &[u8]) -> Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap> {
+    use windows::Win32::Graphics::Direct2D::Common::*;
+    use windows::Win32::Graphics::Direct2D::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+    let side = ((px.len() / 4) as f64).sqrt() as u32;
+    if side == 0 || (side * side * 4) as usize != px.len() {
+        return None;
+    }
+    let bp = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0 };
+    rt.CreateBitmap(D2D_SIZE_U { width: side, height: side }, Some(px.as_ptr() as *const std::ffi::c_void), side * 4, &bp).ok()
+}
+
 pub(crate) unsafe fn draw_icon(rt: &windows::Win32::Graphics::Direct2D::ID2D1DCRenderTarget, b: &windows::Win32::Graphics::Direct2D::ID2D1Bitmap, x: f32, y: f32, size: f32) {
     use windows::Win32::Graphics::Direct2D::*;
     let (mut dx, mut dy) = (96.0, 96.0);

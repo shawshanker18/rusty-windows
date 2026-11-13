@@ -82,6 +82,7 @@ const KEYS: [(i32, VIRTUAL_KEY); 7] = [
     (7, VIRTUAL_KEY(b'T' as u16)), // pin foreground window on top
 ];
 const QUIT_ID: i32 = 99;
+const T_RELAYOUT: usize = 0x5E1A;
 const RESTORE_ID: i32 = 98;
 const CLAUDE_ID: i32 = 97;
 pub(crate) const SETTINGS_ID: i32 = 96;
@@ -722,6 +723,10 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_TIMER => {
             match wp.0 {
+                T_RELAYOUT => {
+                    let _ = KillTimer(Some(hwnd), T_RELAYOUT);
+                    session::relayout();
+                }
                 flyout::T_HIDE => flyout::hide_tick(hwnd),
                 flyout::T_ANIM => flyout::animate(hwnd),
                 _ => {}
@@ -738,9 +743,21 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             flyout::paint(hwnd);
             LRESULT(0)
         }
-        WM_SETTINGCHANGE | WM_DPICHANGED => {
+        WM_SETTINGCHANGE => {
             flyout::reset_gfx();
             DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        // the main screen's scale changed (Settings > Display > Scale): lay out again too
+        WM_DPICHANGED => {
+            flyout::reset_gfx();
+            SetTimer(Some(hwnd), T_RELAYOUT, 600, None);
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        // another monitor, resolution, orientation or scale: wait for the screens to settle (several
+        // of these arrive in a row), then lay the shell out again
+        WM_DISPLAYCHANGE => {
+            SetTimer(Some(hwnd), T_RELAYOUT, 600, None);
+            LRESULT(0)
         }
         WM_DESTROY => {
             PostQuitMessage(0);

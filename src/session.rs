@@ -338,6 +338,20 @@ pub fn show_desktop(toggle: bool) {
 }
 
 /// Win+<key> while we are the shell. Returns true if we handled it.
+/// The screen changed - another monitor, resolution, orientation or scale: everything the shell
+/// draws is placed and sized again for it (as the shell: taskbar and desktop too).
+pub fn relayout() {
+    unsafe {
+        crate::wallpaper::relayout();
+        crate::launcher::forget_icons();
+        if SHELL.load(std::sync::atomic::Ordering::Relaxed) {
+            crate::taskbar::relayout();
+            crate::desktop::relayout();
+        }
+        crate::flyout::reset_gfx();
+    }
+}
+
 /// Win+Shift+M: every minimised app window comes back.
 unsafe fn restore_minimised() {
     unsafe extern "system" fn each(h: HWND, _: LPARAM) -> windows::core::BOOL {

@@ -47,6 +47,7 @@ struct State {
     sel: Vec<usize>,
     hover: Option<usize>,
     size: (i32, i32),
+    scale: f32, // the main screen's scale: layout is in 100% units, drawn at this scale
 }
 
 thread_local! {
@@ -88,6 +89,9 @@ fn shown(parse: &str) -> bool {
 }
 
 fn hide_all() -> bool {
+    if std::env::var_os("SHELLBITS_SHOW_ICONS").is_some() {
+        return false; // renders only: show them even when Windows has desktop icons turned off
+    }
     let mut v = 0u32;
     let mut size = 4u32;
     unsafe {
@@ -140,8 +144,12 @@ fn sort(v: &mut [Item]) {
 }
 
 unsafe fn load_icons(items: &[Item]) -> Vec<Option<Vec<u8>>> {
+    let px = (ICON * crate::flyout::primary_scale()).round() as u32;
+    load_icons_at(items, px)
+}
+unsafe fn load_icons_at(items: &[Item], px: u32) -> Vec<Option<Vec<u8>>> {
     let wic: Option<IWICImagingFactory> = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok();
-    items.iter().map(|it| wic.as_ref().and_then(|w| crate::launcher::icon_pixels(w, &it.parse, ICON as u32).ok())).collect()
+    items.iter().map(|it| wic.as_ref().and_then(|w| crate::launcher::icon_pixels(w, &it.parse, px).ok())).collect()
 }
 
 // ======================= drawing =======================
@@ -169,6 +177,10 @@ unsafe fn render(st: &State, w: i32, h: i32, opaque_bg: bool) -> windows::core::
     let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() };
     fmt.SetTrimming(&trim, &dw.CreateEllipsisTrimmingSign(&fmt)?)?;
     rt.BindDC(dc, &RECT { left: 0, top: 0, right: w, bottom: h })?;
+    // laid out in 100% units and drawn at the screen's scale, like Explorer's desktop
+    let sc = if st.scale > 0.0 { st.scale } else { 1.0 };
+    rt.SetDpi(96.0 * sc, 96.0 * sc);
+    let (w, h) = ((w as f32 / sc) as i32, (h as f32 / sc) as i32);
     rt.BeginDraw();
     rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: if opaque_bg { 1.0 } else { 0.0 } }));
     if opaque_bg {
@@ -199,7 +211,8 @@ unsafe fn render(st: &State, w: i32, h: i32, opaque_bg: bool) -> windows::core::
             }
         }
         if let Some(Some(px)) = st.icons.get(i) {
-            if let Ok(b) = rt.CreateBitmap(D2D_SIZE_U { width: ICON as u32, height: ICON as u32 }, Some(px.as_ptr() as *const c_void), ICON as u32 * 4, &bp) {
+            let _ = &bp;
+            if let Some(b) = crate::flyout::icon_bitmap(&rt, px) {
                 crate::flyout::draw_icon(&rt, &b, cx + (CELL_W - ICON) / 2.0, cy + 2.0, ICON);
             }
         }
@@ -241,9 +254,28 @@ unsafe fn present(hwnd: HWND) {
     });
 }
 
+/// The screen changed: cover the main screen again at its new size and scale, icons remade.
+pub unsafe fn relayout() {
+    let hwnd = HWND(DESK.load(Relaxed) as *mut c_void);
+    if hwnd.is_invalid() {
+        return;
+    }
+    let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+    let _ = SetWindowPos(hwnd, None, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    ST.with(|s| { if let Ok(mut st) = s.try_borrow_mut() { st.size = (w, h); st.scale = crate::flyout::primary_scale(); } });
+    reload(hwnd);
+}
+
+static ICON_RETRIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const T_ICON_RETRY: usize = 77;
+
 unsafe fn reload(hwnd: HWND) {
     let items = enumerate();
     let icons = load_icons(&items);
+    // just after sign-in the shell's icon service may not answer yet: try the missing ones again in 3 s (up to 10 times)
+    if icons.iter().any(|i| i.is_none()) && ICON_RETRIES.fetch_add(1, Relaxed) < 10 {
+        SetTimer(Some(hwnd), T_ICON_RETRY, 3000, None);
+    }
     ST.with(|s| {
         let mut st = s.borrow_mut();
         st.items = items;
@@ -353,9 +385,13 @@ fn watch(hwnd: HWND) {
 
 pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let xy = |lp: LPARAM| ((lp.0 & 0xFFFF) as i16 as f32, ((lp.0 >> 16) & 0xFFFF) as i16 as f32);
-    let at = |lp: LPARAM| ST.with(|s| { let st = s.borrow(); let (x, y) = xy(lp); hit(st.items.len(), st.size.1 as f32, x, y) });
+    let at = |lp: LPARAM| ST.with(|s| { let st = s.borrow(); let (x, y) = xy(lp); let sc = if st.scale > 0.0 { st.scale } else { 1.0 }; hit(st.items.len(), st.size.1 as f32 / sc, x / sc, y / sc) });
     match msg {
         WM_DESK_REFRESH => reload(hwnd),
+        WM_TIMER if wp.0 == T_ICON_RETRY => {
+            let _ = KillTimer(Some(hwnd), T_ICON_RETRY);
+            reload(hwnd);
+        }
         WM_LBUTTONDOWN => {
             let i = at(lp);
             let ctrl = (wp.0 & 0x8) != 0; // MK_CONTROL
@@ -440,7 +476,7 @@ pub unsafe fn create(inst: HINSTANCE) -> windows::core::Result<HWND> {
     let wall = HWND(crate::wallpaper::WALL.load(Relaxed) as *mut c_void);
     let owner = (!wall.is_invalid()).then_some(wall);
     let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED, w!("shellbits_desktop"), w!("Desktop"), WS_POPUP | WS_VISIBLE, 0, 0, w, h, owner, None, Some(inst), None)?;
-    ST.with(|s| s.borrow_mut().size = (w, h));
+    ST.with(|s| { let mut st = s.borrow_mut(); st.size = (w, h); st.scale = crate::flyout::primary_scale(); });
     DESK.store(hwnd.0 as isize, Relaxed);
     let _ = SetWindowPos(hwnd, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     reload(hwnd);
@@ -453,7 +489,7 @@ pub unsafe fn snapshot(path: &str) -> windows::core::Result<()> {
     let items = enumerate();
     let icons = load_icons(&items);
     let (w, h) = (1920, 1032);
-    let st = State { sel: if items.len() > 1 { vec![1] } else { vec![] }, hover: (items.len() > 2).then_some(2), items, icons, size: (w, h) };
+    let st = State { scale: crate::flyout::primary_scale(), sel: if items.len() > 1 { vec![1] } else { vec![] }, hover: (items.len() > 2).then_some(2), items, icons, size: (w, h) };
     let (dib, bits) = render(&st, w, h, true)?;
     let px = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize);
     let mut out = Vec::with_capacity(54 + px.len());

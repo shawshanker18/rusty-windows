@@ -319,7 +319,10 @@ struct Inbox {
 static INBOX: Mutex<Inbox> = Mutex::new(Inbox { data: None, icons: Vec::new() });
 static LOADING: AtomicBool = AtomicBool::new(false);
 static HAVE_ICON: Mutex<Option<HashSet<String>>> = Mutex::new(None);
-const ICON_PX: u32 = 32;
+/// Start / Search icons: 32 at 100%, made at the screen's real size so they stay sharp.
+fn icon_px_size() -> u32 {
+    (32.0 * crate::flyout::primary_scale()).round() as u32
+}
 
 /// Shell icon at `px`, from a big source, empty padding trimmed, high-quality cubic downscale.
 pub(crate) unsafe fn icon_pixels(wic: &IWICImagingFactory, parsing: &str, px: u32) -> windows::core::Result<Vec<u8>> {
@@ -401,7 +404,7 @@ unsafe fn load_all(notify: Option<HWND>) {
         if have.contains(&k) {
             continue;
         }
-        if let Ok(px) = icon_pixels(&wic, &k, ICON_PX) {
+        if let Ok(px) = icon_pixels(&wic, &k, icon_px_size()) {
             batch.push((k, px));
         }
         if batch.len() >= 32 {
@@ -1403,6 +1406,18 @@ unsafe fn make_gfx() -> windows::core::Result<Gfx> {
     })
 }
 
+/// The screen's scale changed: drop the icons so they are made again at the new size.
+pub(crate) fn forget_icons() {
+    *HAVE_ICON.lock().unwrap() = None;
+    ST.with(|s| {
+        if let Ok(mut st) = s.try_borrow_mut() {
+            st.icons.clear();
+            st.bitmaps.clear();
+            st.bitmaps24.clear();
+        }
+    });
+}
+
 fn bitmap_from(rt: &ID2D1DCRenderTarget, px: &[u8], size: u32) -> Option<ID2D1Bitmap> {
     let bp = D2D1_BITMAP_PROPERTIES {
         pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
@@ -1459,10 +1474,12 @@ unsafe fn draw(st: &mut State, mem: HDC, rc: &RECT, dpi: f32, is_pill: bool) -> 
     for k in keys {
         if !st.bitmaps.contains_key(&k) {
             if let Some(px) = st.icons.get(&k) {
-                if let Some(b) = bitmap_from(&rt, px, ICON_PX) {
+                let side = ((px.len() / 4) as f64).sqrt() as u32;
+                if let Some(b) = bitmap_from(&rt, px, side) {
                     st.bitmaps.insert(k.clone(), b);
                 }
-                if let Some(b) = bitmap_from(&rt, &crate::flyout::shrink(px, ICON_PX, 24), 24) {
+                let small = (side * 3 / 4).max(1); // the 24-at-100% size, at this scale
+                if let Some(b) = bitmap_from(&rt, &crate::flyout::shrink(px, side, small), small) {
                     st.bitmaps24.insert(k, b);
                 }
             }
