@@ -1642,6 +1642,271 @@ fn open_profiles(_: &str, _: &str) {
     }
 }
 
+
+// ======================= Devices, network, personalization (PLAN-600 S41-S86) =======================
+
+/// Every network adapter: (name, description, kind, up, IPv4, IPv6, DNS, gateway, MAC, speed Mbps).
+pub struct Adapter { pub name: String, pub desc: String, pub kind: u32, pub up: bool, pub v4: Vec<String>, pub v6: Vec<String>, pub dns: Vec<String>, pub gw: Vec<String>, pub mac: String, pub mbps: u64 }
+fn sockaddr_text(sa: *const windows::Win32::Networking::WinSock::SOCKADDR) -> Option<String> {
+    use windows::Win32::Networking::WinSock::*;
+    unsafe {
+        let a = sa.as_ref()?;
+        match a.sa_family {
+            AF_INET => {
+                let v = &*(sa as *const SOCKADDR_IN);
+                let b = v.sin_addr.S_un.S_un_b;
+                Some(format!("{}.{}.{}.{}", b.s_b1, b.s_b2, b.s_b3, b.s_b4))
+            }
+            AF_INET6 => {
+                let v = &*(sa as *const SOCKADDR_IN6);
+                Some(std::net::Ipv6Addr::from(v.sin6_addr.u.Byte).to_string())
+            }
+            _ => None,
+        }
+    }
+}
+fn adapters() -> Vec<Adapter> {
+    use windows::Win32::NetworkManagement::IpHelper::*;
+    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    let mut out = Vec::new();
+    let mut size = 128 * 1024u32;
+    let mut buf = vec![0u8; size as usize];
+    unsafe {
+        if GetAdaptersAddresses(0, GAA_FLAG_INCLUDE_GATEWAYS, None, Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH), &mut size) != 0 {
+            return out;
+        }
+        let mut p = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        while let Some(a) = p.as_ref() {
+            if a.IfType != 24 { // not the loopback
+                let mut ad = Adapter { name: a.FriendlyName.to_string().unwrap_or_default(), desc: a.Description.to_string().unwrap_or_default(), kind: a.IfType, up: a.OperStatus == IfOperStatusUp, v4: vec![], v6: vec![], dns: vec![], gw: vec![], mac: String::new(), mbps: a.TransmitLinkSpeed / 1_000_000 };
+                let mut u = a.FirstUnicastAddress;
+                while let Some(x) = u.as_ref() {
+                    if let Some(t) = sockaddr_text(x.Address.lpSockaddr) { if t.contains(':') { ad.v6.push(t) } else { ad.v4.push(t) } }
+                    u = x.Next;
+                }
+                let mut d = a.FirstDnsServerAddress;
+                while let Some(x) = d.as_ref() {
+                    if let Some(t) = sockaddr_text(x.Address.lpSockaddr) { ad.dns.push(t) }
+                    d = x.Next;
+                }
+                let mut g = a.FirstGatewayAddress;
+                while let Some(x) = g.as_ref() {
+                    if let Some(t) = sockaddr_text(x.Address.lpSockaddr) { ad.gw.push(t) }
+                    g = x.Next;
+                }
+                ad.mac = a.PhysicalAddress[..a.PhysicalAddressLength as usize].iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join("-");
+                out.push(ad);
+            }
+            p = a.Next;
+        }
+    }
+    out
+}
+fn adapter_facts(a: &Adapter) -> Vec<Line> {
+    let line = |k: &str, v: String| (k.to_string(), v, false, String::new());
+    let mut v = vec![line("Description", a.desc.clone())];
+    if a.mbps > 0 && a.mbps < 1_000_000 { v.push(line("Link speed", format!("{} Mbps", a.mbps))); } // unknown speed reads as all ones
+    if !a.v4.is_empty() { v.push(line("IPv4 address", a.v4.join(", "))); }
+    if !a.v6.is_empty() { v.push(line("IPv6 address", a.v6.join(", "))); }
+    if !a.gw.is_empty() { v.push(line("Default gateway", a.gw.join(", "))); }
+    if !a.dns.is_empty() { v.push(line("DNS servers", a.dns.join(", "))); }
+    v.push(line("Physical address (MAC)", a.mac.clone()));
+    v
+}
+/// S57 / S68: properties of the connected Wi-Fi adapter.
+fn wifi_facts() -> Vec<Line> {
+    // the real radio, not Windows' "Wi-Fi Direct Virtual Adapter" entries
+    let all: Vec<Adapter> = adapters().into_iter().filter(|a| a.kind == 71 && !a.desc.contains("Virtual")).collect();
+    all.iter().find(|a| a.up).or(all.first()).map(adapter_facts).unwrap_or_else(|| vec![("Wi-Fi".into(), "No Wi-Fi adapter".into(), false, String::new())])
+}
+/// S60: properties of the wired adapter.
+fn ethernet_facts() -> Vec<Line> {
+    let all = adapters();
+    all.iter().find(|a| a.kind == 6 && a.up).or(all.iter().find(|a| a.kind == 6)).map(adapter_facts).unwrap_or_else(|| vec![("Ethernet".into(), "No wired adapter".into(), false, String::new())])
+}
+/// S66: every adapter with its state.
+fn adapter_list() -> Vec<crate::qsx::Item> {
+    adapters().into_iter().map(|a| crate::qsx::Item { key: format!("nic\t{}", a.name), name: a.name, sub: format!("{}  |  {}", if a.up { "Connected" } else { "Not connected" }, a.desc), ..Default::default() }).collect()
+}
+fn open_adapters(_: &str, _: &str) {
+    unsafe { windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), w!("control.exe"), w!("ncpa.cpl"), PCWSTR::null(), SW_SHOWNORMAL); }
+}
+
+/// S56 Wi-Fi profiles Windows has saved ("netsh wlan show profiles", names only).
+pub fn wlan_profiles(netsh: &str) -> Vec<String> {
+    netsh.lines().filter_map(|l| l.split_once(':').filter(|(k, _)| k.contains("Profile")).map(|(_, v)| v.trim().to_string())).filter(|v| !v.is_empty()).collect()
+}
+fn known_networks() -> Vec<crate::qsx::Item> {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new("netsh").args(["wlan", "show", "profiles"]).creation_flags(0x0800_0000).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+    wlan_profiles(&out).into_iter().map(|n| crate::qsx::Item { key: format!("wlan\t{n}"), name: n, sub: "Saved network".into(), ..Default::default() }).collect()
+}
+fn forget_network(_: &str, name: &str) {
+    unsafe {
+        if MessageBoxW(None, &HSTRING::from(format!("Forget \"{name}\"?\n\nYou will need its password to connect again.")), w!("Wi-Fi"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES {
+            return;
+        }
+    }
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("netsh").args(["wlan", "delete", "profile", &format!("name={name}")]).creation_flags(0x0800_0000).status();
+}
+
+/// S61 VPN connections from the phone book (rasphone.pbk); Connect opens Windows' own dialer for that entry.
+pub fn pbk_entries(text: &str) -> Vec<String> {
+    text.lines().filter_map(|l| l.trim().strip_prefix('[').and_then(|x| x.strip_suffix(']')).map(String::from)).collect()
+}
+fn vpn_list() -> Vec<crate::qsx::Item> {
+    let pbk = format!(r"{}\Microsoft\Network\Connections\Pbk\rasphone.pbk", std::env::var("APPDATA").unwrap_or_default());
+    pbk_entries(&std::fs::read_to_string(pbk).unwrap_or_default()).into_iter().map(|n| crate::qsx::Item { key: format!("vpn\t{n}"), name: n, sub: "VPN".into(), ..Default::default() }).collect()
+}
+fn vpn_connect(_: &str, name: &str) {
+    unsafe { windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), w!("rasphone.exe"), &HSTRING::from(format!("-d \"{name}\"")), PCWSTR::null(), SW_SHOWNORMAL); }
+}
+
+// S64 proxy (this user's Internet settings)
+const INET: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+reg_switch!(proxy_on, set_proxy_on, INET, "ProxyEnable", on = 1, off = 0, missing = false);
+fn proxy_server() -> String {
+    let v = reg_str(HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"), w!("ProxyServer"));
+    if v.is_empty() { "None".into() } else { v }
+}
+fn proxy_script() -> String {
+    let v = reg_str(HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"), w!("AutoConfigURL"));
+    if v.is_empty() { "Off".into() } else { v }
+}
+
+// S53 AutoPlay, S54 USB
+reg_switch!(autoplay, set_autoplay, r"Software\Microsoft\Windows\CurrentVersion\Explorer\AutoplayHandlers", "DisableAutoplay", on = 0, off = 1, missing = true);
+reg_switch!(usb_notify, set_usb_notify, r"Software\Microsoft\Shell\USB", "NotifyOnUsbErrors", on = 1, off = 0, missing = true);
+
+// S49 cameras: video capture devices present now (device tree, camera and image classes)
+fn cameras() -> Vec<crate::qsx::Item> {
+    use std::os::windows::process::CommandExt;
+    // ponytail: PnP listing through PowerShell's Get-PnpDevice; the setup API version can replace it if this is slow
+    let out = std::process::Command::new("powershell.exe").args(["-NoProfile", "-Command", "Get-PnpDevice -PresentOnly -Class Camera,Image -ErrorAction SilentlyContinue | ForEach-Object { $_.FriendlyName + '|' + $_.Status }"]).creation_flags(0x0800_0000).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+    out.lines().filter_map(|l| l.split_once('|')).map(|(n, st)| crate::qsx::Item { key: format!("cam\t{n}"), name: n.trim().into(), sub: if st.trim() == "OK" { "Enabled".into() } else { st.trim().into() }, ..Default::default() }).collect()
+}
+fn camera_settings(_: &str, _: &str) {
+    unsafe { windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), w!("ms-settings:camera"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL); }
+}
+
+// S71 / S72 background: browse for a picture, or a solid colour
+fn bg_items() -> Vec<crate::qsx::Item> {
+    vec![
+        crate::qsx::Item { key: "bg\tphoto".into(), name: "Choose a photo".into(), sub: "Any picture file on this PC".into(), ..Default::default() },
+        crate::qsx::Item { key: "bg\tcolor".into(), name: "Solid color".into(), sub: "One colour, no picture".into(), ..Default::default() },
+    ]
+}
+fn bg_pick(id: &str, _: &str) {
+    use windows::Win32::System::Com::*;
+    use windows::Win32::UI::Shell::*;
+    unsafe {
+        if id.ends_with("photo") {
+            let Ok(d) = CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) else { return };
+            let spec = [windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC { pszName: w!("Pictures"), pszSpec: w!("*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.webp;*.jfif") }];
+            let _ = d.SetFileTypes(&spec);
+            if d.Show(None).is_err() { return; }
+            let Ok(p) = d.GetResult().and_then(|i| i.GetDisplayName(SIGDN_FILESYSPATH)) else { return };
+            let path = p.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(p.0 as *const c_void));
+            let w: Vec<u16> = path.encode_utf16().chain([0]).collect();
+            let _ = SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, Some(w.as_ptr() as *mut c_void), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+        } else if let Some(c) = pick_color() {
+            // no picture, the desktop colour instead (what Settings' Solid color does)
+            let empty = [0u16];
+            let _ = SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, Some(empty.as_ptr() as *mut c_void), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+            let (el, col) = ([COLOR_BACKGROUND.0 as i32], [COLORREF(c)]);
+            let _ = SetSysColors(1, el.as_ptr(), col.as_ptr());
+            let rgb: Vec<u16> = format!("{} {} {}", c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF).encode_utf16().chain([0]).collect();
+            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, w!("Control Panel\\Colors"), w!("Background"), REG_SZ.0, Some(rgb.as_ptr() as *const c_void), (rgb.len() * 2) as u32);
+        }
+    }
+}
+/// Windows' colour dialog; the colour as COLORREF (0x00BBGGRR).
+fn pick_color() -> Option<u32> {
+    use windows::Win32::UI::Controls::Dialogs::*;
+    let mut custom = [COLORREF(0x00FFFFFF); 16];
+    let mut cc = CHOOSECOLORW { lStructSize: size_of::<CHOOSECOLORW>() as u32, lpCustColors: custom.as_mut_ptr(), Flags: CC_FULLOPEN | CC_RGBINIT, ..Default::default() };
+    unsafe { ChooseColorW(&mut cc).as_bool().then_some(cc.rgbResult.0) }
+}
+
+// S74 / S75 accent colour
+fn accent_items() -> Vec<crate::qsx::Item> {
+    vec![crate::qsx::Item { key: "accent".into(), name: "Custom accent color".into(), sub: "Pick any colour".into(), ..Default::default() }]
+}
+fn accent_pick(_: &str, _: &str) {
+    let Some(c) = pick_color() else { return };
+    // DWM keeps it as 0xAABBGGRR; Explorer's own copy is AccentColorMenu. Automatic accent goes off.
+    let abgr = 0xFF00_0000 | c;
+    set_hkcu_u32(r"Software\Microsoft\Windows\DWM", "AccentColor", abgr);
+    set_hkcu_u32(r"Software\Microsoft\Windows\DWM", "ColorizationColor", 0xC400_0000 | ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF));
+    set_hkcu_u32(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent", "AccentColorMenu", abgr);
+    unsafe {
+        let wide: Vec<u16> = "ImmersiveColorSet".encode_utf16().chain([0]).collect();
+        let _ = SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, WPARAM(0), LPARAM(wide.as_ptr() as isize), SMTO_ABORTIFHUNG, 200, None);
+    }
+}
+reg_switch!(accent_on_start, set_accent_on_start, r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "ColorPrevalence", on = 1, off = 0, missing = false);
+reg_switch!(accent_on_titles, set_accent_on_titles, r"Software\Microsoft\Windows\DWM", "ColorPrevalence", on = 1, off = 0, missing = false);
+
+// S80 which tray icons show on the taskbar (Windows' own per-app switch)
+fn tray_icons() -> Vec<crate::qsx::Item> {
+    let mut out = Vec::new();
+    unsafe {
+        let mut root = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, w!("Control Panel\\NotifyIconSettings"), Some(0), KEY_READ, &mut root).is_err() {
+            return out;
+        }
+        let mut i = 0;
+        loop {
+            let mut name = [0u16; 64];
+            let mut n = name.len() as u32;
+            if windows::Win32::System::Registry::RegEnumKeyExW(root, i, Some(windows::core::PWSTR(name.as_mut_ptr())), &mut n, None, None, None, None).is_err() { break; }
+            i += 1;
+            let id = String::from_utf16_lossy(&name[..n as usize]);
+            let sub = HSTRING::from(id.as_str());
+            let mut path = [0u16; 520];
+            let mut sz = (path.len() * 2) as u32;
+            if RegGetValueW(root, &sub, w!("ExecutablePath"), RRF_RT_REG_SZ, None, Some(path.as_mut_ptr() as *mut c_void), Some(&mut sz)).is_err() { continue; }
+            let exe = String::from_utf16_lossy(&path[..(sz as usize / 2).saturating_sub(1)]);
+            let file = exe.rsplit('\\').next().unwrap_or(&exe).to_string();
+            let mut v = 0u32;
+            let mut vs = 4u32;
+            let on = RegGetValueW(root, &sub, w!("IsPromoted"), RRF_RT_REG_DWORD, None, Some(&mut v as *mut _ as *mut c_void), Some(&mut vs)).is_ok() && v == 1;
+            if !out.iter().any(|x: &crate::qsx::Item| x.name.eq_ignore_ascii_case(&file)) {
+                out.push(crate::qsx::Item { key: format!("tray\t{id}"), name: file, sub: if on { "Shown on the taskbar".into() } else { "In the ^ overflow".into() }, on, ..Default::default() });
+            }
+        }
+        let _ = RegCloseKey(root);
+    }
+    out.sort_by_key(|x| x.name.to_lowercase());
+    out
+}
+fn set_tray_icon(id: &str, on: bool) {
+    let Some(key) = id.strip_prefix("tray\t") else { return };
+    let v = on as u32;
+    unsafe { let _ = RegSetKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(format!("Control Panel\\NotifyIconSettings\\{key}")), w!("IsPromoted"), REG_DWORD.0, Some(&v as *const _ as *const c_void), 4); }
+}
+
+// S82 fonts installed for everyone and for this user
+fn font_list() -> Vec<crate::qsx::Item> {
+    let mut v: Vec<crate::qsx::Item> = Vec::new();
+    for (root, key) in [(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts"), (HKEY_CURRENT_USER, r"Software\Microsoft\Windows NT\CurrentVersion\Fonts")] {
+        for (name, file) in unsafe { reg_values(root, key) } {
+            let full = if file.contains('\\') { file.clone() } else { format!(r"{}\Fonts\{file}", std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into())) };
+            let shown = name.trim_end_matches(" (TrueType)").trim_end_matches(" (OpenType)").to_string();
+            v.push(crate::qsx::Item { key: format!("font\t{full}"), name: shown, sub: file.rsplit('\\').next().unwrap_or(&file).to_string(), ..Default::default() });
+        }
+    }
+    v.sort_by_key(|i| i.name.to_lowercase());
+    v
+}
+fn open_font(id: &str, _: &str) {
+    if let Some(path) = id.strip_prefix("font\t") {
+        unsafe { windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &HSTRING::from(path), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL); }
+    }
+}
+
 fn mono() -> bool {
     access(3)
 }
@@ -2009,7 +2274,9 @@ fn pages() -> Vec<Page> {
             r(0xE772, "Devices", "Mouse, keyboard, pen, audio, displays and docks, other devices", LinkBtn("Devices", "Add device", "ms-settings-connectabledevices:devicediscovery")),
             r(0xE749, "Printers & scanners", "Preferences", Sub("Printers & scanners")),
             r(0xE1C9, "Mobile devices", "Instantly access your mobile devices from your PC", Link("ms-settings:mobile-devices")),
-            r(0xE722, "Cameras", "Connected cameras, default image settings", Link("ms-settings:camera")),
+            r(0xE722, "Cameras", "Connected cameras, default image settings", Sub("Cameras")),
+            r(0xEC31, "AutoPlay", "Defaults for removable drives and memory cards", Sub("AutoPlay")),
+            r(0xE88E, "USB", "Notifications, USB battery saver", Sub("USB")),
             r(0xE962, "Mouse", "Buttons, mouse pointer speed, scrolling", Sub("Mouse")),
             r(0xE962, "Mouse pointer speed", "", Slider(mouse_speed, set_mouse_speed)),
             r(0xEFA5, "Touchpad", "Taps, gestures, scrolling, zooming", Sub("Touchpad")),
@@ -2017,13 +2284,13 @@ fn pages() -> Vec<Page> {
         top("Network & internet", 0xE701, vec![
             r(0, "", "", NetHero(connection)),
             r(0xE701, "Wi-Fi", "Connect, manage known networks, metered network", Sub("Wi-Fi")),
-            r(0xE839, "Ethernet", "Authentication, IP and DNS settings, metered network", Link("ms-settings:network-ethernet")),
-            r(0xE705, "VPN", "Add, connect, manage", Link("ms-settings:network-vpn")),
+            r(0xE839, "Ethernet", "Authentication, IP and DNS settings, metered network", Sub("Ethernet")),
+            r(0xE705, "VPN", "Add, connect, manage", Sub("VPN")),
             r(0xE704, "Mobile hotspot", "Share your internet connection", Link("ms-settings:network-mobilehotspot")),
             r(0xE709, "Airplane mode", "Stop wireless communication", ToggleMore(airplane, crate::qsx::set_airplane, "ms-settings:network-airplanemode")),
-            r(0xE968, "Proxy", "Proxy server for Wi-Fi and Ethernet connections", Link("ms-settings:network-proxy")),
+            r(0xE968, "Proxy", "Proxy server for Wi-Fi and Ethernet connections", Sub("Proxy")),
             r(0xE83C, "Dial-up", "Set up a dial-up internet connection", Link("ms-settings:network-dialup")),
-            r(0xE774, "Advanced network settings", "View all network adapters, network reset", Link("ms-settings:network-advancedsettings")),
+            r(0xE774, "Advanced network settings", "View all network adapters, network reset", Sub("Advanced network settings")),
         ]),
         top("Personalization", 0xE771, vec![
             r(0, "", "", ThemeHero(themes)),
@@ -2035,13 +2302,16 @@ fn pages() -> Vec<Page> {
             r(0xE144, "Text input", "Touch keyboard, voice typing, emoji and more, input method editor", Link("ms-settings:personalization-textinput")),
             r(0xE8FC, "Start", "Recent apps and items, folders", Sub("Start")),
             r(0xE90E, "Taskbar", "Taskbar behaviors, system pins", Sub("Taskbar")),
-            r(0xE8D2, "Fonts", "Install, manage", Link("ms-settings:fonts")),
+            r(0xE8D2, "Fonts", "Install, manage", Sub("Fonts")),
             r(0xE7F8, "Device usage", "Select all the ways you plan to use your device", Link("ms-settings:deviceusage")),
         ]),
         sub("Colors", "Personalization", vec![
             r(0xE790, "Choose your mode", "Change the colors that appear in Windows and your apps", Choice(color_mode, color_modes, set_color_mode)),
             r(0xEF1F, "Transparency effects", "Windows and surfaces appear translucent", Toggle(transparency, set_transparency)),
-            r(0xE790, "Accent color", "", Link("ms-settings:colors")),
+            r(0, "Accent color", "", Header),
+            r(0, "", "", Actions(accent_items, "Pick", accent_pick)),
+            r(0xE790, "Show accent color on Start and taskbar", "", Toggle(accent_on_start, set_accent_on_start)),
+            r(0xE790, "Show accent color on title bars and window borders", "", Toggle(accent_on_titles, set_accent_on_titles)),
         ]),
         sub("Game Mode", "Gaming", vec![
             r(0xE7FC, "Game Mode", "Turns off things in the background, like Windows updates and app notifications", Toggle(game_mode, set_game_mode)),
@@ -2111,7 +2381,9 @@ fn pages() -> Vec<Page> {
             r(0, "", "", Actions(recent_wallpapers, "Use", use_wallpaper)),
             r(0, "Rust UI", "", Header),
             r(0xE714, "Video wallpaper", "Rust UI plays this over the picture above", Info(video_wallpaper)),
-            r(0xE8B9, "Browse photos, solid color or slideshow", "In Windows' own page", Link("ms-settings:personalization-background")),
+            r(0, "Personalize your background", "", Header),
+            r(0, "", "", Actions(bg_items, "Choose", bg_pick)),
+            r(0xE8B9, "Slideshow", "In Windows' own page", Link("ms-settings:personalization-background")),
         ]),
         sub("Themes", "Personalization", vec![
             r(0, "Windows themes", "", Header),
@@ -2145,8 +2417,8 @@ fn pages() -> Vec<Page> {
             r(0xE701, "Wi-Fi", "", Toggle(wifi, set_wifi)),
             r(0, "Available networks", "", Header),
             r(0, "", "", Actions(wifi_list, "Connect", wifi_pick)),
-            r(0xE8F1, "Manage known networks", "Add, remove, and edit networks, in Windows' own page", Link("ms-settings:network-wifisettings")),
-            r(0xE7BA, "Hardware properties", "", Link("ms-settings:network-wifi")),
+            r(0xE8F1, "Manage known networks", "Add, remove, and edit networks, in Windows' own page", Sub("Known networks")),
+            r(0xE7BA, "Hardware properties", "", Sub("Wi-Fi properties")),
         ]),
         sub("Storage", "System", vec![
             r(0, "Drives", "", Header),
@@ -2203,6 +2475,51 @@ fn pages() -> Vec<Page> {
         ]),
         sub("Remote Desktop", "System", vec![
             r(0xE8AF, "Remote Desktop", "Connect to and use this PC from another device (changing it needs an administrator)", State(remote_desktop, "ms-settings:remotedesktop")),
+        ]),
+        sub("Cameras", "Bluetooth & devices", vec![
+            r(0, "Connected cameras", "", Header),
+            r(0, "", "", Actions(cameras, "Settings", camera_settings)),
+        ]),
+        sub("AutoPlay", "Bluetooth & devices", vec![
+            r(0xEC31, "Use AutoPlay for all media and devices", "", Toggle(autoplay, set_autoplay)),
+        ]),
+        sub("USB", "Bluetooth & devices", vec![
+            r(0xE88E, "Connection notifications", "Notify me if there are issues connecting to USB devices", Toggle(usb_notify, set_usb_notify)),
+        ]),
+        sub("Ethernet", "Network & internet", vec![
+            r(0xE839, "Properties", "", Facts(ethernet_facts)),
+        ]),
+        sub("VPN", "Network & internet", vec![
+            r(0, "VPN connections", "", Header),
+            r(0, "", "", Actions(vpn_list, "Connect", vpn_connect)),
+            r(0xE710, "Add VPN", "In Windows' own page", Link("ms-settings:network-vpn")),
+        ]),
+        sub("Proxy", "Network & internet", vec![
+            r(0, "Manual proxy setup", "", Header),
+            r(0xE968, "Use a proxy server", "", Toggle(proxy_on, set_proxy_on)),
+            r(0xE968, "Proxy address", "", Info(proxy_server)),
+            r(0, "Automatic proxy setup", "", Header),
+            r(0xE968, "Setup script", "", Info(proxy_script)),
+            r(0xE713, "Edit the addresses", "In Windows' own page", Link("ms-settings:network-proxy")),
+        ]),
+        sub("Advanced network settings", "Network & internet", vec![
+            r(0, "Network adapters", "", Header),
+            r(0, "", "", Actions(adapter_list, "Properties", open_adapters)),
+            r(0xE72C, "Network reset", "Reset all network adapters to factory settings (in Windows' own page)", Link("ms-settings:network-status")),
+        ]),
+        sub("Known networks", "Wi-Fi", vec![
+            r(0, "", "", Actions(known_networks, "Forget", forget_network)),
+        ]),
+        sub("Wi-Fi properties", "Wi-Fi", vec![
+            r(0xE701, "Properties", "", Facts(wifi_facts)),
+        ]),
+        sub("Taskbar icons", "Taskbar", vec![
+            r(0, "Other system tray icons", "", Header),
+            r(0, "", "", Senders(tray_icons, set_tray_icon)),
+        ]),
+        sub("Fonts", "Personalization", vec![
+            r(0, "Available fonts", "", Header),
+            r(0, "", "", Actions(font_list, "Open", open_font)),
         ]),
         sub("Multitasking", "System", vec![
             r(0xE7C4, "Snap windows", "Automatically resize and arrange windows on your screen", Toggle(snap_on, set_snap)),
@@ -2310,6 +2627,7 @@ fn pages() -> Vec<Page> {
             r(0xE8FD, "Combine taskbar buttons and hide labels", "", Choice(tb_combine, tb_combines, set_tb_combine)),
             r(0xE823, "Show seconds in system tray clock", "Uses more power", Toggle(tb_seconds, set_tb_seconds)),
             r(0xE71A, "End task", "Enable end task in taskbar by right click", Toggle(tb_endtask, set_tb_endtask)),
+            r(0xE9F5, "Other system tray icons", "Show or hide additional system tray icons", Sub("Taskbar icons")),
             r(0xE946, "These settings change Windows' own taskbar", "The Rust taskbar does not follow them yet", Link("ms-settings:taskbar")),
         ]),
         sub("Start", "Personalization", vec![
@@ -3715,6 +4033,21 @@ pub unsafe fn snapshot(path: &str, page: &str) -> windows::core::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn network_lists() {
+        assert_eq!(super::wlan_profiles("Profiles on interface Wi-Fi:
+
+User profiles
+-------------
+    All User Profile     : Home 5G
+    All User Profile     : cafe
+"), vec!["Home 5G", "cafe"]);
+        assert_eq!(super::pbk_entries("[Work VPN]
+MEDIA=rastapi
+[Home]
+"), vec!["Work VPN", "Home"]);
+    }
+
     #[test]
     fn system_page_helpers() {
         assert_eq!(super::gpu_label("GpuPreference=2;"), "High performance");
