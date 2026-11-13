@@ -105,12 +105,18 @@ pub fn position(text: &[u16], caret: usize) -> (usize, usize, usize) {
 /// ending before `from`; the search wraps around the end of the text. Both are UTF-16.
 /// ponytail: case folding is per UTF-16 unit (fine for everything but a few special letters).
 pub fn find(text: &[u16], needle: &[u16], from: usize, forward: bool) -> Option<usize> {
-    let (t, n) = (folded(text), folded(needle));
+    find_opts(text, needle, from, forward, false, false)
+}
+
+/// `find` with Notepad's two options: match case, and whole words only (no letter or digit on either side).
+pub fn find_opts(text: &[u16], needle: &[u16], from: usize, forward: bool, case: bool, whole: bool) -> Option<usize> {
+    let (t, n) = if case { (text.to_vec(), needle.to_vec()) } else { (folded(text), folded(needle)) };
+    let wordy = |c: u16| char::from_u32(c as u32).is_some_and(|c| c.is_alphanumeric() || c == '_');
     if n.is_empty() || n.len() > t.len() {
         return None;
     }
     let last = t.len() - n.len();
-    let at = |i: &usize| t[*i..*i + n.len()] == n[..];
+    let at = |i: &usize| t[*i..*i + n.len()] == n[..] && (!whole || ((*i == 0 || !wordy(t[*i - 1])) && (*i + n.len() >= t.len() || !wordy(t[*i + n.len()]))));
     if forward {
         (from.min(last + 1)..=last).chain(0..from.min(last + 1)).find(at)
     } else {
@@ -178,6 +184,51 @@ const STATUS: f32 = 33.0;
 const TAB_W: f32 = 200.0;
 const MENUS: [(&str, f32, f32); 3] = [("File", 4.0, 48.0), ("Edit", 52.0, 100.0), ("View", 104.0, 156.0)];
 const BASE_FONT: i32 = 15; // Consolas 11pt at 100%
+const TIME_DATE: usize = 16;
+const SPELL: usize = 25;
+const FONT: usize = 26;
+const MATCH_CASE: usize = 38;
+const WHOLE_WORD: usize = 39;
+static OPT_CASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static OPT_WORD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static OPT_SPELL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// The text font: face and pixel size at 100% zoom.
+static TEXT_FONT: std::sync::Mutex<(String, i32)> = std::sync::Mutex::new((String::new(), BASE_FONT));
+
+/// Extra settings: "spell=1", "case=0", "word=0", "font=Consolas", "size=15".
+pub fn parse_extra(t: &str) -> (bool, bool, bool, String, i32) {
+    let mut o = (true, false, false, "Consolas".to_string(), BASE_FONT);
+    for l in t.lines() {
+        match l.split_once('=') {
+            Some(("spell", v)) => o.0 = v.trim() != "0",
+            Some(("case", v)) => o.1 = v.trim() == "1",
+            Some(("word", v)) => o.2 = v.trim() == "1",
+            Some(("font", v)) if !v.trim().is_empty() => o.3 = v.trim().to_string(),
+            Some(("size", v)) => o.4 = v.trim().parse().unwrap_or(BASE_FONT).clamp(8, 72),
+            _ => {}
+        }
+    }
+    o
+}
+
+fn extra_file() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("shellbits").join("notepad-extra.txt")
+}
+
+fn load_extra() {
+    let (spell, case, word, face, size) = parse_extra(&std::fs::read_to_string(extra_file()).unwrap_or_default());
+    OPT_SPELL.store(spell, Relaxed);
+    OPT_CASE.store(case, Relaxed);
+    OPT_WORD.store(word, Relaxed);
+    *TEXT_FONT.lock().unwrap() = (face, size);
+}
+
+fn save_extra() {
+    let (face, size) = TEXT_FONT.lock().unwrap().clone();
+    let b = |v: bool| if v { "1" } else { "0" };
+    let _ = std::fs::create_dir_all(extra_file().parent().unwrap());
+    let _ = std::fs::write(extra_file(), format!("spell={}\ncase={}\nword={}\nfont={face}\nsize={size}\n", b(OPT_SPELL.load(Relaxed)), b(OPT_CASE.load(Relaxed)), b(OPT_WORD.load(Relaxed))));
+}
 
 // command ids (menus, shortcuts)
 const NEW: usize = 1;
@@ -329,7 +380,7 @@ unsafe fn search(hwnd: HWND, forward: bool) {
         String::from_utf16_lossy(&needle).trim().parse().ok().and_then(|n| line_start(&edit_text(edit), n)).map(|i| (i, i))
     } else {
         // forward: after the current match; backward: before it
-        find(&edit_text(edit), &needle, if forward { b as usize } else { a as usize }, forward).map(|i| (i, i + needle.len()))
+        find_opts(&edit_text(edit), &needle, if forward { b as usize } else { a as usize }, forward, OPT_CASE.load(Relaxed), OPT_WORD.load(Relaxed)).map(|i| (i, i + needle.len()))
     };
     if let Some((from, to)) = hit {
         SendMessageW(edit, EM_SETSEL, Some(WPARAM(from)), Some(LPARAM(to as isize)));
@@ -386,11 +437,114 @@ unsafe fn replace(hwnd: HWND, all: bool) {
     search(hwnd, true); // on to the next match
 }
 
+/// Format > Font: Windows' font dialog; the choice is kept for next time.
+unsafe fn pick_font(hwnd: HWND) {
+    use windows::Win32::UI::Controls::Dialogs::*;
+    let (face, size) = TEXT_FONT.lock().unwrap().clone();
+    let mut lf = LOGFONTW { lfHeight: -size, lfWeight: 400, ..Default::default() };
+    for (d, c) in lf.lfFaceName.iter_mut().zip(face.encode_utf16().take(31)) { *d = c; }
+    let mut cf = CHOOSEFONTW { lStructSize: std::mem::size_of::<CHOOSEFONTW>() as u32, hwndOwner: hwnd, lpLogFont: &mut lf, Flags: CF_SCREENFONTS | CF_INITTOLOGFONTSTRUCT | CF_NOVERTFONTS, ..Default::default() };
+    if ChooseFontW(&mut cf).as_bool() {
+        let n = lf.lfFaceName.iter().position(|&c| c == 0).unwrap_or(32);
+        let px = (cf.iPointSize as f32 / 10.0 * 96.0 / 72.0).round() as i32;
+        *TEXT_FONT.lock().unwrap() = (String::from_utf16_lossy(&lf.lfFaceName[..n]), px.clamp(8, 72));
+        save_extra();
+        set_font(hwnd);
+    }
+}
+
+/// The word around position `at` in `text`: (start, end).
+pub fn word_at(text: &[u16], at: usize) -> Option<(usize, usize)> {
+    let wordy = |c: u16| char::from_u32(c as u32).is_some_and(|c| c.is_alphabetic() || c == '\'');
+    if text.is_empty() { return None; }
+    let at = at.min(text.len() - 1);
+    if !wordy(text[at]) { return None; }
+    let a = (0..at).rev().take_while(|&i| wordy(text[i])).last().unwrap_or(at);
+    let b = (at..text.len()).take_while(|&i| wordy(text[i])).last().map_or(at, |i| i + 1);
+    Some((a, b))
+}
+
+/// Up to five spellings Windows suggests for a word.
+unsafe fn suggestions(word: &[u16]) -> Vec<String> {
+    let Some(sc) = checker() else { return Vec::new() };
+    let mut z = word.to_vec();
+    z.push(0);
+    let Ok(en) = sc.Suggest(PCWSTR(z.as_ptr())) else { return Vec::new() };
+    let mut out = Vec::new();
+    while out.len() < 5 {
+        let mut s = [windows::core::PWSTR::null()];
+        let mut got = 0u32;
+        if en.Next(&mut s, Some(&mut got)).is_err() || got == 0 { break; }
+        out.push(s[0].to_string().unwrap_or_default());
+        CoTaskMemFree(Some(s[0].0 as *const c_void));
+    }
+    out
+}
+
+/// Right-click on a misspelled word: Windows' suggestions, add to dictionary, ignore, then the usual edit commands.
+/// Returns false when the click is not on a misspelling (the control's own menu shows then).
+unsafe fn spell_menu(edit: HWND, lp: LPARAM) -> bool {
+    if !OPT_SPELL.load(Relaxed) || lp.0 == -1 {
+        return false;
+    }
+    let mut pt = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
+    let screen = pt;
+    let _ = ScreenToClient(edit, &mut pt);
+    let r = SendMessageW(edit, EM_CHARFROMPOS, None, Some(LPARAM(((pt.y as isize) << 16) | (pt.x as isize & 0xFFFF)))).0 as usize;
+    // the answer carries 16 bits each: rebuild the full index from the line's start
+    let line = (r >> 16) & 0xFFFF;
+    let start = SendMessageW(edit, EM_LINEINDEX, Some(WPARAM(line)), None).0.max(0) as usize;
+    let at = start + (((r & 0xFFFF) as isize - (start & 0xFFFF) as isize).rem_euclid(0x10000) as usize);
+    let text = edit_text(edit);
+    let Some((a, b)) = word_at(&text, at) else { return false };
+    let word = &text[a..b];
+    if misspelled(word).is_empty() {
+        return false;
+    }
+    let list = suggestions(word);
+    let m = CreatePopupMenu().unwrap_or_default();
+    for (k, s) in list.iter().enumerate() {
+        let _ = AppendMenuW(m, MF_STRING, 1000 + k, &HSTRING::from(s.as_str()));
+    }
+    if list.is_empty() {
+        let _ = AppendMenuW(m, MF_STRING | MF_GRAYED, 0, w!("No suggestions"));
+    }
+    let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
+    let _ = AppendMenuW(m, MF_STRING, 990, w!("Add to dictionary"));
+    let _ = AppendMenuW(m, MF_STRING, 991, w!("Ignore"));
+    let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
+    for (t, id) in [("Undo", UNDO), ("Cut", CUT), ("Copy", COPY), ("Paste", PASTE), ("Delete", DELETE), ("Select all", SELECT_ALL)] {
+        let _ = AppendMenuW(m, MF_STRING, id, &HSTRING::from(t));
+    }
+    let pick = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, screen.x, screen.y, None, edit, None).0 as usize;
+    let _ = DestroyMenu(m);
+    let w16 = String::from_utf16_lossy(word);
+    match pick {
+        k @ 1000..=1004 => {
+            let rep = utf16(&format!("{}\0", list[k - 1000]));
+            SendMessageW(edit, EM_SETSEL, Some(WPARAM(a)), Some(LPARAM(b as isize)));
+            SendMessageW(edit, EM_REPLACESEL, Some(WPARAM(1)), Some(LPARAM(rep.as_ptr() as isize)));
+        }
+        990 | 991 => {
+            if let Some(sc) = checker() {
+                let _ = if pick == 990 { sc.Add(&HSTRING::from(&w16)) } else { sc.Ignore(&HSTRING::from(&w16)) };
+            }
+        }
+        0 => {}
+        id => _ = PostMessageW(GetParent(edit).ok(), WM_COMMAND, WPARAM(id), LPARAM(0)),
+    }
+    CHECKED.with(|c| c.borrow_mut().0.clear()); // check the screen again
+    let _ = InvalidateRect(Some(edit), None, true);
+    true
+}
+
 unsafe fn set_font(hwnd: HWND) {
     let s = GetDpiForWindow(hwnd) as f32 / 96.0;
     let Some((edit, zoom)) = ST.with(|st| st.borrow().as_ref().map(|s| (s.edit, s.zoom))) else { return };
-    let px = (BASE_FONT as f32 * s * zoom as f32 / 100.0).round() as i32;
-    let f = CreateFontW(-px, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Consolas"));
+    let (face, base) = TEXT_FONT.lock().unwrap().clone();
+    let face = if face.is_empty() { "Consolas".to_string() } else { face };
+    let px = (base as f32 * s * zoom as f32 / 100.0).round() as i32;
+    let f = CreateFontW(-px, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, &HSTRING::from(face));
     SendMessageW(edit, WM_SETFONT, Some(WPARAM(f.0 as usize)), Some(LPARAM(1)));
     SendMessageW(edit, EM_SETMARGINS, Some(WPARAM((EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize)), Some(LPARAM((((16.0 * s) as isize) << 16) | (16.0 * s) as isize)));
     let old = ST.with(|st| st.borrow_mut().as_mut().map(|s| std::mem::replace(&mut s.font, f)));
@@ -738,6 +892,28 @@ unsafe fn command(hwnd: HWND, id: usize) {
             }
             search(hwnd, id == FIND_NEXT);
         }
+        SPELL | MATCH_CASE | WHOLE_WORD => {
+            let f = match id { SPELL => &OPT_SPELL, MATCH_CASE => &OPT_CASE, _ => &OPT_WORD };
+            f.fetch_xor(true, Relaxed);
+            save_extra();
+            if let Some(e) = ST.with(|st| st.borrow().as_ref().map(|s| s.edit)) {
+                let _ = InvalidateRect(Some(e), None, true);
+            }
+        }
+        FONT => pick_font(hwnd),
+        TIME_DATE => {
+            // like Notepad's F5: "9:41 PM 11/13/2026" in your own formats
+            use windows::Win32::Globalization::*;
+            let mut t = [0u16; 64];
+            let mut d = [0u16; 64];
+            let tn = GetTimeFormatEx(PCWSTR::null(), TIME_NOSECONDS, None, PCWSTR::null(), Some(&mut t)) as usize;
+            let dn = GetDateFormatEx(PCWSTR::null(), DATE_SHORTDATE, None, PCWSTR::null(), Some(&mut d), PCWSTR::null()) as usize;
+            let text = format!("{} {}", String::from_utf16_lossy(&t[..tn.saturating_sub(1)]), String::from_utf16_lossy(&d[..dn.saturating_sub(1)]));
+            if let Some(e) = ST.with(|st| st.borrow().as_ref().map(|s| s.edit)) {
+                let w = utf16(&format!("{text}\0"));
+                SendMessageW(e, EM_REPLACESEL, Some(WPARAM(1)), Some(LPARAM(w.as_ptr() as isize)));
+            }
+        }
         WRAP => {
             let now = ST.with(|st| st.borrow().as_ref().is_some_and(|s| s.wrap));
             set_wrap(hwnd, !now);
@@ -763,8 +939,8 @@ unsafe fn open_menu(hwnd: HWND, which: usize) {
     let (status, wrap) = ST.with(|st| st.borrow().as_ref().map(|s| (s.status, s.wrap))).unwrap_or((true, true));
     let items: &[(&str, usize)] = match which {
         0 => &[("New tab\tCtrl+N", NEW), ("Open\tCtrl+O", OPEN), ("Save\tCtrl+S", SAVE), ("Save as\tCtrl+Shift+S", SAVE_AS), ("", 0), ("Close tab\tCtrl+W", CLOSE_TAB), ("Exit", EXIT)],
-        1 => &[("Undo\tCtrl+Z", UNDO), ("", 0), ("Cut\tCtrl+X", CUT), ("Copy\tCtrl+C", COPY), ("Paste\tCtrl+V", PASTE), ("Delete\tDel", DELETE), ("", 0), ("Find\tCtrl+F", FIND), ("Find next\tF3", FIND_NEXT), ("Find previous\tShift+F3", FIND_PREV), ("Replace\tCtrl+H", REPLACE), ("Go to\tCtrl+G", GOTO), ("", 0), ("Select all\tCtrl+A", SELECT_ALL)],
-        _ => &[("Zoom in\tCtrl+Plus", ZOOM_IN), ("Zoom out\tCtrl+Minus", ZOOM_OUT), ("Restore default zoom\tCtrl+0", ZOOM_RESET), ("", 0), ("Word wrap", WRAP), ("Status bar", STATUS_BAR)],
+        1 => &[("Undo\tCtrl+Z", UNDO), ("", 0), ("Cut\tCtrl+X", CUT), ("Copy\tCtrl+C", COPY), ("Paste\tCtrl+V", PASTE), ("Delete\tDel", DELETE), ("", 0), ("Find\tCtrl+F", FIND), ("Find next\tF3", FIND_NEXT), ("Find previous\tShift+F3", FIND_PREV), ("Replace\tCtrl+H", REPLACE), ("Go to\tCtrl+G", GOTO), ("Match case", MATCH_CASE), ("Whole word", WHOLE_WORD), ("", 0), ("Select all\tCtrl+A", SELECT_ALL), ("Time/Date\tF5", TIME_DATE)],
+        _ => &[("Zoom in\tCtrl+Plus", ZOOM_IN), ("Zoom out\tCtrl+Minus", ZOOM_OUT), ("Restore default zoom\tCtrl+0", ZOOM_RESET), ("", 0), ("Word wrap", WRAP), ("Status bar", STATUS_BAR), ("Spell check", SPELL), ("", 0), ("Font...", FONT)],
     };
     let Ok(m) = CreatePopupMenu() else { return };
     for (label, id) in items {
@@ -772,7 +948,8 @@ unsafe fn open_menu(hwnd: HWND, which: usize) {
             let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
         } else {
             let wide = utf16(&format!("{label}\0"));
-            let _ = AppendMenuW(m, if (*id == STATUS_BAR && status) || (*id == WRAP && wrap) { MF_STRING | MF_CHECKED } else { MF_STRING }, *id, PCWSTR(wide.as_ptr()));
+            let on = match *id { STATUS_BAR => status, WRAP => wrap, SPELL => OPT_SPELL.load(Relaxed), MATCH_CASE => OPT_CASE.load(Relaxed), WHOLE_WORD => OPT_WORD.load(Relaxed), _ => false };
+            let _ = AppendMenuW(m, if on { MF_STRING | MF_CHECKED } else { MF_STRING }, *id, PCWSTR(wide.as_ptr()));
         }
     }
     let mut pt = POINT { x: (MENUS[which].1 * s) as i32, y: ((TABS + MENU - 2.0) * s) as i32 };
@@ -945,7 +1122,6 @@ unsafe fn draw(st: &State, w: f32, h: f32, maximized: bool) -> windows::core::Re
     Ok(())
 }
 
-/// The text control. Word wrap is fixed when an edit control is made, so switching it means making a new one.
 // ======================= spell check =======================
 
 thread_local! {
@@ -1052,6 +1228,7 @@ unsafe fn squiggles(edit: HWND) {
     ReleaseDC(Some(edit), hdc);
 }
 
+/// The text control. Word wrap is fixed when an edit control is made, so switching it means making a new one.
 unsafe fn make_edit(parent: HWND, wrap: bool) -> Option<HWND> {
     let across = if wrap { WINDOW_STYLE(0) } else { WS_HSCROLL | WINDOW_STYLE(ES_AUTOHSCROLL as u32) };
     let style = WS_CHILD | WS_VISIBLE | WS_VSCROLL | across | WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL | ES_NOHIDESEL | ES_WANTRETURN) as u32);
@@ -1091,8 +1268,17 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     if msg == WM_PAINT && id == 1 {
         // the text first, then red squiggles under misspelled words, like Windows' Notepad
         let r = DefSubclassProc(hwnd, msg, wp, lp);
-        squiggles(hwnd);
+        if OPT_SPELL.load(Relaxed) {
+            squiggles(hwnd);
+        }
         return r;
+    }
+    if msg == WM_CONTEXTMENU && id == 1 && spell_menu(hwnd, lp) {
+        return LRESULT(0);
+    }
+    if msg == WM_KEYDOWN && id == 1 && wp.0 == VK_F5.0 as usize {
+        let _ = PostMessageW(GetParent(hwnd).ok(), WM_COMMAND, WPARAM(TIME_DATE), LPARAM(0));
+        return LRESULT(0);
     }
     let post = |cmd: usize| _ = PostMessageW(GetParent(hwnd).ok(), WM_COMMAND, WPARAM(cmd), LPARAM(0));
     let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
@@ -1291,9 +1477,26 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             Some(Hit::ReplaceAll) => command(hwnd, REPLACE_ALL),
             None => {}
         },
+        WM_DROPFILES => {
+            // files dragged onto the window open in their own tabs
+            let drop = windows::Win32::UI::Shell::HDROP(wp.0 as *mut c_void);
+            let n = windows::Win32::UI::Shell::DragQueryFileW(drop, u32::MAX, None);
+            let mut paths = Vec::new();
+            for i in 0..n {
+                let mut buf = [0u16; 1024];
+                let len = windows::Win32::UI::Shell::DragQueryFileW(drop, i, Some(&mut buf)) as usize;
+                paths.push(String::from_utf16_lossy(&buf[..len]));
+            }
+            windows::Win32::UI::Shell::DragFinish(drop);
+            for p in paths {
+                open_file(hwnd, &p);
+            }
+        }
         WM_CLOSE => {
             // like Windows 11 Notepad: no questions, every tab comes back next time
-            save_session(hwnd);
+            if std::env::var_os("SHELLBITS_NOTEPAD_NOSESSION").is_none() {
+                save_session(hwnd);
+            }
             let _ = DestroyWindow(hwnd);
         }
         WM_DESTROY => {
@@ -1327,6 +1530,41 @@ unsafe fn make_gfx() -> windows::core::Result<(ID2D1DCRenderTarget, IDWriteFacto
 fn request_file() -> std::path::PathBuf {
     std::env::temp_dir().join("shellbits-notepad-open.txt")
 }
+/// `--snapshot-notepad out.bmp <file>`: the real window, placed off-screen (nothing appears) with no
+/// session read or written, captured once it has painted.
+pub unsafe fn snapshot(out: &str, file: &str) -> windows::core::Result<()> {
+    std::env::set_var("SHELLBITS_NOTEPAD_NOSESSION", "1");
+    let inst: HINSTANCE = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?.into();
+    let (w, hh) = (1140, 583);
+    show(inst, Some(file.to_string()));
+    let h = HWND(WIN.load(Relaxed) as *mut c_void);
+    let _ = SetWindowPos(h, None, -4000, -4000, w, hh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    let t0 = std::time::Instant::now();
+    let mut msg = MSG::default();
+    while t0.elapsed().as_millis() < 900 {
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    let wdc = GetDC(Some(h));
+    let mdc = CreateCompatibleDC(Some(wdc));
+    let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -hh, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
+    let mut bits = std::ptr::null_mut();
+    let dib = CreateDIBSection(Some(mdc), &bi, DIB_RGB_COLORS, &mut bits, None, 0)?;
+    let old = SelectObject(mdc, dib.into());
+    let _ = windows::Win32::Storage::Xps::PrintWindow(h, mdc, windows::Win32::Storage::Xps::PRINT_WINDOW_FLAGS(2)); // PW_RENDERFULLCONTENT
+    let _ = GdiFlush();
+    crate::photos::write_bmp(out, w, hh, std::slice::from_raw_parts(bits as *const u8, (w * hh * 4) as usize));
+    SelectObject(mdc, old);
+    let _ = DeleteObject(dib.into());
+    let _ = DeleteDC(mdc);
+    ReleaseDC(Some(h), wdc);
+    let _ = DestroyWindow(h);
+    Ok(())
+}
+
 /// From a second `shellbits --notepad <file>` process: leave the file name for the running one.
 pub fn request(path: &str) {
     let _ = std::fs::write(request_file(), path);
@@ -1342,6 +1580,7 @@ pub fn take_request() -> Option<String> {
 pub unsafe fn show(inst: HINSTANCE, path: Option<String>) {
     let mut h = HWND(WIN.load(Relaxed) as *mut c_void);
     if h.is_invalid() {
+        load_extra();
         let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst, lpszClassName: w!("shellbits_notepad"), hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() };
         RegisterClassW(&wc);
         let Ok(w_) = CreateWindowExW(WINDOW_EX_STYLE(0), w!("shellbits_notepad"), w!("Untitled - Notepad"), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 1140, 583, None, None, Some(inst), None) else { return };
@@ -1367,7 +1606,10 @@ pub unsafe fn show(inst: HINSTANCE, path: Option<String>) {
         set_font(h);
         arrange(h);
         SetTimer(Some(h), 1, 200, None);
-        restore_session(h);
+        windows::Win32::UI::Shell::DragAcceptFiles(h, true);
+        if std::env::var_os("SHELLBITS_NOTEPAD_NOSESSION").is_none() {
+            restore_session(h);
+        }
     }
     let _ = ShowWindow(h, if IsIconic(h).as_bool() { SW_RESTORE } else { SW_SHOW });
     crate::flyout::force_foreground(h);
@@ -1378,6 +1620,17 @@ pub unsafe fn show(inst: HINSTANCE, path: Option<String>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn find_options_and_words() {
+        let u = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        let t = u("Cat cat category");
+        assert_eq!(super::find_opts(&t, &u("cat"), 0, true, true, false), Some(4)); // match case skips "Cat"
+        assert_eq!(super::find_opts(&t, &u("cat"), 5, true, false, true), Some(0)); // whole word skips "category", wraps
+        assert_eq!(super::word_at(&u("the qick fox"), 6), Some((4, 8)));
+        assert_eq!(super::word_at(&u("a  b"), 1), None);
+        assert_eq!(super::parse_extra("spell=0\nfont=Cascadia Mono\nsize=18"), (false, false, false, "Cascadia Mono".to_string(), 18));
+    }
+
     #[test]
     fn finds_misspellings() {
         unsafe {

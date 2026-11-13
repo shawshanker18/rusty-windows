@@ -1800,8 +1800,10 @@ static SWALLOW_V_UP: AtomicBool = AtomicBool::new(false);
 static SWALLOW_SPACE_UP: AtomicBool = AtomicBool::new(false);
 static SWALLOW_DOT_UP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static SWALLOW_VK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-const SHELL_KEYS: [(u32, bool); 10] = [(b'E' as u32, false), (b'I' as u32, false), (b'S' as u32, true), (b'D' as u32, false), (b'M' as u32, false), (b'L' as u32, false), (0x25, false), (0x26, false), (0x27, false), (0x28, false)];
+// + Win+Home, Win+Pause, Win+comma, Win+Shift+Left/Right
+const SHELL_KEYS: [(u32, bool); 15] = [(0x24, false), (0x13, false), (0xBC, false), (0x25, true), (0x27, true), (b'E' as u32, false), (b'I' as u32, false), (b'S' as u32, true), (b'D' as u32, false), (b'M' as u32, false), (b'L' as u32, false), (0x25, false), (0x26, false), (0x27, false), (0x28, false)];
 static SWALLOW_R_UP: AtomicBool = AtomicBool::new(false);
+static SWALLOW_ESC_UP: AtomicBool = AtomicBool::new(false);
 static RCLICK_START: AtomicBool = AtomicBool::new(false);
 static CLICK_ZONE: AtomicU8 = AtomicU8::new(0); // 0 none, else ZONES index + 1
 // taskbar Start button, search box, network/volume/battery, clock/bell; screen pixels l,t,r,b (0s = not found)
@@ -1866,6 +1868,13 @@ pub unsafe fn on_key(k: &KBDLLHOOKSTRUCT, up: bool) -> bool {
         return false;
     }
     let win = k.vkCode == VK_LWIN.0 as u32 || k.vkCode == VK_RWIN.0 as u32;
+    // The "Win is down" flag must agree with the keyboard. If the Win key-up was ever missed (a UAC
+    // prompt, the lock screen, another program's hook), the flag stayed set and EVERY plain letter
+    // acted as a Win shortcut - S opened Search, typing was impossible, the language list stuck open.
+    if !win && WIN_STATE.load(Relaxed) != 0 && [VK_LWIN, VK_RWIN].iter().all(|v| GetAsyncKeyState(v.0 as i32) as u16 & 0x8000 == 0) {
+        WIN_STATE.store(0, Relaxed);
+        crate::lang::commit();
+    }
     if k.vkCode == b'A' as u32 {
         if !up && WIN_STATE.load(Relaxed) != 0 && !other_mods() {
             WIN_STATE.store(2, Relaxed);
@@ -1979,6 +1988,20 @@ pub unsafe fn on_key(k: &KBDLLHOOKSTRUCT, up: bool) -> bool {
             }
         }
     }
+    // Ctrl+Shift+Esc -> the Rust Task Manager (Windows' own opens otherwise)
+    if k.vkCode == VK_ESCAPE.0 as u32 && !win {
+        let down = |v: VIRTUAL_KEY| GetAsyncKeyState(v.0 as i32) as u16 & 0x8000 != 0;
+        if !up && down(VK_CONTROL) && down(VK_SHIFT) && !down(VK_MENU) && WIN_STATE.load(Relaxed) == 0 {
+            SWALLOW_ESC_UP.store(true, Relaxed);
+            if let Ok(f) = FindWindowW(w!("shellbits_flyout"), None) {
+                let _ = PostMessageW(Some(f), WM_HOTKEY, WPARAM(crate::TASKMGR_ID as usize), LPARAM(0));
+            }
+            return true;
+        }
+        if up && SWALLOW_ESC_UP.swap(false, Relaxed) {
+            return true;
+        }
+    }
     // as the shell: the Win shortcuts Explorer would otherwise provide (Win+E, D, I, M, L, arrows, Shift+S)
     if crate::session::SHELL.load(Relaxed) && !win {
         if !up && WIN_STATE.load(Relaxed) != 0 {
@@ -2003,6 +2026,10 @@ pub unsafe fn on_key(k: &KBDLLHOOKSTRUCT, up: bool) -> bool {
             }
         }
         if up && SWALLOW_VK.load(Relaxed) == k.vkCode && SWALLOW_VK.swap(0, Relaxed) != 0 {
+            if k.vkCode == 0xBC {
+                // Win+comma peeks: the desktop shows while the key is held, the windows come back on release
+                std::thread::spawn(|| crate::session::show_desktop(true));
+            }
             return true;
         }
     }

@@ -103,10 +103,25 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 let (w_, h) = ((W * s) as i32, ((PAD * 2.0 + ROW * list.len() as f32) * s) as i32);
                 let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), mi.rcWork.right - w_ - (12.0 * s) as i32, mi.rcWork.bottom - h - (12.0 * s) as i32, w_, h, SWP_SHOWWINDOW | SWP_NOACTIVATE);
                 OPEN.store(true, Relaxed);
+                // a safety net: if the hook ever misses the Win key going up, the list must not stay
+                // on screen - check the key itself every 100 ms while open
+                SetTimer(Some(hwnd), 1, 100, None);
             }
             let _ = InvalidateRect(Some(hwnd), None, true);
         }
+        WM_TIMER => {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LWIN, VK_RWIN};
+            let held = [VK_LWIN, VK_RWIN].iter().any(|k| GetAsyncKeyState(k.0 as i32) as u16 & 0x8000 != 0);
+            if !held || !OPEN.load(Relaxed) {
+                let _ = KillTimer(Some(hwnd), 1);
+                let _ = PostMessageW(Some(hwnd), WM_LANG_COMMIT, WPARAM(0), LPARAM(0));
+            }
+        }
         WM_LANG_COMMIT => {
+            let _ = KillTimer(Some(hwnd), 1);
+            if !OPEN.load(Relaxed) {
+                let _ = ShowWindow(hwnd, SW_HIDE); // never leave it showing, whatever state it thinks it is in
+            }
             if OPEN.swap(false, Relaxed) {
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 let list = layouts();

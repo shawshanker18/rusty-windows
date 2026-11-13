@@ -196,6 +196,13 @@ pub fn run_startup() {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn window_keeps_its_place_on_the_other_monitor() {
+        use windows::Win32::Foundation::RECT;
+        let r = super::move_between(RECT { left: 960, top: 0, right: 1920, bottom: 540 }, RECT { left: 0, top: 0, right: 1920, bottom: 1080 }, RECT { left: 1920, top: 0, right: 4480, bottom: 1440 });
+        assert_eq!((r.left, r.top, r.right - r.left), (3200, 0, 960));
+    }
+
+    #[test]
     fn show_desktop_spares_the_shell() {
         assert!(super::minimisable("Chrome_WidgetWin_1"));
         assert!(super::minimisable("shellbits_settings"));
@@ -239,7 +246,7 @@ pub static DESKTOP_UP: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// Show desktop leaves the shell's own surfaces alone (desktop, wallpaper, taskbar, panels): only
 /// app windows go down, ours included (Settings, File Explorer, Claude).
 pub fn minimisable(class: &str) -> bool {
-    !class.starts_with("shellbits_") || matches!(class, "shellbits_settings" | "shellbits_files" | "shellbits_claude")
+    !class.starts_with("shellbits_") || matches!(class, "shellbits_settings" | "shellbits_files" | "shellbits_claude" | "shellbits_photos" | "shellbits_taskmgr" | "shellbits_calc" | "shellbits_notepad")
 }
 
 /// Win+D / the taskbar corner: minimize everything, or bring it all back.
@@ -331,6 +338,64 @@ pub fn show_desktop(toggle: bool) {
 }
 
 /// Win+<key> while we are the shell. Returns true if we handled it.
+/// Win+Home: every app window but the one in front goes down.
+unsafe fn minimise_others() {
+    unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> windows::core::BOOL {
+        let keep = HWND(lp.0 as *mut core::ffi::c_void);
+        let mut buf = [0u16; 128];
+        let n = GetClassNameW(h, &mut buf) as usize;
+        let class = String::from_utf16_lossy(&buf[..n]);
+        if h != keep && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() && GetWindow(h, GW_OWNER).map_or(true, |o| o.is_invalid())
+            && GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 == 0 && GetWindowTextLengthW(h) > 0
+            && minimisable(&class) && class != "Progman" && class != "Shell_TrayWnd" {
+            let _ = ShowWindowAsync(h, SW_MINIMIZE);
+        }
+        true.into()
+    }
+    let fg = GetForegroundWindow();
+    let _ = EnumWindows(Some(each), LPARAM(fg.0 as isize));
+}
+
+/// Where a window's rectangle lands on another monitor's work area: same place relative to the
+/// work area, shrunk to fit.
+pub fn move_between(r: RECT, from: RECT, to: RECT) -> RECT {
+    let (w, h) = ((r.right - r.left).min(to.right - to.left), (r.bottom - r.top).min(to.bottom - to.top));
+    let fx = |v: i32, a: i32, b: i32, c: i32, d: i32| if b > a { c + ((v - a) as i64 * (d - c) as i64 / (b - a) as i64) as i32 } else { c };
+    let left = fx(r.left, from.left, from.right, to.left, to.right).clamp(to.left, to.right - w);
+    let top = fx(r.top, from.top, from.bottom, to.top, to.bottom).clamp(to.top, to.bottom - h);
+    RECT { left, top, right: left + w, bottom: top + h }
+}
+
+/// Win+Shift+Left/Right: the window moves to the next monitor that way (wraps round).
+unsafe fn other_monitor(h: HWND, right: bool) {
+    use windows::Win32::Graphics::Gdi::*;
+    unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, lp: LPARAM) -> windows::core::BOOL {
+        (*(lp.0 as *mut Vec<HMONITOR>)).push(m);
+        true.into()
+    }
+    let mut mons: Vec<HMONITOR> = Vec::new();
+    let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut mons as *mut _ as isize));
+    if mons.len() < 2 {
+        return;
+    }
+    let info = |m: HMONITOR| { let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() }; let _ = GetMonitorInfoW(m, &mut mi); mi.rcWork };
+    mons.sort_by_key(|m| info(*m).left);
+    let cur = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+    let i = mons.iter().position(|m| *m == cur).unwrap_or(0);
+    let j = if right { (i + 1) % mons.len() } else { (i + mons.len() - 1) % mons.len() };
+    let zoomed = IsZoomed(h).as_bool();
+    if zoomed {
+        let _ = ShowWindow(h, SW_RESTORE);
+    }
+    let mut r = RECT::default();
+    let _ = GetWindowRect(h, &mut r);
+    let n = move_between(r, info(mons[i]), info(mons[j]));
+    let _ = SetWindowPos(h, None, n.left, n.top, n.right - n.left, n.bottom - n.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    if zoomed {
+        let _ = ShowWindow(h, SW_MAXIMIZE);
+    }
+}
+
 pub fn hotkey(vk: u32, shift: bool) -> bool {
     let open = |s: PCWSTR| unsafe {
         ShellExecuteW(None, w!("open"), s, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
@@ -348,6 +413,15 @@ pub fn hotkey(vk: u32, shift: bool) -> bool {
             }
             (b'D', false) => show_desktop(true),
             (b'M', false) => show_desktop(false),
+            (0x24, false) => minimise_others(),
+            (0x13, false) => open(w!("ms-settings:about")),
+            (0xBC, false) => show_desktop(true), // peek; the release brings the windows back
+            (0x25 | 0x27, true) => {
+                let fg = GetForegroundWindow();
+                if !fg.is_invalid() {
+                    other_monitor(fg, vk == 0x27);
+                }
+            }
             (b'L', false) => {
                 let _ = windows::Win32::System::Shutdown::LockWorkStation();
             }

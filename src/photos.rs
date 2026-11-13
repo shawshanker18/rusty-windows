@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
 
-use windows::core::{w, HSTRING};
+use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -68,10 +68,37 @@ pub fn size_text(bytes: u64) -> String {
     }
 }
 
+/// "2025:11:08 21:51:53" (the camera's date) -> "8 Nov 2025, 21:51".
+pub fn exif_date(t: &str) -> Option<String> {
+    let (d, tm) = t.trim().trim_end_matches('\0').split_once(' ')?;
+    let p: Vec<u32> = d.split(':').filter_map(|x| x.parse().ok()).collect();
+    if p.len() != 3 || !(1..=12).contains(&p[1]) { return None; }
+    const M: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    Some(format!("{} {} {}, {}", p[2], M[p[1] as usize - 1], p[0], tm.get(..5)?))
+}
+
+/// The picture area: the window less the toolbar, the film strip and the info pane when shown.
+fn view(st: &State, w: f32, h: f32) -> (f32, f32) {
+    (w - if st.info { INFO } else { 0.0 }, h - BAR - if st.strip { STRIP } else { 0.0 })
+}
+
+/// Saved window rectangle "x y w h maximised".
+pub fn parse_place(t: &str) -> Option<(i32, i32, i32, i32, bool)> {
+    let v: Vec<i32> = t.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+    (v.len() == 5 && v[2] >= 300 && v[3] >= 200).then(|| (v[0], v[1], v[2], v[3], v[4] == 1))
+}
+
+fn place_file() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("shellbits").join("photos.txt")
+}
+
 // ======================= state =======================
 
 #[derive(Clone, Copy, PartialEq)]
-enum Act { Prev, Next, ZoomIn, ZoomOut, Fit, Rotate, Folder }
+enum Act { Prev, Next, ZoomIn, ZoomOut, Fit, Rotate, Folder, More, Thumb(usize) }
+
+const STRIP: f32 = 84.0; // the film strip above the toolbar
+const INFO: f32 = 300.0;  // the file info pane at the right
 
 struct Pic {
     bmp: ID2D1Bitmap,
@@ -95,6 +122,11 @@ struct State {
     hover: Option<Act>,
     hits: Vec<(D2D_RECT_F, Act)>,
     full_screen: Option<WINDOWPLACEMENT>,
+    strip: bool,
+    info: bool,
+    slideshow: bool,
+    thumbs: std::collections::HashMap<usize, Option<ID2D1Bitmap>>,
+    meta: Vec<(String, String)>,
     rt: Option<ID2D1DCRenderTarget>,
     dw: Option<IDWriteFactory>,
 }
@@ -144,7 +176,47 @@ unsafe fn decode(path: &str, max: u32) -> Option<(u32, u32, (u32, u32), Vec<u8>)
     Some((ow, oh, if turns % 2 == 1 { (h, w) } else { (w, h) }, px))
 }
 
+/// Date taken, camera and file facts for the info pane.
+unsafe fn read_meta(path: &str, full: (u32, u32), bytes: u64) -> Vec<(String, String)> {
+    let mut out = vec![("Name".to_string(), std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())];
+    let text = |q: &IWICMetadataQueryReader, k: &str| -> Option<String> {
+        use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PROPVARIANT};
+        use windows::Win32::System::Variant::VT_LPSTR;
+        let mut v = PROPVARIANT::default();
+        q.GetMetadataByName(&HSTRING::from(k), &mut v).ok()?;
+        let inner = &v.Anonymous.Anonymous;
+        let r = (inner.vt == VT_LPSTR).then(|| inner.Anonymous.pszVal.to_string().ok()).flatten();
+        let _ = PropVariantClear(&mut v);
+        r.map(|s| s.trim().trim_end_matches('\0').to_string()).filter(|s| !s.is_empty())
+    };
+    if let Some(q) = CoCreateInstance::<_, IWICImagingFactory>(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()
+        .and_then(|wic| wic.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok())
+        .and_then(|d| d.GetFrame(0).ok()).and_then(|f| f.GetMetadataQueryReader().ok()) {
+        if let Some(d) = text(&q, "/app1/ifd/exif/{ushort=36867}").and_then(|d| exif_date(&d)) {
+            out.push(("Date taken".into(), d));
+        }
+        let cam = [text(&q, "/app1/ifd/{ushort=271}"), text(&q, "/app1/ifd/{ushort=272}")].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        if !cam.is_empty() {
+            out.push(("Camera".into(), cam));
+        }
+    }
+    out.push(("Dimensions".into(), format!("{} x {}", full.0, full.1)));
+    out.push(("Size".into(), size_text(bytes)));
+    if let Ok(m) = std::fs::metadata(path).and_then(|m| m.modified()) {
+        let secs = m.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let ft = FILETIME { dwLowDateTime: ((secs + 11_644_473_600) * 10_000_000) as u32, dwHighDateTime: (((secs + 11_644_473_600) * 10_000_000) >> 32) as u32 };
+        let (mut local, mut sys) = (FILETIME::default(), SYSTEMTIME::default());
+        if windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime(&ft, &mut local).is_ok() && windows::Win32::System::Time::FileTimeToSystemTime(&local, &mut sys).is_ok() {
+            const M: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+            out.push(("Modified".into(), format!("{} {} {}, {}:{:02}", sys.wDay, M[(sys.wMonth.clamp(1, 12) - 1) as usize], sys.wYear, sys.wHour, sys.wMinute)));
+        }
+    }
+    out.push(("Folder".into(), std::path::Path::new(path).parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default()));
+    out
+}
+
 unsafe fn load(st: &mut State) {
+    st.meta.clear();
     st.pic = None;
     st.error = false;
     st.zoom = None;
@@ -159,7 +231,11 @@ unsafe fn load(st: &mut State) {
         Some((w, h, full, px)) => {
             let props = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0 };
             match rt.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(px.as_ptr() as *const c_void), w * 4, &props) {
-                Ok(bmp) => st.pic = Some(Pic { bmp, w: w as f32, h: h as f32, full, bytes: std::fs::metadata(&path).map_or(0, |m| m.len()) }),
+                Ok(bmp) => {
+                    let bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
+                    st.meta = read_meta(&p, full, bytes);
+                    st.pic = Some(Pic { bmp, w: w as f32, h: h as f32, full, bytes });
+                }
                 Err(_) => st.error = true,
             }
         }
@@ -176,6 +252,7 @@ unsafe fn set_file(st: &mut State, path: &str) {
     let (list, i) = siblings(&names, &cur);
     // a file without a picture extension still opens on its own
     (st.list, st.i) = if list.is_empty() { (vec![cur], 0) } else { (list, i) };
+    st.thumbs.clear();
     load(st);
 }
 
@@ -217,47 +294,101 @@ unsafe fn draw(st: &mut State, w: f32, h: f32) -> windows::core::Result<()> {
     let (white, soft) = (b(0xFFFFFF)?, b(0xBDBDBD)?);
     let small = font(13.0, DWRITE_TEXT_ALIGNMENT_LEADING)?;
     let mut hits = Vec::new();
-    let vh = h - BAR;
+    let (pw, vh) = view(st, w, h);
+    let bar = h - BAR;
 
     // the picture
-    let s = scale(st, w, vh);
+    let s = scale(st, pw, vh);
+    rt.PushAxisAlignedClip(&rect(0.0, 0.0, pw, vh), D2D1_ANTIALIAS_MODE_ALIASED);
     if let Some(p) = &st.pic {
         let (c, sn) = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)][st.rot as usize % 4];
-        let (cx, cy) = (w / 2.0 + st.pan.0, vh / 2.0 + st.pan.1);
+        let (cx, cy) = (pw / 2.0 + st.pan.0, vh / 2.0 + st.pan.1);
         rt.SetTransform(&windows_numerics::Matrix3x2 { M11: s * c, M12: s * sn, M21: -s * sn, M22: s * c, M31: cx, M32: cy });
-        let mode = if s < 1.0 { D2D1_BITMAP_INTERPOLATION_MODE_LINEAR } else { D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR };
-        rt.DrawBitmap(&p.bmp, Some(&rect(-p.w / 2.0, -p.h / 2.0, p.w / 2.0, p.h / 2.0)), 1.0, if s > 2.0 { mode } else { D2D1_BITMAP_INTERPOLATION_MODE_LINEAR }, None);
+        let mode = if s > 2.0 { D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR } else { D2D1_BITMAP_INTERPOLATION_MODE_LINEAR };
+        rt.DrawBitmap(&p.bmp, Some(&rect(-p.w / 2.0, -p.h / 2.0, p.w / 2.0, p.h / 2.0)), 1.0, mode, None);
         rt.SetTransform(&windows_numerics::Matrix3x2::identity());
     } else if st.error {
         let msg = "This file can't be shown. It may be damaged, or in a format Windows has no decoder for.";
-        txt(msg, &font(15.0, DWRITE_TEXT_ALIGNMENT_CENTER)?, rect(0.0, 0.0, w, vh), &soft);
+        txt(msg, &font(15.0, DWRITE_TEXT_ALIGNMENT_CENTER)?, rect(0.0, 0.0, pw, vh), &soft);
     }
+    rt.PopAxisAlignedClip();
 
     // previous / next: round buttons at the sides, shown when there is somewhere to go
-    let mut side = |act: Act, x: f32, g: &str, show: bool| -> windows::core::Result<()> {
-        if !show { return Ok(()); }
-        let r = rect(x, vh / 2.0 - 20.0, x + 40.0, vh / 2.0 + 20.0);
-        rt.FillRoundedRectangle(&rrect(r, 20.0), &b(if st.hover == Some(act) { 0x4A4A4A } else { 0x2E2E2E })?);
-        txt(g, &glyphs, r, &white);
-        hits.push((r, act));
-        Ok(())
-    };
-    side(Act::Prev, 16.0, "\u{E76B}", st.i > 0)?;
-    side(Act::Next, w - 56.0, "\u{E76C}", st.i + 1 < st.list.len())?;
+    if !st.slideshow {
+        let mut side = |act: Act, x: f32, g: &str, show: bool| -> windows::core::Result<()> {
+            if !show { return Ok(()); }
+            let r = rect(x, vh / 2.0 - 20.0, x + 40.0, vh / 2.0 + 20.0);
+            rt.FillRoundedRectangle(&rrect(r, 20.0), &b(if st.hover == Some(act) { 0x4A4A4A } else { 0x2E2E2E })?);
+            txt(g, &glyphs, r, &white);
+            hits.push((r, act));
+            Ok(())
+        };
+        side(Act::Prev, 16.0, "\u{E76B}", st.i > 0)?;
+        side(Act::Next, pw - 56.0, "\u{E76C}", st.i + 1 < st.list.len())?;
+    }
+
+    // film strip: the neighbours, the current one outlined
+    if st.strip {
+        rt.FillRectangle(&rect(0.0, vh, pw, bar), &b(0x191919)?);
+        let cell = 76.0;
+        let n = ((pw - 16.0) / cell).max(1.0) as usize;
+        let first = st.i.saturating_sub(n / 2).min(st.list.len().saturating_sub(n));
+        for (k, idx) in (first..st.list.len()).take(n).enumerate() {
+            let r = rect(8.0 + k as f32 * cell + (pw - 16.0 - n.min(st.list.len()) as f32 * cell) / 2.0, vh + 10.0, 0.0, bar - 10.0);
+            let r = rect(r.left, r.top, r.left + cell - 8.0, r.bottom);
+            if !st.thumbs.contains_key(&idx) {
+                let path = std::path::Path::new(&st.folder).join(&st.list[idx]).to_string_lossy().to_string();
+                let bmp = decode(&path, 128).and_then(|(tw, th, _, px)| {
+                    let props = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0 };
+                    rt.CreateBitmap(D2D_SIZE_U { width: tw, height: th }, Some(px.as_ptr() as *const c_void), tw * 4, &props).ok()
+                });
+                st.thumbs.insert(idx, bmp);
+            }
+            rt.FillRectangle(&r, &b(0x262626)?);
+            if let Some(Some(t)) = st.thumbs.get(&idx) {
+                let sz = t.GetSize();
+                let k2 = ((r.right - r.left) / sz.width).min((r.bottom - r.top) / sz.height);
+                let (tw, th) = (sz.width * k2, sz.height * k2);
+                let (tx, ty) = (r.left + (r.right - r.left - tw) / 2.0, r.top + (r.bottom - r.top - th) / 2.0);
+                rt.DrawBitmap(t, Some(&rect(tx, ty, tx + tw, ty + th)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+            }
+            if idx == st.i {
+                rt.DrawRoundedRectangle(&rrect(rect(r.left - 2.0, r.top - 2.0, r.right + 2.0, r.bottom + 2.0), 3.0), &b(0x4CC2FF)?, 2.0, None);
+            }
+            hits.push((r, Act::Thumb(idx)));
+        }
+    }
+
+    // file info pane
+    if st.info {
+        let x = w - INFO;
+        rt.FillRectangle(&rect(x, 0.0, w, bar), &b(0x202020)?);
+        rt.FillRectangle(&rect(x, 0.0, x + 1.0, bar), &b(0x2E2E2E)?);
+        txt("File information", &font(16.0, DWRITE_TEXT_ALIGNMENT_LEADING)?, rect(x + 20.0, 12.0, w - 12.0, 44.0), &white);
+        let wrap = font(13.0, DWRITE_TEXT_ALIGNMENT_LEADING)?;
+        wrap.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+        let mut y = 56.0;
+        for (k, v) in &st.meta {
+            txt(k, &font(12.0, DWRITE_TEXT_ALIGNMENT_LEADING)?, rect(x + 20.0, y, w - 12.0, y + 18.0), &soft);
+            let lines = 1.0 + (v.len() as f32 * 7.0 / (INFO - 40.0)).floor();
+            txt(v, &wrap, rect(x + 20.0, y + 18.0, w - 16.0, y + 18.0 + lines * 19.0), &white);
+            y += 30.0 + lines * 19.0;
+        }
+    }
 
     // bottom toolbar
-    rt.FillRectangle(&rect(0.0, vh, w, h), &b(0x202020)?);
-    rt.FillRectangle(&rect(0.0, vh, w, vh + 1.0), &b(0x2E2E2E)?);
+    rt.FillRectangle(&rect(0.0, bar, w, h), &b(0x202020)?);
+    rt.FillRectangle(&rect(0.0, bar, w, bar + 1.0), &b(0x2E2E2E)?);
     let name = st.list.get(st.i).cloned().unwrap_or_default();
     let info = match &st.pic {
         Some(p) => format!("{name}    {} x {}    {}", p.full.0, p.full.1, size_text(p.bytes)),
         None => name,
     };
-    txt(&info, &small, rect(16.0, vh, w / 2.0, h), &soft);
+    txt(&info, &small, rect(16.0, bar, w / 2.0, h), &soft);
     let mut bx = w - 16.0;
     let mut button = |act: Act, g: &str, label: Option<String>| -> windows::core::Result<()> {
         let bw = if label.is_some() { 64.0 } else { 36.0 };
-        let r = rect(bx - bw, vh + 8.0, bx, h - 8.0);
+        let r = rect(bx - bw, bar + 8.0, bx, h - 8.0);
         if st.hover == Some(act) {
             rt.FillRoundedRectangle(&rrect(r, 4.0), &b(0x2D2D2D)?);
         }
@@ -269,6 +400,7 @@ unsafe fn draw(st: &mut State, w: f32, h: f32) -> windows::core::Result<()> {
         bx -= bw + 4.0;
         Ok(())
     };
+    button(Act::More, "\u{E712}", None)?;
     button(Act::Folder, "\u{E838}", None)?;
     button(Act::Rotate, "\u{E7AD}", None)?;
     button(Act::Fit, "\u{E9A6}", None)?;
@@ -277,7 +409,7 @@ unsafe fn draw(st: &mut State, w: f32, h: f32) -> windows::core::Result<()> {
     button(Act::ZoomOut, "\u{E71F}", None)?;
     if st.list.len() > 1 {
         let t = format!("{} of {}", st.i + 1, st.list.len());
-        txt(&t, &font(13.0, DWRITE_TEXT_ALIGNMENT_TRAILING)?, rect(bx - 120.0, vh, bx - 8.0, h), &soft);
+        txt(&t, &font(13.0, DWRITE_TEXT_ALIGNMENT_TRAILING)?, rect(bx - 120.0, bar, bx - 8.0, h), &soft);
     }
     st.hits = hits;
     Ok(())
@@ -316,6 +448,8 @@ unsafe fn act(hwnd: HWND, st: &mut State, a: Act, vw: f32, vh: f32) {
         Act::ZoomOut => zoom_by(st, 0.8, mid, vw, vh),
         Act::Fit => { st.zoom = None; st.pan = (0.0, 0.0); }
         Act::Rotate => st.rot = (st.rot + 1) % 4,
+        Act::Thumb(i) => { let d = i as isize - st.i as isize; step(hwnd, st, d) }
+        Act::More => {} // the menu runs from the window procedure, with nothing borrowed
         Act::Folder => {
             // the folder in our own File Explorer, the picture selected by name is not done
             crate::files::request(&st.folder);
@@ -324,6 +458,107 @@ unsafe fn act(hwnd: HWND, st: &mut State, a: Act, vw: f32, vh: f32) {
             }
         }
     }
+}
+
+const CMD_SLIDES: usize = 1;
+const CMD_STRIP: usize = 2;
+const CMD_INFO: usize = 3;
+const CMD_COPY: usize = 4;
+const CMD_WALL: usize = 5;
+const CMD_PAINT: usize = 6;
+const CMD_DELETE: usize = 7;
+
+unsafe fn current_path() -> Option<String> {
+    ST.with(|s| { let st = s.borrow(); st.list.get(st.i).map(|n| std::path::Path::new(&st.folder).join(n).to_string_lossy().to_string()) })
+}
+
+unsafe fn more_menu(hwnd: HWND, x: i32, y: i32) {
+    let m = CreatePopupMenu().unwrap_or_default();
+    for (id, t) in [(CMD_SLIDES, "Slideshow\tF5"), (CMD_STRIP, "Film strip\tS"), (CMD_INFO, "File information\tI"), (0, ""), (CMD_COPY, "Copy\tCtrl+C"), (CMD_WALL, "Set as desktop background"), (CMD_PAINT, "Edit in Paint"), (0, ""), (CMD_DELETE, "Delete\tDel")] {
+        if id == 0 { let _ = AppendMenuW(m, MF_SEPARATOR, 0, None); } else { let _ = AppendMenuW(m, MF_STRING, id, &HSTRING::from(t)); }
+    }
+    let mut pt = POINT { x, y };
+    let _ = ClientToScreen(hwnd, &mut pt);
+    let pick = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_RIGHTALIGN, pt.x, pt.y, None, hwnd, None).0 as usize;
+    let _ = DestroyMenu(m);
+    command(hwnd, pick);
+}
+
+/// Copy the picture: as a picture (CF_DIB) and as a file (CF_HDROP), so it pastes into chats and folders alike.
+unsafe fn copy_picture(hwnd: HWND, path: &str) {
+    use windows::Win32::System::DataExchange::*;
+    use windows::Win32::System::Memory::*;
+    let Some((w, h, _, px)) = decode(path, 8192) else { return };
+    if OpenClipboard(Some(hwnd)).is_err() { return; }
+    let _ = EmptyClipboard();
+    if let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, 40 + px.len()) {
+        let p = GlobalLock(g) as *mut u8;
+        if !p.is_null() {
+            let hdr = BITMAPINFOHEADER { biSize: 40, biWidth: w as i32, biHeight: h as i32, biPlanes: 1, biBitCount: 32, biSizeImage: px.len() as u32, ..Default::default() };
+            std::ptr::copy_nonoverlapping(&hdr as *const _ as *const u8, p, 40);
+            let row = (w * 4) as usize;
+            for y in 0..h as usize { // bottom-up rows
+                std::ptr::copy_nonoverlapping(px.as_ptr().add((h as usize - 1 - y) * row), p.add(40 + y * row), row);
+            }
+            let _ = GlobalUnlock(g);
+            let _ = SetClipboardData(8, Some(HANDLE(g.0))); // CF_DIB
+        }
+    }
+    let wide: Vec<u16> = path.encode_utf16().chain([0, 0]).collect();
+    if let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, 20 + wide.len() * 2) {
+        let p = GlobalLock(g) as *mut u8;
+        if !p.is_null() {
+            let head: [u32; 5] = [20, 0, 0, 0, 1]; // DROPFILES: pFiles, pt, fNC, fWide
+            std::ptr::copy_nonoverlapping(head.as_ptr() as *const u8, p, 20);
+            std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, p.add(20), wide.len() * 2);
+            let _ = GlobalUnlock(g);
+            let _ = SetClipboardData(15, Some(HANDLE(g.0))); // CF_HDROP
+        }
+    }
+    let _ = CloseClipboard();
+}
+
+unsafe fn command(hwnd: HWND, id: usize) {
+    let Some(path) = current_path() else { return };
+    match id {
+        CMD_SLIDES => {
+            let on = ST.with(|s| { let mut st = s.borrow_mut(); st.slideshow = !st.slideshow; if st.slideshow && st.full_screen.is_none() { toggle_full(hwnd, &mut st); } if !st.slideshow && st.full_screen.is_some() { toggle_full(hwnd, &mut st); } st.slideshow });
+            if on { SetTimer(Some(hwnd), 2, 3000, None); } else { let _ = KillTimer(Some(hwnd), 2); }
+        }
+        CMD_STRIP => ST.with(|s| { let mut st = s.borrow_mut(); st.strip = !st.strip; }),
+        CMD_INFO => ST.with(|s| { let mut st = s.borrow_mut(); st.info = !st.info; }),
+        CMD_COPY => copy_picture(hwnd, &path),
+        CMD_WALL => {
+            // Windows' wallpaper setting (the Rust UI's video wallpaper, when playing, stays in front of it)
+            let w: Vec<u16> = path.encode_utf16().chain([0]).collect();
+            let _ = SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, Some(w.as_ptr() as *mut c_void), SPIF_UPDATEINIFILE | SPIF_SENDWININICHANGE);
+        }
+        CMD_PAINT => {
+            windows::Win32::UI::Shell::ShellExecuteW(Some(hwnd), w!("open"), w!("mspaint.exe"), &HSTRING::from(format!("\"{path}\"")), PCWSTR::null(), SW_SHOWNORMAL);
+        }
+        CMD_DELETE => {
+            let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            if MessageBoxW(Some(hwnd), &HSTRING::from(format!("Move \"{name}\" to the Recycle Bin?")), w!("Delete"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES {
+                return;
+            }
+            use windows::Win32::UI::Shell::*;
+            let from: Vec<u16> = path.encode_utf16().chain([0, 0]).collect();
+            let mut op = SHFILEOPSTRUCTW { hwnd, wFunc: FO_DELETE, pFrom: PCWSTR(from.as_ptr()), fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT).0 as u16, ..Default::default() };
+            if SHFileOperationW(&mut op) == 0 && !op.fAnyOperationsAborted.as_bool() {
+                ST.with(|s| {
+                    let mut st = s.borrow_mut();
+                    let i = st.i;
+                    st.list.remove(i);
+                    st.thumbs.clear();
+                    st.i = i.min(st.list.len().saturating_sub(1));
+                    load(&mut st);
+                    title(hwnd, &st);
+                });
+            }
+        }
+        _ => {}
+    }
+    let _ = InvalidateRect(Some(hwnd), None, false);
 }
 
 fn client(hwnd: HWND) -> (f32, f32) {
@@ -358,8 +593,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     if ST.with(|s| s.try_borrow_mut().is_err()) {
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
-    let (vw, h) = client(hwnd);
-    let vh = h - BAR;
+    let (cw, h) = client(hwnd);
+    let (vw, vh) = ST.with(|s| view(&s.borrow(), cw, h));
     let pt = || ((lp.0 & 0xFFFF) as i16 as f32, ((lp.0 >> 16) & 0xFFFF) as i16 as f32);
     let hit = |x: f32, y: f32| ST.with(|s| s.borrow().hits.iter().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).map(|h| h.1));
     let repaint = || { let _ = InvalidateRect(Some(hwnd), None, false); };
@@ -367,14 +602,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(hwnd, &mut ps);
-            let rc = RECT { left: 0, top: 0, right: vw as i32, bottom: h as i32 };
+            let rc = RECT { left: 0, top: 0, right: cw as i32, bottom: h as i32 };
             ST.with(|s| {
                 let mut st = s.borrow_mut();
                 if make_rt(&mut st).is_ok() {
                     let rt = st.rt.clone().unwrap();
                     if rt.BindDC(dc, &rc).is_ok() {
                         rt.BeginDraw();
-                        let _ = draw(&mut st, vw, h);
+                        let _ = draw(&mut st, cw, h);
                         if rt.EndDraw(None, None).is_err() {
                             st.rt = None; // device lost: the next paint makes a new target and reloads
                             st.pic = None;
@@ -408,7 +643,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let (x, y) = pt();
             let was = ST.with(|s| s.borrow_mut().drag.take());
             if was.is_none() {
-                if let Some(a) = hit(x, y) {
+                if hit(x, y) == Some(Act::More) {
+                    more_menu(hwnd, x as i32, y as i32);
+                } else if let Some(a) = hit(x, y) {
                     ST.with(|s| act(hwnd, &mut s.borrow_mut(), a, vw, vh));
                     repaint();
                 }
@@ -444,8 +681,33 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             if changed { repaint(); }
             LRESULT(0)
         }
+        WM_TIMER if wp.0 == 2 => {
+            // slideshow: the next picture every 3 s, round to the first after the last
+            ST.with(|s| { let mut st = s.borrow_mut(); let n = st.list.len(); if n > 1 { let d = if st.i + 1 >= n { -(st.i as isize) } else { 1 }; step(hwnd, &mut st, d); } });
+            repaint();
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let (x, y) = pt();
+            more_menu(hwnd, x as i32, y as i32);
+            LRESULT(0)
+        }
         WM_KEYDOWN => {
             let k = VIRTUAL_KEY(wp.0 as u16);
+            let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+            let cmd = match k {
+                VK_F5 => CMD_SLIDES,
+                VK_S if !ctrl => CMD_STRIP,
+                VK_I => CMD_INFO,
+                VK_C if ctrl => CMD_COPY,
+                VK_DELETE => CMD_DELETE,
+                VK_ESCAPE if ST.with(|s| s.borrow().slideshow) => CMD_SLIDES,
+                _ => 0,
+            };
+            if cmd != 0 {
+                command(hwnd, cmd);
+                return LRESULT(0);
+            }
             ST.with(|s| {
                 let mut st = s.borrow_mut();
                 match k {
@@ -470,6 +732,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             LRESULT(0)
         }
         WM_DESTROY => {
+            // the window's place for next time
+            let mut wpl = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            if ST.with(|s| s.borrow().full_screen.is_none()) && GetWindowPlacement(hwnd, &mut wpl).is_ok() {
+                let r = wpl.rcNormalPosition;
+                let _ = std::fs::create_dir_all(place_file().parent().unwrap());
+                let _ = std::fs::write(place_file(), format!("{} {} {} {} {}", r.left, r.top, r.right - r.left, r.bottom - r.top, (wpl.showCmd == SW_SHOWMAXIMIZED.0 as u32) as i32));
+            }
+            let _ = KillTimer(Some(hwnd), 2);
             // freed on close: the decoded picture and the render target go with the state
             ST.with(|s| *s.borrow_mut() = State::default());
             WIN.store(0, Relaxed);
@@ -503,6 +773,10 @@ pub unsafe fn show(inst: HINSTANCE, path: Option<String>) {
         RegisterClassW(&wc);
         let Ok(w_) = CreateWindowExW(WINDOW_EX_STYLE(0), w!("shellbits_photos"), w!("Photos"), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1280, 820, None, None, Some(inst), None) else { return };
         h = w_;
+        if let Some((x, y, cw, ch, max)) = parse_place(&std::fs::read_to_string(place_file()).unwrap_or_default()) {
+            let wpl = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, showCmd: if max { SW_SHOWMAXIMIZED.0 as u32 } else { SW_HIDE.0 as u32 }, rcNormalPosition: RECT { left: x, top: y, right: x + cw, bottom: y + ch }, ..Default::default() };
+            let _ = SetWindowPlacement(h, &wpl);
+        }
         let dark = 1u32;
         let _ = DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const c_void, 4);
         let mica = 2u32; // the title bar takes Windows' Mica like the real app's
@@ -534,8 +808,11 @@ pub unsafe fn snapshot(out: &str, file: &str, keys: &str) -> windows::core::Resu
         set_file(&mut st, file);
         let (vw, vh) = (w as f32, h as f32 - BAR);
         for k in keys.chars() {
-            let a = match k { '+' => Act::ZoomIn, '-' => Act::ZoomOut, 'r' => Act::Rotate, '>' => Act::Next, _ => Act::Prev };
-            act(HWND::default(), &mut st, a, vw, vh);
+            match k {
+                's' => st.strip = true,
+                'i' => st.info = true,
+                k => { let a = match k { '+' => Act::ZoomIn, '-' => Act::ZoomOut, 'r' => Act::Rotate, '>' => Act::Next, _ => Act::Prev }; act(HWND::default(), &mut st, a, vw, vh); }
+            }
         }
         rt.BeginDraw();
         draw(&mut st, w as f32, h as f32)?;
@@ -583,5 +860,9 @@ mod tests {
         assert_eq!(super::exif_turns(1), 0);
         assert_eq!(super::size_text(3 << 20), "3.0 MB");
         assert!(!super::is_picture("x.txt") && super::is_picture("x.HEIC"));
+        assert_eq!(super::exif_date("2025:11:08 21:51:53"), Some("8 Nov 2025, 21:51".into()));
+        assert_eq!(super::exif_date("garbage"), None);
+        assert_eq!(super::parse_place("10 20 800 600 1"), Some((10, 20, 800, 600, true)));
+        assert_eq!(super::parse_place("1 2 3"), None);
     }
 }

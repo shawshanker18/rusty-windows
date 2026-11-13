@@ -244,7 +244,11 @@ fn main() -> windows::core::Result<()> {
         }
         if args.get(1).map(String::as_str) == Some("--snapshot-taskmgr") {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            return taskmgr::snapshot(args.get(2).map(String::as_str).unwrap_or("taskmgr.bmp"), args.get(3).map(String::as_str).unwrap_or(""));
+            return taskmgr::snapshot(args.get(2).map(String::as_str).unwrap_or("taskmgr.bmp"), args.get(3).map(String::as_str).unwrap_or(""), args.get(4).map(String::as_str).unwrap_or("0"));
+        }
+        if args.get(1).map(String::as_str) == Some("--snapshot-notepad") {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            return notepad::snapshot(args.get(2).map(String::as_str).unwrap_or("notepad.bmp"), args.get(3).map(String::as_str).unwrap_or(""));
         }
         if args.get(1).map(String::as_str) == Some("--snapshot-photos") {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);

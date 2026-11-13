@@ -244,7 +244,7 @@ unsafe fn approved(root: HKEY, list: &str, name: &str) -> bool {
 /// What starts when you sign in: your own Run entries, your Startup folder, and the PC-wide Run
 /// entries, each with Windows' own on/off record (the one Task Manager and Settings flip).
 // ponytail: packaged (Store) apps' startup tasks are not listed; they need the StartupTask API per package
-fn startup_apps() -> Vec<crate::qsx::Item> {
+pub(crate) fn startup_apps() -> Vec<crate::qsx::Item> {
     use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
     let mut out = Vec::new();
     unsafe {
@@ -272,7 +272,7 @@ fn startup_apps() -> Vec<crate::qsx::Item> {
 
 /// Flip one startup item, the way Windows does: write its 12-byte record (02 = on, 03 = off).
 /// PC-wide entries need administrator rights; without them the write fails and nothing changes.
-fn set_startup(id: &str, on: bool) {
+pub(crate) fn set_startup(id: &str, on: bool) {
     use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, REG_BINARY};
     let Some((kind, name)) = id.rsplit('\t').next().and_then(|k| k.split_once(':')) else { return };
     let (root, list) = match kind { "cu" => (HKEY_CURRENT_USER, "Run"), "lm" => (HKEY_LOCAL_MACHINE, "Run"), _ => (HKEY_CURRENT_USER, "StartupFolder") };
