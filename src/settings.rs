@@ -343,16 +343,36 @@ fn installed_apps() -> Vec<crate::qsx::Item> {
                 }
                 out.push(crate::qsx::Item {
                     sub: app_line(&text(w!("DisplayVersion")), &text(w!("Publisher")), &text(w!("InstallDate")), num(w!("EstimatedSize"))),
-                    key: format!("app\t{}\t{}", icon_file(&text(w!("DisplayIcon"))), uninstall_command(&remove)),
+                    key: format!("app\t{}\t{}\t{}", icon_file(&text(w!("DisplayIcon"))), uninstall_command(&remove), text(w!("InstallDate"))),
                     name: title,
+                    signal: num(w!("EstimatedSize")), // KB, for sorting by size
                     ..Default::default()
                 });
             }
             let _ = RegCloseKey(k);
         }
     }
-    out.sort_by_key(|a| a.name.to_lowercase());
+    sort_apps(&mut out, APPS_SORT.load(std::sync::atomic::Ordering::Relaxed));
     out
+}
+
+/// Installed apps' "Sort by", as Windows offers it.
+static APPS_SORT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const APPS_SORTS: [&str; 4] = ["Name (A to Z)", "Name (Z to A)", "Size (large to small)", "Date installed"];
+fn apps_sort() -> String { APPS_SORTS[APPS_SORT.load(std::sync::atomic::Ordering::Relaxed).min(3)].to_string() }
+fn apps_sorts() -> Vec<String> { APPS_SORTS.iter().map(|s| s.to_string()).collect() }
+fn set_apps_sort(i: usize) { APPS_SORT.store(i.min(3), std::sync::atomic::Ordering::Relaxed) }
+
+/// Order the list: by name either way, biggest first, or newest install first (the date rides at the
+/// end of the key as YYYYMMDD).
+pub fn sort_apps(v: &mut [crate::qsx::Item], how: usize) {
+    let date = |a: &crate::qsx::Item| a.key.rsplit('\t').next().unwrap_or("").to_string();
+    match how {
+        1 => v.sort_by_key(|a| std::cmp::Reverse(a.name.to_lowercase())),
+        2 => v.sort_by_key(|a| std::cmp::Reverse(a.signal)),
+        3 => v.sort_by_key(|a| std::cmp::Reverse(date(a))),
+        _ => v.sort_by_key(|a| a.name.to_lowercase()),
+    }
 }
 
 /// Uninstall: ask first (as Windows does), then start the app's own uninstaller, which shows its own steps.
@@ -3600,6 +3620,7 @@ fn pages() -> Vec<Page> {
             r(0xE8B7, "Folders", "These folders appear on Start next to the Power button", Link("ms-settings:personalization-start-places")),
         ]),
         sub("Installed apps", "Apps", vec![
+            r(0xE8CB, "Sort by", "", Choice(apps_sort, apps_sorts, set_apps_sort)),
             r(0, "Desktop apps", "", Header),
             r(0, "", "", Actions(installed_apps, "Uninstall", uninstall_app)),
             r(0, "Microsoft Store apps", "", Header),
@@ -5385,5 +5406,22 @@ mod pbk_tests {
     fn phonebook_types() {
         let t = "[Work VPN]\nMEDIA=rastapi\nType=2\n\n[Home DSL]\nType=5\n[Old]\n";
         assert_eq!(super::pbk_typed(t), vec![("Work VPN".to_string(), 2), ("Home DSL".to_string(), 5), ("Old".to_string(), 0)]);
+    }
+}
+
+#[cfg(test)]
+mod apps_sort_tests {
+    #[test]
+    fn sorts_installed_apps() {
+        let it = |n: &str, kb: u32, d: &str| crate::qsx::Item { name: n.into(), signal: kb, key: format!("app\ticon\tcmd\t{d}"), ..Default::default() };
+        let mut v = vec![it("b", 10, "20240101"), it("A", 300, "20260101"), it("c", 50, "")];
+        super::sort_apps(&mut v, 0);
+        assert_eq!(v.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["A", "b", "c"]);
+        super::sort_apps(&mut v, 2);
+        assert_eq!(v[0].name, "A");
+        super::sort_apps(&mut v, 3);
+        assert_eq!(v.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["A", "b", "c"]);
+        super::sort_apps(&mut v, 1);
+        assert_eq!(v[0].name, "c");
     }
 }
