@@ -35,7 +35,12 @@ const T_ANIM: usize = 7;
 
 // measured from the desktop app (DIPs)
 const TOP: f32 = 36.0;
-const SIDE: f32 = 266.0;
+const SIDE_W: f32 = 266.0;
+/// The session sidebar folded away (the panel button at the top left).
+static SIDE_HIDDEN: AtomicBool = AtomicBool::new(false);
+fn side() -> f32 {
+    if SIDE_HIDDEN.load(Relaxed) { 0.0 } else { SIDE_W }
+}
 const RIGHT: f32 = 320.0;
 const COL: f32 = 733.0;
 const COMPOSER_H: f32 = 44.0;
@@ -1736,6 +1741,7 @@ enum Act {
     Web(u8),  // claude.ai pages the CLI doesn't cover
     Tool(u8), // top-right tools: terminal, diff, browser, folder, more
     Gear, // the settings button in the account row
+    SideToggle, // the panel button at the top left: hide / show the session sidebar
     Min,
     Max,
     Close,
@@ -1755,6 +1761,7 @@ fn tip_for(a: Act) -> Option<&'static str> {
         Act::Attach => "Attach files",
         Act::Mic => "Voice typing (Win+H)",
         Act::Gear => "Settings",
+        Act::SideToggle => "Show / hide the sidebar",
         Act::ToBottom => "Scroll to the latest",
         Act::CopyMsg(_) => "Copy",
         Act::CopyCode(_) => "Copy code",
@@ -2401,29 +2408,41 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     let set = settings();
 
     // ---- sidebar ----
-    rt.FillRectangle(&rect(0.0, 0.0, SIDE, ch), &b(C_SIDE)?);
-    rt.FillRectangle(&rect(SIDE, 0.0, SIDE + 1.0, ch), &b(C_LINE)?);
+    rt.FillRectangle(&rect(0.0, 0.0, side(), ch), &b(C_SIDE)?);
+    rt.FillRectangle(&rect(side(), 0.0, side() + 1.0, ch), &b(C_LINE)?);
     for (k, name) in ["align-left", "panel-left", "chevron-left", "chevron-right"].iter().enumerate() {
-        lucide(rt, name, rect(12.0 + k as f32 * 30.0, 4.0, 40.0 + k as f32 * 30.0, 32.0), 16.0, if k == 3 { &dim } else { &soft });
+        let r = rect(12.0 + k as f32 * 30.0, 4.0, 40.0 + k as f32 * 30.0, 32.0);
+        if k == 1 {
+            if hov(Act::SideToggle) {
+                rt.FillRoundedRectangle(&rrect(r, 5.0), &b(C_HOVER)?);
+            }
+            hits.push((r, Act::SideToggle));
+        }
+        lucide(rt, name, r, 16.0, if k == 3 { &dim } else { &soft });
     }
-    rt.FillRoundedRectangle(&rrect(rect(196.0, 5.0, 256.0, 31.0), 6.0), &b(0x2A2A2A)?);
-    rt.FillRoundedRectangle(&rrect(rect(227.0, 7.0, 254.0, 29.0), 5.0), &b(C_SEL)?);
-    lucide(rt, "message-circle", rect(198.0, 5.0, 226.0, 31.0), 18.0, &soft);
-    lucide(rt, "code", rect(227.0, 5.0, 254.0, 31.0), 18.0, &white);
+    if side() > 0.0 {
+        rt.FillRoundedRectangle(&rrect(rect(196.0, 5.0, 256.0, 31.0), 6.0), &b(0x2A2A2A)?);
+        rt.FillRoundedRectangle(&rrect(rect(227.0, 7.0, 254.0, 29.0), 5.0), &b(C_SEL)?);
+        lucide(rt, "message-circle", rect(198.0, 5.0, 226.0, 31.0), 18.0, &soft);
+        lucide(rt, "code", rect(227.0, 5.0, 254.0, 31.0), 18.0, &white);
+    }
+    // hidden sidebar: everything below its buttons is clipped away (and its click zones dropped below)
+    let hits_before_side = hits.len();
+    rt.PushAxisAlignedClip(&rect(0.0, TOP, side(), ch), D2D1_ANTIALIAS_MODE_ALIASED);
     let mut y = TOP + 7.0;
     for (icon_name, label, act) in [("plus", "New", Act::New), ("search", "Search", Act::Search), ("copy", "Artifacts", Act::Web(0)), ("clock", "Scheduled", Act::Web(1)), ("briefcase", "Customize", Act::Web(2))] {
-        let r = rect(8.0, y, SIDE - 8.0, y + 32.0);
+        let r = rect(8.0, y, side() - 8.0, y + 32.0);
         if hov(act) {
             rt.FillRoundedRectangle(&rrect(r, 6.0), &b(C_HOVER)?);
         }
         lucide(rt, icon_name, rect(16.0, y, 36.0, y + 32.0), 18.0, &white);
-        txt(label, &g.side, rect(44.0, y, SIDE - 16.0, y + 32.0), &white);
+        txt(label, &g.side, rect(44.0, y, side() - 16.0, y + 32.0), &white);
         hits.push((r, act));
         y += 34.0;
     }
     y += 18.0;
     if !ui.filter.is_empty() {
-        txt(&format!("Filter: {}", ui.filter), &g.small, rect(16.0, y, SIDE - 16.0, y + 24.0), &dim);
+        txt(&format!("Filter: {}", ui.filter), &g.small, rect(16.0, y, side() - 16.0, y + 24.0), &dim);
         y += 26.0;
     }
     let sessions = SESSIONS.lock().unwrap().clone();
@@ -2435,13 +2454,13 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     let content: f32 = groups.iter().map(|g| 40.0 + open_rows(g) as f32 * 34.0).sum();
     ui.side_scroll = ui.side_scroll.clamp(0.0, (content - (list_bot - list_top)).max(0.0));
     y -= ui.side_scroll;
-    rt.PushAxisAlignedClip(&rect(0.0, list_top, SIDE, list_bot), D2D1_ANTIALIAS_MODE_ALIASED);
+    rt.PushAxisAlignedClip(&rect(0.0, list_top, side(), list_bot), D2D1_ANTIALIAS_MODE_ALIASED);
     let mut group_names = Vec::new();
     for (name, items) in groups.iter() {
         let folded = ui.folded.contains(name);
         if y + 30.0 > list_top && y < list_bot {
-            txt(&format!("{name}  {}", if folded { '\u{203a}' } else { '\u{2304}' }), &g.small, rect(18.0, y, SIDE - 16.0, y + 28.0), &dim);
-            hits.push((rect(8.0, y.max(list_top), SIDE - 8.0, (y + 28.0).min(list_bot)), Act::Fold(group_names.len())));
+            txt(&format!("{name}  {}", if folded { '\u{203a}' } else { '\u{2304}' }), &g.small, rect(18.0, y, side() - 16.0, y + 28.0), &dim);
+            hits.push((rect(8.0, y.max(list_top), side() - 8.0, (y + 28.0).min(list_bot)), Act::Fold(group_names.len())));
         }
         group_names.push(name.clone());
         y += 30.0;
@@ -2450,7 +2469,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                 y += 34.0;
                 continue; // scrolled out of view
             }
-            let r = rect(8.0, y.max(list_top), SIDE - 8.0, (y + 32.0).min(list_bot));
+            let r = rect(8.0, y.max(list_top), side() - 8.0, (y + 32.0).min(list_bot));
             let sel = ui.selected == Some(i);
             if sel || hov(Act::Session(i)) {
                 rt.FillRoundedRectangle(&rrect(r, 6.0), &b(if sel { C_SEL } else { C_HOVER })?);
@@ -2464,7 +2483,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                 18.0
             };
             let pr = PRS.lock().unwrap().as_ref().and_then(|m| m.get(&sessions[i].cwd).copied());
-            let mut right = SIDE - if dot.is_some() || status == "blocked" { 34.0 } else { 20.0 };
+            let mut right = side() - if dot.is_some() || status == "blocked" { 34.0 } else { 20.0 };
             if let Some(n) = pr {
                 // the app's PR badge: a small pill with the number
                 let t = format!("#{n}");
@@ -2478,8 +2497,8 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
                 let t = time_ago(now, sessions[i].modified);
                 let w = measure(g, &t) + 2.0;
-                txt(&t, &g.small, rect(SIDE - 18.0 - w, y + 6.0, SIDE - 14.0, y + 28.0), &soft);
-                right = right.min(SIDE - 24.0 - w);
+                txt(&t, &g.small, rect(side() - 18.0 - w, y + 6.0, side() - 14.0, y + 28.0), &soft);
+                right = right.min(side() - 24.0 - w);
             }
             txt(&sessions[i].title, &g.side, rect(tx, y, right, y + 32.0), &white);
             let working = BUSY.load(Relaxed) && settings().session.as_deref() == Some(sessions[i].id.as_str());
@@ -2487,11 +2506,11 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                 // the session Claude is working in right now: a softly pulsing dot
                 let a = 0.45 + 0.4 * ((ui.anim as f32) * 0.35).sin().abs();
                 let br = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.8, g: 0.8, b: 0.8, a }, None)?;
-                rt.FillEllipse(&D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: SIDE - 22.0, Y: y + 16.0 }, radiusX: 3.0, radiusY: 3.0 }, &br);
+                rt.FillEllipse(&D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: side() - 22.0, Y: y + 16.0 }, radiusX: 3.0, radiusY: 3.0 }, &br);
             } else if status == "blocked" {
-                warn_triangle(rt, SIDE - 22.0, y + 16.0, &soft)?;
+                warn_triangle(rt, side() - 22.0, y + 16.0, &soft)?;
             } else if let Some(c) = dot {
-                rt.FillEllipse(&D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: SIDE - 22.0, Y: y + 16.0 }, radiusX: 3.0, radiusY: 3.0 }, &b(c)?);
+                rt.FillEllipse(&D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: side() - 22.0, Y: y + 16.0 }, radiusX: 3.0, radiusY: 3.0 }, &b(c)?);
             }
             hits.push((r, Act::Session(i)));
             y += 34.0;
@@ -2504,7 +2523,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     if content > view_h {
         let th = (view_h * view_h / content).max(30.0);
         let ty = list_top + (view_h - th) * ui.side_scroll / (content - view_h);
-        rt.FillRoundedRectangle(&rrect(rect(SIDE - 6.0, ty, SIDE - 3.0, ty + th), 1.5), &b(0x5A5A5A)?);
+        rt.FillRoundedRectangle(&rrect(rect(side() - 6.0, ty, side() - 3.0, ty + th), 1.5), &b(0x5A5A5A)?);
     }
     rt.FillEllipse(&D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: 28.0, Y: ch - 30.0 }, radiusX: 11.0, radiusY: 11.0 }, &b(0x3A3A3A)?);
     let name = crate::launcher::display_name();
@@ -2519,12 +2538,17 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     lucide(rt, "settings", rect(226.0, ch - 44.0, 254.0, ch - 16.0), 18.0, &soft);
     hits.push((gear, Act::Gear));
 
+    rt.PopAxisAlignedClip();
+    if side() == 0.0 {
+        hits.truncate(hits_before_side);
+    }
+
     // ---- title bar ----
-    rt.FillRectangle(&rect(SIDE + 1.0, TOP - 1.0, cw, TOP), &b(C_TOPLINE)?);
+    rt.FillRectangle(&rect(side() + 1.0, TOP - 1.0, cw, TOP), &b(C_TOPLINE)?);
     let title = ui.selected.and_then(|i| sessions.get(i).map(|s| s.title.clone())).unwrap_or_else(|| "New session".into());
     let tw = measure_side(g, &title);
-    txt(&title, &g.side, rect(SIDE + 25.0, -1.0, cw - 420.0, TOP - 1.0), &white);
-    lucide(rt, "chevron-down", rect(SIDE + 30.0 + tw, 0.0, SIDE + 46.0 + tw, TOP), 18.0, &white);
+    txt(&title, &g.side, rect(side().max(128.0) + 25.0, -1.0, cw - 420.0, TOP - 1.0), &white);
+    lucide(rt, "chevron-down", rect(side().max(128.0) + 30.0 + tw, 0.0, side().max(128.0) + 46.0 + tw, TOP), 18.0, &white);
     let wb = [(Act::Min, 0xE921u32), (Act::Max, if maximized { 0xE923 } else { 0xE922 }), (Act::Close, 0xE8BB)];
     for (k, (act, cp)) in wb.iter().enumerate() {
         let r = rect(cw - 46.0 * (3 - k) as f32, 0.0, cw - 46.0 * (2 - k) as f32, TOP - 1.0);
@@ -2882,7 +2906,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     }
 
     // ---- conversation ----
-    let main_l = SIDE + 1.0;
+    let main_l = side() + 1.0;
     let main_r = cw - right;
     let width = COL.min(main_r - main_l - 48.0);
     let x0 = col_x(main_l, cw, main_r, width);
@@ -3476,8 +3500,8 @@ unsafe fn place_edit(hwnd: HWND) {
     } else {
         let _ = ShowWindow(t, SW_HIDE);
     }
-    let width = COL.min(cw - right - SIDE - 49.0);
-    let x0 = col_x(SIDE + 1.0, cw, cw - right, width);
+    let width = COL.min(cw - right - side() - 49.0);
+    let x0 = col_x(side() + 1.0, cw, cw - right, width);
     let e = HWND(EDIT.load(Relaxed) as *mut c_void);
     let top = ch - BOTTOM + 12.0;
     let _ = SetWindowPos(e, None, ((x0 + 26.0) * s) as i32, (top * s) as i32, ((width - 59.0) * s) as i32, ((COMPOSER_H - 22.0) * s) as i32, SWP_NOZORDER);
@@ -4144,6 +4168,11 @@ unsafe fn click(hwnd: HWND, act: Act) {
             }
         }
         Act::Gear => gear_menu(hwnd),
+        Act::SideToggle => {
+            SIDE_HIDDEN.fetch_xor(true, Relaxed);
+            UI.with(|u| u.borrow_mut().items_key = None); // the conversation is laid out for the new width
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
         Act::Web(k) => {
             let url = ["https://claude.ai/artifacts", "https://claude.ai/code/scheduled", "https://claude.ai/settings"][k as usize % 3];
             windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &windows::core::HSTRING::from(url), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
@@ -4299,7 +4328,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 }
             }
             let (x, y) = (pt.x as f32 / s, pt.y as f32 / s);
-            if y < TOP && x > SIDE && hit(x, y).is_none() {
+            if y < TOP && x > side() && hit(x, y).is_none() {
                 return LRESULT(HTCAPTION as isize);
             }
             return LRESULT(HTCLIENT as isize);
@@ -4391,7 +4420,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let mut pt = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
             let _ = ScreenToClient(hwnd, &mut pt);
             let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
-            let over_list = (pt.x as f32) < SIDE * scale;
+            let over_list = (pt.x as f32) < side() * scale;
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
             let over_pane = UI.with(|u| u.borrow().pane.is_some()) && pt.x as f32 >= rc.right as f32 - PANE_W.min(rc.right as f32 / scale * 0.45) * scale;
