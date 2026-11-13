@@ -902,6 +902,8 @@ pub(crate) fn rust_app(target: &str) -> Option<i32> {
         Some(crate::CALC_ID)
     } else if t.starts_with("windows.immersivecontrolpanel_") || t == "ms-settings:" {
         Some(crate::SETTINGS_ID)
+    } else if matches!(t, "taskmgr" | "taskmgr.exe") || t.ends_with(r"\system32\taskmgr.exe") {
+        Some(crate::TASKMGR_ID)
     } else if t == "microsoft.windows.explorer" || matches!(t, "explorer" | "explorer.exe") {
         Some(crate::FILES_ID)
     } else {

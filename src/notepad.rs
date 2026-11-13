@@ -946,6 +946,112 @@ unsafe fn draw(st: &State, w: f32, h: f32, maximized: bool) -> windows::core::Re
 }
 
 /// The text control. Word wrap is fixed when an edit control is made, so switching it means making a new one.
+// ======================= spell check =======================
+
+thread_local! {
+    /// Windows' own spell checker for the user's language (None when it has none).
+    static CHECKER: RefCell<Option<Option<windows::Win32::Globalization::ISpellChecker>>> = const { RefCell::new(None) };
+    /// The last text checked and its misspellings (start, length), so repaints do not check again.
+    static CHECKED: RefCell<(Vec<u16>, Vec<(u32, u32)>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+}
+
+unsafe fn checker() -> Option<windows::Win32::Globalization::ISpellChecker> {
+    use windows::Win32::Globalization::*;
+    CHECKER.with(|c| {
+        if c.borrow().is_none() {
+            let made = (|| -> Option<ISpellChecker> {
+                let f: ISpellCheckerFactory = CoCreateInstance(&SpellCheckerFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+                let mut buf = [0u16; 85];
+                let n = GetUserDefaultLocaleName(&mut buf) as usize;
+                let mine = String::from_utf16_lossy(&buf[..n.saturating_sub(1)]);
+                let tag = if f.IsSupported(&HSTRING::from(&mine)).map_or(false, |b| b.as_bool()) { mine } else { "en-US".into() };
+                f.CreateSpellChecker(&HSTRING::from(tag)).ok()
+            })();
+            *c.borrow_mut() = Some(made);
+        }
+        c.borrow().clone().flatten()
+    })
+}
+
+/// Misspellings in `text` as (start, length) in UTF-16 units.
+pub unsafe fn misspelled(text: &[u16]) -> Vec<(u32, u32)> {
+    let Some(sc) = checker() else { return Vec::new() };
+    let mut z = text.to_vec();
+    z.push(0);
+    let Ok(errs) = sc.Check(PCWSTR(z.as_ptr())) else { return Vec::new() };
+    let mut out = Vec::new();
+    loop {
+        let mut e = None;
+        if errs.Next(&mut e) != S_OK { break; }
+        let Some(e) = e else { break };
+        if let (Ok(a), Ok(l)) = (e.StartIndex(), e.Length()) {
+            out.push((a, l));
+        }
+    }
+    out
+}
+
+/// Points of a wavy line from x0 to x1 along y (2 px high, 4 px period).
+pub fn wave(x0: i32, x1: i32, y: i32) -> Vec<POINT> {
+    (0..=((x1 - x0).max(0) / 2)).map(|k| POINT { x: x0 + k * 2, y: y - if k % 2 == 1 { 2 } else { 0 } }).collect()
+}
+
+/// Draw squiggles under the misspelled words that are on screen.
+unsafe fn squiggles(edit: HWND) {
+    let len = GetWindowTextLengthW(edit);
+    if len <= 0 || len > 1_000_000 {
+        return; // ponytail: very large files are not checked
+    }
+    let mut text = vec![0u16; len as usize + 1];
+    let n = GetWindowTextW(edit, &mut text) as usize;
+    text.truncate(n);
+    let hdc = GetDC(Some(edit));
+    let font = HFONT(SendMessageW(edit, WM_GETFONT, None, None).0 as *mut c_void);
+    let old = SelectObject(hdc, font.into());
+    let mut tm = TEXTMETRICW::default();
+    let _ = GetTextMetricsW(hdc, &mut tm);
+    let mut rc = RECT::default();
+    let _ = GetClientRect(edit, &mut rc);
+    // the visible lines only
+    let first = SendMessageW(edit, EM_GETFIRSTVISIBLELINE, None, None).0.max(0) as usize;
+    let rows = (rc.bottom / tm.tmHeight.max(1)) as usize + 1;
+    let start = SendMessageW(edit, EM_LINEINDEX, Some(WPARAM(first)), None).0.max(0) as usize;
+    let end = match SendMessageW(edit, EM_LINEINDEX, Some(WPARAM(first + rows)), None).0 { -1 => n, e => (e as usize).min(n) };
+    let seg = text[start.min(n)..end.max(start).min(n)].to_vec();
+    let errs = CHECKED.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.0 != seg {
+            *c = (seg.clone(), misspelled(&seg));
+        }
+        c.1.clone()
+    });
+    let caret = (SendMessageW(edit, EM_GETSEL, None, None).0 >> 16) as usize & 0xFFFF_FFFF;
+    let pos = |i: usize| -> Option<(i32, i32)> {
+        let r = SendMessageW(edit, EM_POSFROMCHAR, Some(WPARAM(i)), None).0;
+        (r != -1).then(|| ((r & 0xFFFF) as i16 as i32, ((r >> 16) & 0xFFFF) as i16 as i32))
+    };
+    let line = |i: usize| SendMessageW(edit, EM_LINEFROMCHAR, Some(WPARAM(i)), None).0;
+    let pen = CreatePen(PS_SOLID, 1, COLORREF(0x004C4CF0)); // red
+    let oldpen = SelectObject(hdc, pen.into());
+    for (a, l) in errs {
+        let (a, l) = (start + a as usize, l as usize);
+        if l == 0 || (caret >= a && caret <= a + l) {
+            continue; // the word being typed is not marked yet
+        }
+        let Some((x0, y)) = pos(a) else { continue };
+        let x1 = match pos(a + l) {
+            Some((x, _)) if line(a + l) == line(a) && x > x0 => x,
+            _ => pos(a + l - 1).map_or(x0 + tm.tmAveCharWidth * l as i32, |p| p.0 + tm.tmAveCharWidth),
+        };
+        let pts = wave(x0, x1, y + tm.tmHeight - 1);
+        let _ = Polyline(hdc, &pts);
+    }
+    SelectObject(hdc, oldpen);
+    let _ = DeleteObject(pen.into());
+    SelectObject(hdc, old);
+    ReleaseDC(Some(edit), hdc);
+}
+
 unsafe fn make_edit(parent: HWND, wrap: bool) -> Option<HWND> {
     let across = if wrap { WINDOW_STYLE(0) } else { WS_HSCROLL | WINDOW_STYLE(ES_AUTOHSCROLL as u32) };
     let style = WS_CHILD | WS_VISIBLE | WS_VSCROLL | across | WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL | ES_NOHIDESEL | ES_WANTRETURN) as u32);
@@ -982,6 +1088,12 @@ unsafe fn set_wrap(hwnd: HWND, wrap: bool) {
 
 /// Ctrl shortcuts typed into the text go to the window as commands.
 unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, id: usize, _data: usize) -> LRESULT {
+    if msg == WM_PAINT && id == 1 {
+        // the text first, then red squiggles under misspelled words, like Windows' Notepad
+        let r = DefSubclassProc(hwnd, msg, wp, lp);
+        squiggles(hwnd);
+        return r;
+    }
     let post = |cmd: usize| _ = PostMessageW(GetParent(hwnd).ok(), WM_COMMAND, WPARAM(cmd), LPARAM(0));
     let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
     let in_find = id >= 2; // 2 = the find / line-number field, 3 = the replace field
@@ -1266,6 +1378,22 @@ pub unsafe fn show(inst: HINSTANCE, path: Option<String>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn finds_misspellings() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+            let t: Vec<u16> = "the qick brown fox".encode_utf16().collect();
+            assert_eq!(super::misspelled(&t), vec![(4, 4)]);
+        }
+    }
+
+    #[test]
+    fn squiggle_shape() {
+        let w = super::wave(10, 18, 20);
+        assert_eq!(w.len(), 5);
+        assert_eq!((w[0].x, w[0].y, w[1].y, w[4].x), (10, 20, 18, 18));
+    }
+
     use super::*;
     #[test]
     fn encodings_round_trip() {

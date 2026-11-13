@@ -15,6 +15,8 @@ mod flyout;
 mod launcher;
 mod lucide;
 mod notepad;
+mod photos;
+mod taskmgr;
 mod notify;
 mod peek;
 mod snap;
@@ -85,6 +87,8 @@ pub(crate) const SETTINGS_ID: i32 = 96;
 pub(crate) const CALC_ID: i32 = 93;
 pub(crate) const NOTEPAD_ID: i32 = 92;
 pub(crate) const FILES_ID: i32 = 95;
+pub(crate) const PHOTOS_ID: i32 = 90;
+pub(crate) const TASKMGR_ID: i32 = 89;
 
 /// How a process ended: crashes (access violation, the abort a Rust panic ends in, ...) have exit codes
 /// that start with 0xC; a clean exit, a kill from Task Manager or Stop-Process do not.
@@ -140,7 +144,7 @@ unsafe fn open_app(id: i32) {
     }
 }
 
-const APP_CLASSES: [windows::core::PCWSTR; 5] = [w!("shellbits_files"), w!("shellbits_settings"), w!("shellbits_calc"), w!("shellbits_notepad"), w!("shellbits_claude")];
+const APP_CLASSES: [windows::core::PCWSTR; 7] = [w!("shellbits_taskmgr"), w!("shellbits_photos"), w!("shellbits_files"), w!("shellbits_settings"), w!("shellbits_calc"), w!("shellbits_notepad"), w!("shellbits_claude")];
 
 unsafe extern "system" fn apps_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
@@ -153,6 +157,8 @@ unsafe extern "system" fn apps_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     CALC_ID => calc::show(inst),
                     SETTINGS_ID => settings::show(inst),
                     CLAUDE_ID => claude::show(inst),
+                    PHOTOS_ID => photos::show(inst, photos::take_request()),
+                    TASKMGR_ID => taskmgr::show(inst),
                     _ => {}
                 }
             }
@@ -235,6 +241,14 @@ fn main() -> windows::core::Result<()> {
         }
         if args.get(1).map(String::as_str) == Some("--snip") {
             return snip::run_now();
+        }
+        if args.get(1).map(String::as_str) == Some("--snapshot-taskmgr") {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            return taskmgr::snapshot(args.get(2).map(String::as_str).unwrap_or("taskmgr.bmp"), args.get(3).map(String::as_str).unwrap_or(""));
+        }
+        if args.get(1).map(String::as_str) == Some("--snapshot-photos") {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            return photos::snapshot(args.get(2).map(String::as_str).unwrap_or("photos.bmp"), args.get(3).map(String::as_str).unwrap_or(""), args.get(4).map(String::as_str).unwrap_or(""));
         }
         if args.get(1).map(String::as_str) == Some("--snapshot-calc") {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -397,6 +411,20 @@ fn main() -> windows::core::Result<()> {
                 }
                 if let Ok(f) = FindWindowW(w!("shellbits_flyout"), None) {
                     let _ = PostMessageW(Some(f), WM_HOTKEY, WPARAM(NOTEPAD_ID as usize), LPARAM(0));
+                }
+            }
+            if let Some(i) = args.iter().position(|a| a == "--photos") {
+                // `--photos <file>` shows that picture
+                if let Some(path) = args.get(i + 1) {
+                    photos::request(path);
+                }
+                if let Ok(f) = FindWindowW(w!("shellbits_flyout"), None) {
+                    let _ = PostMessageW(Some(f), WM_HOTKEY, WPARAM(PHOTOS_ID as usize), LPARAM(0));
+                }
+            }
+            if args.iter().any(|a| a == "--taskmgr") {
+                if let Ok(f) = FindWindowW(w!("shellbits_flyout"), None) {
+                    let _ = PostMessageW(Some(f), WM_HOTKEY, WPARAM(TASKMGR_ID as usize), LPARAM(0));
                 }
             }
             if args.iter().any(|a| a == "--calc") {
@@ -648,7 +676,7 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 }
                 // the app windows live in a process of their own: a fault in File Explorer, Settings,
                 // Calculator, Notepad or the Claude window can then never take the taskbar down
-                FILES_ID | NOTEPAD_ID | CALC_ID | SETTINGS_ID | CLAUDE_ID => {
+                FILES_ID | NOTEPAD_ID | CALC_ID | SETTINGS_ID | CLAUDE_ID | PHOTOS_ID | TASKMGR_ID => {
                     open_app(id);
                     return LRESULT(0);
                 }

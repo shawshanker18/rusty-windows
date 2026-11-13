@@ -584,6 +584,12 @@ unsafe fn open(ui: &mut Ui, i: usize) {
     let p = full(&ui.path, &e);
     if e.dir {
         go(ui, p, true);
+    } else if crate::photos::is_picture(&p) {
+        // pictures open in the Rust Photos viewer, in this same apps process
+        crate::photos::request(&p);
+        if let Ok(h) = FindWindowW(w!("shellbits_apps"), None) {
+            let _ = PostMessageW(Some(h), WM_HOTKEY, WPARAM(crate::PHOTOS_ID as usize), LPARAM(0));
+        }
     } else {
         // On its own thread: starting a program can show a prompt (UAC, SmartScreen, "open with") that
         // runs a message loop. Done here, with the window's state borrowed, that re-entered the window
