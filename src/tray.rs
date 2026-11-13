@@ -385,6 +385,11 @@ pub fn split() -> (Vec<usize>, Vec<usize>) {
     (a, b)
 }
 
+/// A tray icon's own tooltip text.
+pub fn tip(i: usize) -> Option<String> {
+    ICONS.lock().unwrap().get(i).map(|i| i.nid.tip.clone()).filter(|t| !t.is_empty())
+}
+
 pub fn pixels(i: usize) -> Option<Vec<u8>> {
     ICONS.lock().unwrap().get(i).map(|i| i.px.clone())
 }

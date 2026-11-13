@@ -16,6 +16,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub static LANG: AtomicIsize = AtomicIsize::new(0);
 static OPEN: AtomicBool = AtomicBool::new(false);
+/// Opened by clicking the taskbar's language button: stays until a row is picked or you click elsewhere.
+static STICKY: AtomicBool = AtomicBool::new(false);
 static SEL: AtomicUsize = AtomicUsize::new(0);
 static TARGET: AtomicIsize = AtomicIsize::new(0);
 const WM_LANG_STEP: u32 = WM_APP + 67;
@@ -86,6 +88,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     let s = GetDpiForWindow(hwnd) as f32 / 96.0;
     match msg {
         WM_LANG_STEP => {
+            STICKY.store(lp.0 == 1, Relaxed);
             let list = layouts();
             if list.len() < 2 {
                 return LRESULT(0); // one layout: nothing to switch between
@@ -108,6 +111,22 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 SetTimer(Some(hwnd), 1, 100, None);
             }
             let _ = InvalidateRect(Some(hwnd), None, true);
+        }
+        WM_TIMER if STICKY.load(Relaxed) => {
+            // opened by a click: a press outside the list closes it without switching
+            use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+            let down = [VK_LBUTTON, VK_RBUTTON].iter().any(|k| GetAsyncKeyState(k.0 as i32) as u16 & 0x8000 != 0);
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let mut r = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut r);
+            let inside = pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom;
+            if !OPEN.load(Relaxed) || (down && !inside) {
+                let _ = KillTimer(Some(hwnd), 1);
+                OPEN.store(false, Relaxed);
+                STICKY.store(false, Relaxed);
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
         }
         WM_TIMER => {
             use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LWIN, VK_RWIN};
@@ -161,6 +180,17 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
     LRESULT(0)
+}
+
+/// The taskbar's language button: open the list to pick from with the mouse (a second click closes it).
+pub unsafe fn click_open() {
+    let h = HWND(LANG.load(Relaxed) as *mut c_void);
+    if OPEN.load(Relaxed) {
+        OPEN.store(false, Relaxed);
+        let _ = ShowWindow(h, SW_HIDE);
+        return;
+    }
+    let _ = PostMessageW(Some(h), WM_LANG_STEP, WPARAM(0), LPARAM(1));
 }
 
 /// Win+Space: show the list / step to the next layout. Called from the keyboard hook.

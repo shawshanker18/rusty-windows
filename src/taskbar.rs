@@ -726,9 +726,17 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     }
                 });
                 crate::peek::hover(target);
+                // a tooltip for tray icons (the app's own tip) and the clock (the full date), as Windows shows
+                let tip = ST.with(|s| match s.borrow().hover {
+                    Some(Hit::Tray(Tray::Icon(i))) => crate::tray::tip(i),
+                    Some(Hit::Tray(Tray::Clock)) => Some(long_date()),
+                    _ => None,
+                });
+                show_tip(hwnd, tip);
             }
         }
         WM_MOUSELEAVE => {
+            show_tip(hwnd, None);
             crate::peek::hover(None);
             ST.with(|s| s.borrow_mut().hover = None);
             let _ = InvalidateRect(Some(hwnd), None, false);
@@ -750,7 +758,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     let _ = PostMessageW(Some(qs), crate::quick::WM_QS_TOGGLE, WPARAM(0), LPARAM(0));
                 }
                 Some(Hit::Tray(Tray::Clock | Tray::Bell)) => { let _ = PostMessageW(Some(HWND(crate::notify::NC.load(Relaxed) as *mut c_void)), crate::notify::WM_NC_TOGGLE, WPARAM(0), LPARAM(0)); }                  // notifications + calendar
-                Some(Hit::Tray(Tray::Input)) => press_win(VK_SPACE.0),                                // language switcher
+                Some(Hit::Tray(Tray::Input)) => crate::lang::click_open(),                               // language list, picked with the mouse
                 Some(Hit::Tray(Tray::Desktop)) => {
                     if crate::session::SHELL.load(Relaxed) { crate::session::show_desktop(true) } else { press_win(b'D' as u16) }
                 }
@@ -945,6 +953,54 @@ unsafe fn tray_screen_rect(hwnd: HWND, t: Tray) -> RECT {
 /// Shell mode: keep maximized windows off the taskbar (Explorer does this as an app bar).
 /// The screen changed (another monitor, resolution, orientation or scale): put the bar along the
 /// bottom of the main screen at its scale's height, reserve its space again, reload its icons.
+/// Today's date written out in your own long format ("Friday, November 13, 2026").
+fn long_date() -> String {
+    use windows::Win32::Globalization::{GetDateFormatEx, DATE_LONGDATE};
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetDateFormatEx(windows::core::PCWSTR::null(), DATE_LONGDATE, None, windows::core::PCWSTR::null(), Some(&mut buf), windows::core::PCWSTR::null()) } as usize;
+    String::from_utf16_lossy(&buf[..n.saturating_sub(1)])
+}
+
+/// One tooltip window for the bar, shown above the pointer (dark, like Windows 11's), or hidden.
+unsafe fn show_tip(bar: HWND, text: Option<String>) {
+    use windows::Win32::UI::Controls::*;
+    static TIP: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+    thread_local! { static TEXT: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) }; }
+    let mut tip = HWND(TIP.load(Relaxed) as *mut c_void);
+    if tip.is_invalid() {
+        let Ok(t) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, w!("tooltips_class32"), None, WINDOW_STYLE(TTS_NOPREFIX | TTS_ALWAYSTIP), 0, 0, 0, 0, Some(bar), None, None, None) else { return };
+        let _ = SetWindowTheme(t, w!("DarkMode_Explorer"), windows::core::PCWSTR::null());
+        let ti = TTTOOLINFOW { cbSize: size_of::<TTTOOLINFOW>() as u32, uFlags: TTF_TRACK | TTF_ABSOLUTE, hwnd: bar, uId: 1, ..Default::default() };
+        SendMessageW(t, TTM_ADDTOOLW, None, Some(LPARAM(&ti as *const _ as isize)));
+        TIP.store(t.0 as isize, Relaxed);
+        tip = t;
+    }
+    let mut ti = TTTOOLINFOW { cbSize: size_of::<TTTOOLINFOW>() as u32, uFlags: TTF_TRACK | TTF_ABSOLUTE, hwnd: bar, uId: 1, ..Default::default() };
+    match text {
+        Some(t) => {
+            TEXT.with(|b| {
+                let mut b = b.borrow_mut();
+                *b = t.encode_utf16().chain([0]).collect();
+                ti.lpszText = windows::core::PWSTR(b.as_mut_ptr());
+                SendMessageW(tip, TTM_UPDATETIPTEXTW, None, Some(LPARAM(&ti as *const _ as isize)));
+            });
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let mut wr = RECT::default();
+            let _ = GetWindowRect(bar, &mut wr);
+            // above the bar, centred on the pointer
+            let size = SendMessageW(tip, TTM_GETBUBBLESIZE, None, Some(LPARAM(&ti as *const _ as isize))).0;
+            let (tw, th) = ((size & 0xFFFF) as i32, ((size >> 16) & 0xFFFF) as i32);
+            let x = (pt.x - tw / 2).max(wr.left).min(wr.right - tw);
+            SendMessageW(tip, TTM_TRACKPOSITION, None, Some(LPARAM((((wr.top - th - 8) as isize & 0xFFFF) << 16) | (x as isize & 0xFFFF))));
+            SendMessageW(tip, TTM_TRACKACTIVATE, Some(WPARAM(1)), Some(LPARAM(&ti as *const _ as isize)));
+        }
+        None => {
+            SendMessageW(tip, TTM_TRACKACTIVATE, Some(WPARAM(0)), Some(LPARAM(&ti as *const _ as isize)));
+        }
+    }
+}
+
 /// The message Windows sends shell hook windows (RegisterShellHookWindow).
 fn shell_hook_msg() -> u32 {
     static M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
