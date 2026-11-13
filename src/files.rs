@@ -216,7 +216,7 @@ pub fn cell(view: u8, i: usize, n: usize, width: f32) -> ((f32, f32, f32, f32), 
     let (w, h) = match view {
         1 => (104.0, 112.0),
         2 => (260.0, 24.0),
-        3 => (264.0, 76.0), // This PC's drive tiles
+        3 => (254.0, 56.0), // This PC's drive tiles: 250x52 with 4 between (measured from Windows' own)
         _ => (width, ROW),
     };
     let cols = if view == 0 { 1 } else { ((width / w).floor() as usize).max(1) };
@@ -360,7 +360,7 @@ fn drives() -> Vec<Entry> {
                 dir: true,
                 size: total,
                 modified: free, // drives have no date; the tile's bar needs the free space
-                kind: format!("{:.0} GB free of {:.0} GB", free as f64 / 1073741824.0, total as f64 / 1073741824.0),
+                kind: format!("{:.0} GB free of {:.0} GB", (free as f64 / 1073741824.0).floor(), (total as f64 / 1073741824.0).floor()) /* Windows rounds down */,
             });
         }
     }
@@ -1056,6 +1056,11 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     ui.scroll_max = max;
     let name_mid = fmt(12.0, w!("Segoe UI Variable Text"))?;
     name_mid.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+    // This PC's group heading, above the tiles
+    if eff_view(ui) == 3 {
+        ico(0xE70D, &icons10, rect(COLS[0].1 - 10.0, CMD + 8.0, COLS[0].1 + 4.0, CMD + 30.0), &dim);
+        txt("Devices and drives", &fmt(14.0, w!("Segoe UI Variable Text"))?, rect(COLS[0].1 + 7.0, CMD + 8.0, cw, CMD + 30.0), &white);
+    }
     rt.PushAxisAlignedClip(&rect(NAVW + 1.0, LIST_TOP, cw, view_bot), D2D1_ANTIALIAS_MODE_ALIASED);
     if ui.entries.is_empty() {
         txt(if ui.filter.is_empty() { "This folder is empty." } else { "No items match your search." }, &ui9, rect(COLS[0].1 + 16.0, LIST_TOP + 8.0, cw - 12.0, LIST_TOP + 36.0), &dim);
@@ -1077,7 +1082,14 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         let key = if e.dir { if ui.path == THIS_PC || ui.path == HOME { p.clone() } else { "<dir>".into() } } else if matches!(ext.as_str(), "exe" | "lnk" | "ico" | "url") { p.clone() } else { format!(".{ext}") };
         let shown = if no_ext && !e.dir { std::path::Path::new(&e.name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| e.name.clone()) } else { e.name.clone() };
         if eff_view(ui) == 3 {
-            // a drive tile like Windows' This PC: big icon, name, usage bar, "N GB free of M GB"
+            // a drive tile measured from Windows' This PC: 250x52, 48px icon, name, a light bar with a 1px
+            // grey edge filled in #0070CB (red when nearly full), "N GB free of M GB"; tiles start 6px lower
+            // than list rows because the "Devices and drives" heading sits above them
+            let (x, y) = (x, y + 6.0);
+            let r = rect(x, y, x + 250.0, y + 52.0);
+            if is_sel {
+                rt.DrawRectangle(&rect(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5), &b(0xFFFFFF)?, 1.0, None);
+            }
             let bk = format!("big:{key}");
             take_done(ui);
             if !ui.big.contains_key(&bk) {
@@ -1086,18 +1098,18 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             }
             if let Some((w_, h_, px)) = ui.big.get(&bk).filter(|b| b.0 > 0) {
                 if let Ok(bm) = rt.CreateBitmap(D2D_SIZE_U { width: *w_, height: *h_ }, Some(px.as_ptr() as *const c_void), w_ * 4, &bp) {
-                    let (ix, iy) = ((x + 8.0 + (48.0 - *w_ as f32) / 2.0).round(), (y + (chgt - *h_ as f32) / 2.0).round());
+                    let (ix, iy) = ((x + 27.0 - *w_ as f32 / 2.0).round(), (y + 20.0 - *h_ as f32 / 2.0).round());
                     rt.DrawBitmap(&bm, Some(&rect(ix, iy, ix + *w_ as f32, iy + *h_ as f32)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
                 }
             }
-            let tx = x + 64.0;
-            gtxt(&shown, &ui9, rect(tx, y + 10.0, x + cwid - 8.0, y + 30.0), &white);
+            gtxt(&shown, &ui9, rect(x + 57.0, y - 1.0, x + 248.0, y + 19.0), &white);
             let used = if e.size > 0 { 1.0 - e.modified as f32 / e.size as f32 } else { 0.0 };
-            let (b0, b1) = (tx, x + cwid - 12.0);
-            rt.FillRectangle(&rect(b0, y + 34.0, b1, y + 40.0), &b(0x454545)?);
-            // Windows turns the bar red when the drive is over 90% full
-            rt.FillRectangle(&rect(b0, y + 34.0, b0 + (b1 - b0) * used.clamp(0.0, 1.0), y + 40.0), &b(if used > 0.9 { 0xE81123 } else { 0x4CC2FF })?);
-            gtxt(&e.kind, &ui9, rect(tx, y + 42.0, x + cwid - 8.0, y + 62.0), &dim);
+            let bar = rect(x + 56.0, y + 19.0, x + 245.0, y + 32.0);
+            rt.FillRectangle(&bar, &b(0xBCBCBC)?);
+            let inner = rect(bar.left + 1.0, bar.top + 1.0, bar.right - 1.0, bar.bottom - 1.0);
+            rt.FillRectangle(&inner, &b(0xE6E6E6)?);
+            rt.FillRectangle(&rect(inner.left, inner.top, inner.left + (inner.right - inner.left) * used.clamp(0.0, 1.0), inner.bottom), &b(if used > 0.9 { 0xDA2626 } else { 0x0070CB })?);
+            gtxt(&e.kind, &ui9, rect(x + 57.0, y + 30.0, x + 248.0, y + 50.0), &dim);
             hits.push((r, Hit::Row(i)));
             continue;
         }

@@ -30,8 +30,8 @@ use crate::flyout::{rect, rrect};
 use crate::quick::rgb;
 
 pub static WIN: AtomicIsize = AtomicIsize::new(0);
-const HEAD: f32 = 112.0; // title + toolbar + column headers
-const ROW: f32 = 36.0;
+const HEAD: f32 = 103.0; // page title + toolbar + column headers (measured: rows start 103 below the title bar)
+const ROW: f32 = 28.0; // measured: Windows 11's rows are 28 apart
 
 // ======================= pure parts =======================
 
@@ -42,6 +42,7 @@ pub struct Proc {
     pub path: String, // full path when readable
     pub cpu: f32,     // %
     pub mem: u64,     // private bytes
+    pub disk: f32,    // MB/s read + written since the last sample
 }
 
 /// One row of the list: a program and its processes.
@@ -53,6 +54,7 @@ pub struct Group {
     pub app: bool,
     pub cpu: f32,
     pub mem: u64,
+    pub disk: f32,
     pub procs: Vec<Proc>,
 }
 
@@ -71,6 +73,7 @@ pub fn group(procs: &[Proc], windowed: &HashSet<u32>, names: &HashMap<String, St
             app: false,
             cpu: 0.0,
             mem: 0,
+            disk: 0.0,
             procs: Vec::new(),
         });
         if g.path.is_empty() {
@@ -79,6 +82,7 @@ pub fn group(procs: &[Proc], windowed: &HashSet<u32>, names: &HashMap<String, St
         g.app |= windowed.contains(&p.pid);
         g.cpu += p.cpu;
         g.mem += p.mem;
+        g.disk += p.disk;
         g.procs.push(p.clone());
     }
     let mut v: Vec<Group> = map.into_values().collect();
@@ -105,11 +109,12 @@ pub fn mem_text(b: u64) -> String {
     if mb >= 1024.0 * 10.0 { format!("{:.1} GB", mb / 1024.0) } else { format!("{mb:.1} MB") }
 }
 
-/// The cell tint Task Manager uses: darker to brighter amber as the share rises (0..1).
+/// The cell tint Windows 11's Task Manager uses: #11243E (measured) at nothing, a brighter blue as the
+/// share rises (0..1). ponytail: the top colour is a guess until a busy native capture is measured.
 pub fn heat(share: f32) -> u32 {
     let s = share.clamp(0.0, 1.0);
     let lerp = |a: u32, b: u32| (a as f32 + (b as f32 - a as f32) * s) as u32;
-    lerp(0x2B, 0x6B) << 16 | lerp(0x2B, 0x52) << 8 | lerp(0x2B, 0x14)
+    lerp(0x11, 0x1F) << 16 | lerp(0x24, 0x4F) << 8 | lerp(0x3E, 0x8C)
 }
 
 // ======================= sampling =======================
@@ -121,6 +126,7 @@ fn ft(f: FILETIME) -> u64 {
 #[derive(Default)]
 struct Sampler {
     prev: HashMap<u32, u64>, // pid -> CPU time
+    prev_io: HashMap<u32, u64>, // pid -> bytes read + written
     prev_wall: u64,
     prev_sys: (u64, u64),    // (idle, kernel+user) for the total
     names: HashMap<String, String>,
@@ -136,6 +142,7 @@ impl Sampler {
         let wall = ft(GetSystemTimeAsFileTime());
         let dwall = wall.saturating_sub(self.prev_wall);
         let mut now = HashMap::new();
+        let mut now_io = HashMap::new();
         if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
             let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
             let mut ok = Process32FirstW(snap, &mut e).is_ok();
@@ -144,11 +151,15 @@ impl Sampler {
                 let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(260);
                 let exe = String::from_utf16_lossy(&e.szExeFile[..n]);
                 if pid != 0 {
-                    let (mut cpu_t, mut mem, mut path) = (None, 0u64, String::new());
+                    let (mut cpu_t, mut mem, mut path, mut io) = (None, 0u64, String::new(), None);
                     if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
                         let (mut c, mut x, mut k, mut u) = Default::default();
                         if GetProcessTimes(h, &mut c, &mut x, &mut k, &mut u).is_ok() {
                             cpu_t = Some(ft(k) + ft(u));
+                        }
+                        let mut ioc = IO_COUNTERS::default();
+                        if GetProcessIoCounters(h, &mut ioc).is_ok() {
+                            io = Some(ioc.ReadTransferCount + ioc.WriteTransferCount);
                         }
                         let mut pmc = PROCESS_MEMORY_COUNTERS_EX::default();
                         if GetProcessMemoryInfo(h, &mut pmc as *mut _ as *mut PROCESS_MEMORY_COUNTERS, std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32).is_ok() {
@@ -168,17 +179,25 @@ impl Sampler {
                     if let Some(t) = cpu_t {
                         now.insert(pid, t);
                     }
+                    let disk = match (io, self.prev_io.get(&pid)) {
+                        (Some(b), Some(&a)) if dwall > 0 => (b.saturating_sub(a) as f64 / (dwall as f64 / 1e7) / 1048576.0) as f32,
+                        _ => 0.0,
+                    };
+                    if let Some(b) = io {
+                        now_io.insert(pid, b);
+                    }
                     let key = exe.to_lowercase();
                     if !self.names.contains_key(&key) && !path.is_empty() {
                         self.names.insert(key, description(&path).unwrap_or_else(|| exe.trim_end_matches(".exe").to_string()));
                     }
-                    out.push(Proc { pid, exe, path, cpu, mem });
+                    out.push(Proc { pid, exe, path, cpu, mem, disk });
                 }
                 ok = Process32NextW(snap, &mut e).is_ok();
             }
             let _ = CloseHandle(snap);
         }
         self.prev = now;
+        self.prev_io = now_io;
         self.prev_wall = wall;
         // the whole machine, like the column header's figure
         let (mut i, mut k, mut u) = Default::default();
@@ -233,7 +252,8 @@ unsafe fn windowed() -> HashSet<u32> {
 
 // ======================= state =======================
 
-const NAV: f32 = 48.0;
+const NAV: f32 = 240.0; // the left menu, open with names (Windows' default); NAV_THIN when folded
+const NAV_THIN: f32 = 48.0;
 const PAGES: [(&str, &str); 5] = [("\u{E71D}", "Processes"), ("\u{E9D2}", "Performance"), ("\u{E7E8}", "Startup apps"), ("\u{E8FD}", "Details"), ("\u{E912}", "Services")];
 
 /// One Windows service: name, the name shown, running?, its process id.
@@ -268,7 +288,7 @@ const HIST: usize = 60;
 const WM_TM_PERF: u32 = WM_APP + 1;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Act { Row(usize), Chevron(usize), Sort(Sort), End, Page(u8), Metric(u8), RunTask, Toggle }
+enum Act { Row(usize), Chevron(usize), Sort(Sort), End, Page(u8), Metric(u8), RunTask, Toggle, Fold }
 
 /// A visible line: a group, one process of an open group, or (Details) one process.
 #[derive(Clone)]
@@ -296,6 +316,7 @@ struct State {
     lines: Vec<Line>,
     icons: HashMap<String, Option<ID2D1Bitmap>>,
     search: HWND,
+    thin: bool, // left menu folded to icons (the button at its top)
     rt: Option<ID2D1DCRenderTarget>,
     dw: Option<IDWriteFactory>,
     wic: Option<IWICImagingFactory>,
@@ -445,31 +466,44 @@ unsafe fn draw(st: &mut State, w: f32, h: f32) -> windows::core::Result<()> {
     let glyphs = gl(12.0)?;
     let mut hits = Vec::new();
 
-    // the left rail: one button per page
+    // the left menu (measured from Windows 11's): a fold button, then one 36px item per page, 40 apart,
+    // icon at 24, name at 49; open (240 wide, with names) or folded to icons
+    let navw = if st.thin { NAV_THIN } else { NAV };
+    let hb = rect(6.0, 6.0, 42.0, 42.0);
+    if st.hover == Some(Act::Fold) {
+        rt.FillRoundedRectangle(&rrect(hb, 4.0), &b(0x2D2D2D)?);
+    }
+    txt("\u{E700}", &gl(16.0)?, hb, &white);
+    hits.push((hb, Act::Fold));
     for (k, (g, name)) in PAGES.iter().enumerate() {
-        let r = rect(4.0, 8.0 + k as f32 * 44.0, NAV - 4.0, 48.0 + k as f32 * 44.0);
+        let top = 47.0 + k as f32 * 40.0;
+        let r = rect(6.0, top, navw - 5.0, top + 36.0);
         let on = st.page as usize == k;
         if on || st.hover == Some(Act::Page(k as u8)) {
             rt.FillRoundedRectangle(&rrect(r, 4.0), &b(if on { 0x2D2D2D } else { 0x292929 })?);
         }
         if on {
-            rt.FillRoundedRectangle(&rrect(rect(r.left, r.top + 12.0, r.left + 3.0, r.bottom - 12.0), 1.5), &b(0x4CC2FF)?);
+            rt.FillRoundedRectangle(&rrect(rect(r.left, r.top + 10.0, r.left + 3.0, r.bottom - 10.0), 1.5), &b(0x4CC2FF)?);
         }
-        txt(g, &gl(16.0)?, r, &white);
-        let _ = name;
+        txt(g, &gl(16.0)?, rect(12.0, top, 36.0, top + 36.0), &white);
+        if !st.thin {
+            txt(name, &left, rect(49.0, top, navw - 8.0, top + 36.0), &white);
+        }
         hits.push((r, Act::Page(k as u8)));
     }
-    let x0 = NAV;
-    rt.FillRectangle(&rect(x0, 0.0, w, h), &b(0x1C1C1C)?);
-    rt.FillRectangle(&rect(x0, 0.0, x0 + 1.0, h), &b(0x2E2E2E)?);
+    let x0 = navw + 1.0;
+    rt.FillRectangle(&rect(x0, 0.0, w, h), &b(0x191919)?);
 
     // title row: the page name, then its buttons at the right
-    txt(PAGES[st.page as usize].1, &font(20.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?, rect(x0 + 24.0, 8.0, x0 + 240.0, 52.0), &white);
+    txt(PAGES[st.page as usize].1, &font(14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?, rect(x0 + 16.0, 8.0, x0 + 240.0, 44.0), &white);
     let mut bx = w - 24.0;
     let mut button = |act: Act, g: &str, label: &str, enabled: bool| -> windows::core::Result<()> {
         let bw = 34.0 + label.len() as f32 * 7.2;
-        let r = rect(bx - bw, 14.0, bx, 46.0);
-        rt.FillRoundedRectangle(&rrect(r, 4.0), &b(if !enabled { 0x262626 } else if st.hover == Some(act) { 0x3A3A3A } else { 0x2D2D2D })?);
+        let r = rect(bx - bw, 10.0, bx, 42.0);
+        // flat, like Windows 11's command bar: a fill only under the mouse
+        if enabled && st.hover == Some(act) {
+            rt.FillRoundedRectangle(&rrect(r, 4.0), &b(0x2D2D2D)?);
+        }
         let c = b(if enabled { 0xFFFFFF } else { 0x6A6A6A })?;
         txt(g, &glyphs, rect(r.left + 8.0, r.top, r.left + 26.0, r.bottom), &c);
         txt(label, &left, rect(r.left + 30.0, r.top, r.right, r.bottom), &c);
@@ -494,14 +528,18 @@ unsafe fn draw(st: &mut State, w: f32, h: f32) -> windows::core::Result<()> {
         _ => {
             // column headers (Processes: with the machine's totals)
             let (cx, mx) = (w - 230.0, w - 24.0);
-            let hy = 60.0;
+            let hy = 52.0;
+            // Processes: columns packed from the left like Windows 11's (Name 235, Status 120, CPU 72,
+            // Memory 74, Disk 73); the other pages keep theirs at the right
+            let (c0, c1, m0, m1, d0, d1) = if st.page == 0 { (x0 + 355.0, x0 + 427.0, x0 + 427.0, x0 + 517.0, x0 + 517.0, x0 + 590.0) } else { (cx - 110.0, cx, mx - 180.0, mx, 0.0, 0.0) };
+            let name_end = if st.page == 0 { x0 + 227.0 } else if st.page == 2 { cx - 290.0 } else { cx - 270.0 };
             rt.FillRectangle(&rect(x0, HEAD - 1.0, w, HEAD), &b(0x333333)?);
-            let nr = rect(x0 + 16.0, hy, cx - 140.0, HEAD - 1.0);
+            let nr = rect(x0, hy, if st.page == 0 { x0 + 235.0 } else { cx - 140.0 }, HEAD - 1.0);
             if st.page != 2 {
                 if st.hover == Some(Act::Sort(Sort::Name)) { rt.FillRectangle(&nr, &b(0x2A2A2A)?); }
                 hits.push((nr, Act::Sort(Sort::Name)));
             }
-            txt(&format!("Name{}", if st.sort == Some(Sort::Name) { " \u{2191}" } else { "" }), &small_l, rect(x0 + 28.0, hy + 26.0, nr.right, HEAD - 1.0), &soft);
+            txt(&format!("Name{}", if st.sort == Some(Sort::Name) { " \u{2191}" } else { "" }), &small_l, rect(x0 + 16.0, hy + 26.0, nr.right, HEAD - 1.0), &soft);
             let mut col = |s: Sort, label: &str, top: String, r: D2D_RECT_F| -> windows::core::Result<()> {
                 if st.hover == Some(Act::Sort(s)) { rt.FillRectangle(&r, &b(0x2A2A2A)?); }
                 txt(&top, &big_r, rect(r.left, r.top, r.right - 8.0, r.top + 28.0), &white);
@@ -522,12 +560,19 @@ unsafe fn draw(st: &mut State, w: f32, h: f32) -> windows::core::Result<()> {
                 }
                 3 => {
                     txt("PID", &small_r, rect(cx - 260.0, hy + 26.0, cx - 160.0, HEAD - 1.0), &soft);
-                    col(Sort::Cpu, "CPU", String::new(), rect(cx - 110.0, hy, cx, HEAD - 1.0))?;
-                    col(Sort::Mem, "Memory (private)", String::new(), rect(mx - 180.0, hy, mx, HEAD - 1.0))?;
+                    col(Sort::Cpu, "CPU", String::new(), rect(c0, hy, c1, HEAD - 1.0))?;
+                    col(Sort::Mem, "Memory (private)", String::new(), rect(m0, hy, m1, HEAD - 1.0))?;
                 }
                 _ => {
-                    col(Sort::Cpu, "CPU", format!("{:.0}%", st.total_cpu), rect(cx - 110.0, hy, cx, HEAD - 1.0))?;
-                    col(Sort::Mem, "Memory", format!("{}%", st.mem_load), rect(mx - 180.0, hy, mx, HEAD - 1.0))?;
+                    txt("Status", &small_l, rect(x0 + 241.0, hy + 26.0, c0, HEAD - 1.0), &soft);
+                    col(Sort::Cpu, "CPU", format!("{:.0}%", st.total_cpu), rect(c0, hy, c1, HEAD - 1.0))?;
+                    col(Sort::Mem, "Memory", format!("{}%", st.mem_load), rect(m0, hy, m1, HEAD - 1.0))?;
+                    let disk = crate::perf::latest().disk_active.map_or(String::new(), |v| format!("{v:.0}%"));
+                    txt(&disk, &big_r, rect(d0, hy, d1 - 8.0, hy + 28.0), &white);
+                    txt("Disk", &small_r, rect(d0, hy + 26.0, d1 - 8.0, HEAD - 1.0), &soft);
+                    for x in [c0, m0, d0, d1] {
+                        rt.FillRectangle(&rect(x, hy, x + 1.0, HEAD - 1.0), &b(0x2D2D2D)?);
+                    }
                 }
             }
 
@@ -544,9 +589,9 @@ unsafe fn draw(st: &mut State, w: f32, h: f32) -> windows::core::Result<()> {
                 let r = rect(x0, y, w, y + ROW);
                 // (key, pid, label, cpu, mem, path, indent, chevron) for a list row
                 let row: Option<(String, Option<u32>, String, Option<f32>, Option<u64>, String, f32, bool)> = match line {
-                    Line::Head(t) => { txt(t, &bold, rect(x0 + 28.0, y + 6.0, w, y + ROW), &white); None }
-                    Line::G(i) => { let g = &st.groups[*i]; Some((g.key.clone(), None, if g.procs.len() > 1 { format!("{} ({})", g.name, g.procs.len()) } else { g.name.clone() }, Some(g.cpu), Some(g.mem), g.path.clone(), 28.0, g.procs.len() > 1)) }
-                    Line::P(i, k) => { let g = &st.groups[*i]; let p = &g.procs[*k]; Some((g.key.clone(), Some(p.pid), format!("{}  ({})", p.exe, p.pid), Some(p.cpu), Some(p.mem), g.path.clone(), 56.0, false)) }
+                    Line::Head(t) => { txt(t, &bold, rect(x0 + 16.0, y, w, y + ROW), &white); None }
+                    Line::G(i) => { let g = &st.groups[*i]; Some((g.key.clone(), None, if g.procs.len() > 1 { format!("{} ({})", g.name, g.procs.len()) } else { g.name.clone() }, Some(g.cpu), Some(g.mem), g.path.clone(), 38.0, g.procs.len() > 1)) }
+                    Line::P(i, k) => { let g = &st.groups[*i]; let p = &g.procs[*k]; Some((g.key.clone(), Some(p.pid), format!("{}  ({})", p.exe, p.pid), Some(p.cpu), Some(p.mem), g.path.clone(), 62.0, false)) }
                     Line::D(i) => { let p = &st.procs[*i]; Some((p.exe.to_lowercase(), Some(p.pid), p.exe.clone(), Some(p.cpu), Some(p.mem), p.path.clone(), 28.0, false)) }
                     Line::S(i) => { let it = &st.startup[*i]; let exe = it.key.split('\t').nth(1).unwrap_or("").to_string(); Some((it.key.clone(), None, it.name.clone(), None, None, exe, 28.0, false)) }
                     Line::V(i) => { let x = &st.services[*i]; Some((x.name.clone(), None, x.display.clone(), None, None, String::new(), 28.0, false)) }
@@ -559,12 +604,15 @@ unsafe fn draw(st: &mut State, w: f32, h: f32) -> windows::core::Result<()> {
                     rt.FillRectangle(&r, &b(0x2A2A2A)?);
                 }
                 if let (Some(cpu), Some(mem)) = (cpu, mem) {
+                    let disk = match line { Line::G(i) => st.groups[*i].disk, Line::P(i, k) => st.groups[*i].procs[*k].disk, _ => 0.0 };
                     if st.page == 0 {
-                        rt.FillRectangle(&rect(cx - 110.0, y, cx, y + ROW - 1.0), &b(heat(cpu / 25.0))?);
-                        rt.FillRectangle(&rect(mx - 180.0, y, mx, y + ROW - 1.0), &b(heat(mem as f32 / total_mem as f32 * 4.0))?);
+                        rt.FillRectangle(&rect(c0, y, c1, y + ROW), &b(heat(cpu / 25.0))?);
+                        rt.FillRectangle(&rect(m0, y, m1, y + ROW), &b(heat(mem as f32 / total_mem as f32 * 4.0))?);
+                        rt.FillRectangle(&rect(d0, y, d1, y + ROW), &b(heat(disk / 20.0))?);
+                        txt(&format!("{disk:.1} MB/s"), &right, rect(d0, y, d1 - 8.0, y + ROW), &white);
                     }
-                    txt(&format!("{cpu:.1}%"), &right, rect(cx - 110.0, y, cx - 8.0, y + ROW), &white);
-                    txt(&mem_text(mem), &right, rect(mx - 180.0, y, mx - 8.0, y + ROW), &white);
+                    txt(&format!("{cpu:.1}%"), &right, rect(c0, y, c1 - 8.0, y + ROW), &white);
+                    txt(&mem_text(mem), &right, rect(m0, y, m1 - 8.0, y + ROW), &white);
                 }
                 if let (3, Some(p)) = (st.page, pid) {
                     txt(&p.to_string(), &right, rect(cx - 260.0, y, cx - 160.0, y + ROW), &soft);
@@ -581,15 +629,15 @@ unsafe fn draw(st: &mut State, w: f32, h: f32) -> windows::core::Result<()> {
                     txt(&it.sub, &small_l, rect(cx - 280.0, y, mx - 200.0, y + ROW), &soft);
                 }
                 if chev {
-                    let cr = rect(x0 + 8.0, y, x0 + 26.0, y + ROW);
+                    let cr = rect(x0 + 13.0, y, x0 + 31.0, y + ROW);
                     txt(if st.open.contains(&key) || !st.filter.is_empty() { "\u{E70D}" } else { "\u{E76C}" }, &glyphs, cr, &soft);
                     hits.push((cr, Act::Chevron(n)));
                 }
                 let ikey = if st.page == 2 { path.to_lowercase() } else { key.clone() };
                 if let Some(bmp) = icon(st, &ikey, &path) {
-                    rt.DrawBitmap(&bmp, Some(&rect(x0 + indent, y + 10.0, x0 + indent + 16.0, y + 26.0)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                    rt.DrawBitmap(&bmp, Some(&rect(x0 + indent, y + 6.0, x0 + indent + 16.0, y + 22.0)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
                 }
-                txt(&label, &left, rect(x0 + indent + 26.0, y, if st.page == 2 { cx - 290.0 } else { cx - 270.0 }, y + ROW), &white);
+                txt(&label, &left, rect(x0 + indent + 22.0, y, name_end, y + ROW), &white);
                 hits.push((r, Act::Row(n)));
             }
             rt.PopAxisAlignedClip();
@@ -768,6 +816,10 @@ unsafe fn click(st: &mut State, a: Act) -> bool {
             save_prefs(st);
             false
         }
+        Act::Fold => {
+            st.thin = !st.thin;
+            false
+        }
         Act::Page(p) => {
             st.page = p;
             st.sel = None;
@@ -893,7 +945,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_ERASEBKGND => LRESULT(1),
         WM_SIZE => {
             let s = ST.with(|s| s.borrow().search);
-            let _ = SetWindowPos(s, None, (w / 2.0 - 140.0).max(NAV + 220.0) as i32, 18, 280, 24, SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ = SetWindowPos(s, None, (w / 2.0 - 140.0).max(NAV + 220.0) as i32, 14, 280, 24, SWP_NOZORDER | SWP_NOACTIVATE);
             repaint();
             LRESULT(0)
         }
@@ -1079,7 +1131,7 @@ pub unsafe fn snapshot(out: &str, sort: &str, page: &str) -> windows::core::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn p(pid: u32, exe: &str, cpu: f32, mem: u64) -> Proc { Proc { pid, exe: exe.into(), path: String::new(), cpu, mem } }
+    fn p(pid: u32, exe: &str, cpu: f32, mem: u64) -> Proc { Proc { pid, exe: exe.into(), path: String::new(), cpu, mem, disk: 0.0 } }
 
     #[test]
     fn groups_by_program() {
@@ -1094,7 +1146,7 @@ mod tests {
         assert_eq!(cpu_pct(10_000_000, 10_000_000, 4), 25.0);
         assert_eq!(cpu_pct(5, 0, 4), 0.0);
         assert_eq!(mem_text(150 * 1024 * 1024), "150.0 MB");
-        assert_eq!(heat(0.0), 0x2B2B2B);
+        assert_eq!(heat(0.0), 0x11243E); // measured from Windows 11 at 0%
     }
 
     #[test]
