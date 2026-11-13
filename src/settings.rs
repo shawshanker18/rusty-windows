@@ -1755,10 +1755,46 @@ fn forget_network(_: &str, name: &str) {
 pub fn pbk_entries(text: &str) -> Vec<String> {
     text.lines().filter_map(|l| l.trim().strip_prefix('[').and_then(|x| x.strip_suffix(']')).map(String::from)).collect()
 }
-fn vpn_list() -> Vec<crate::qsx::Item> {
-    let pbk = format!(r"{}\Microsoft\Network\Connections\Pbk\rasphone.pbk", std::env::var("APPDATA").unwrap_or_default());
-    pbk_entries(&std::fs::read_to_string(pbk).unwrap_or_default()).into_iter().map(|n| crate::qsx::Item { key: format!("vpn\t{n}"), name: n, sub: "VPN".into(), ..Default::default() }).collect()
+/// Each phonebook entry with its Type= (1 phone, 2 VPN, 3 direct, 4/5 broadband; 0 when not written).
+pub fn pbk_typed(text: &str) -> Vec<(String, u32)> {
+    let mut out: Vec<(String, u32)> = Vec::new();
+    for l in text.lines().map(str::trim) {
+        if let Some(n) = l.strip_prefix('[').and_then(|x| x.strip_suffix(']')) {
+            out.push((n.to_string(), 0));
+        } else if let (Some(t), Some(last)) = (l.strip_prefix("Type="), out.last_mut()) {
+            last.1 = t.trim().parse().unwrap_or(0);
+        }
+    }
+    out
 }
+fn pbk_items(want: &[u32], sub: &str) -> Vec<crate::qsx::Item> {
+    let pbk = format!(r"{}\Microsoft\Network\Connections\Pbk\rasphone.pbk", std::env::var("APPDATA").unwrap_or_default());
+    pbk_typed(&std::fs::read_to_string(pbk).unwrap_or_default()).into_iter().filter(|e| want.contains(&e.1))
+        .map(|(n, _)| crate::qsx::Item { key: format!("vpn\t{n}"), name: n, sub: sub.into(), ..Default::default() }).collect()
+}
+fn vpn_list() -> Vec<crate::qsx::Item> {
+    pbk_items(&[2, 0], "VPN")
+}
+fn dialup_list() -> Vec<crate::qsx::Item> {
+    pbk_items(&[1, 3, 4, 5], "Dial-up / broadband")
+}
+
+// S84 device usage: what you told Windows you use the PC for (it tailors tips and ads to it)
+const INTENT: &str = r"Software\Microsoft\Windows\CurrentVersion\CloudExperienceHost\Intent";
+fn intent_get(k: &str) -> bool { hkcu_u32(&format!(r"{INTENT}\{k}"), "Intent") == Some(1) }
+fn intent_set(k: &str, on: bool) { set_hkcu_u32(&format!(r"{INTENT}\{k}"), "Intent", on as u32) }
+fn use_gaming() -> bool { intent_get("gaming") }
+fn set_use_gaming(on: bool) { intent_set("gaming", on) }
+fn use_family() -> bool { intent_get("family") }
+fn set_use_family(on: bool) { intent_set("family", on) }
+fn use_creative() -> bool { intent_get("creative") }
+fn set_use_creative(on: bool) { intent_set("creative", on) }
+fn use_school() -> bool { intent_get("schoolwork") }
+fn set_use_school(on: bool) { intent_set("schoolwork", on) }
+fn use_fun() -> bool { intent_get("entertainment") }
+fn set_use_fun(on: bool) { intent_set("entertainment", on) }
+fn use_business() -> bool { intent_get("business") }
+fn set_use_business(on: bool) { intent_set("business", on) }
 fn vpn_connect(_: &str, name: &str) {
     unsafe { windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), w!("rasphone.exe"), &HSTRING::from(format!("-d \"{name}\"")), PCWSTR::null(), SW_SHOWNORMAL); }
 }
@@ -2973,7 +3009,7 @@ fn pages() -> Vec<Page> {
             r(0xE704, "Mobile hotspot", "Share your internet connection", Link("ms-settings:network-mobilehotspot")),
             r(0xE709, "Airplane mode", "Stop wireless communication", ToggleMore(airplane, crate::qsx::set_airplane, "Airplane mode")),
             r(0xE968, "Proxy", "Proxy server for Wi-Fi and Ethernet connections", Sub("Proxy")),
-            r(0xE83C, "Dial-up", "Set up a dial-up internet connection", Link("ms-settings:network-dialup")),
+            r(0xE83C, "Dial-up", "Set up a dial-up internet connection", Sub("Dial-up")),
             r(0xE774, "Advanced network settings", "View all network adapters, network reset", Sub("Advanced network settings")),
         ]),
         top("Personalization", 0xE771, vec![
@@ -2987,7 +3023,7 @@ fn pages() -> Vec<Page> {
             r(0xE8FC, "Start", "Recent apps and items, folders", Sub("Start")),
             r(0xE90E, "Taskbar", "Taskbar behaviors, system pins", Sub("Taskbar")),
             r(0xE8D2, "Fonts", "Install, manage", Sub("Fonts")),
-            r(0xE7F8, "Device usage", "Select all the ways you plan to use your device", Link("ms-settings:deviceusage")),
+            r(0xE7F8, "Device usage", "Select all the ways you plan to use your device", Sub("Device usage")),
         ]),
         sub("Colors", "Personalization", vec![
             r(0xE790, "Choose your mode", "Change the colors that appear in Windows and your apps", Choice(color_mode, color_modes, set_color_mode)),
@@ -3189,6 +3225,20 @@ fn pages() -> Vec<Page> {
         ]),
         sub("Ethernet", "Network & internet", vec![
             r(0xE839, "Properties", "", Facts(ethernet_facts)),
+        ]),
+        sub("Dial-up", "Network & internet", vec![
+            r(0, "Connections", "", Header),
+            r(0, "", "", Actions(dialup_list, "Connect", vpn_connect)),
+            r(0xE710, "Set up a new connection", "In Windows' own page", Link("ms-settings:network-dialup")),
+        ]),
+        sub("Device usage", "Personalization", vec![
+            r(0, "Select all the ways you plan to use your device", "", Header),
+            r(0xE7FC, "Gaming", "Play and stream games", Toggle(use_gaming, set_use_gaming)),
+            r(0xE716, "Family", "Connect with family, edit safety settings and keep everyone's devices up to date", Toggle(use_family, set_use_family)),
+            r(0xE790, "Creativity", "Bring ideas to life and create content", Toggle(use_creative, set_use_creative)),
+            r(0xE7BE, "School", "Take notes, write papers and collaborate on projects", Toggle(use_school, set_use_school)),
+            r(0xE8B2, "Entertainment", "Stream videos, browse the web and use social media", Toggle(use_fun, set_use_fun)),
+            r(0xE821, "Business", "Track expenses and manage customers", Toggle(use_business, set_use_business)),
         ]),
         sub("VPN", "Network & internet", vec![
             r(0, "VPN connections", "", Header),
@@ -4577,6 +4627,18 @@ fn apply_slider(i: usize, f: f32, commit: bool) {
 
 const T_GLIDE: usize = 0x6C2;
 
+/// An ms-settings: link opens our own page when there is one (and it is not the page you are on - those
+/// rows exist to reach what only Windows' page has); anything else goes to Windows.
+fn open_link(uri: &str) {
+    let here = UI.with(|u| u.borrow().page);
+    match page_for_uri(&uri.to_lowercase()).and_then(page_index) {
+        Some(p) if p != here => go(p),
+        _ => unsafe {
+            windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &HSTRING::from(uri), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+        },
+    }
+}
+
 fn go(page: usize) {
     UI.with(|u| {
         let mut ui = u.borrow_mut();
@@ -4767,9 +4829,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 Some(Hit::Open(uri)) if !uri.contains(':') => {
                     if let Some(p) = page_index(uri) { go(p); }
                 }
-                Some(Hit::Open(uri)) => {
-                    windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &HSTRING::from(uri), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
-                }
+                Some(Hit::Open(uri)) => open_link(uri),
                 Some(Hit::Tile(_)) => {
                     // ponytail: pairing/connecting goes through Windows' own Bluetooth page for now
                     windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), w!("ms-settings:bluetooth"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
@@ -4856,9 +4916,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                                 go(p);
                             }
                         }
-                        Kind::Link(uri) | Kind::Expand(uri) | Kind::LinkBtn(uri, ..) => {
-                            windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &HSTRING::from(uri), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
-                        }
+                        Kind::Link(uri) | Kind::Expand(uri) | Kind::LinkBtn(uri, ..) => open_link(uri),
                         Kind::Sub(name) => {
                             if let Some(p) = page_index(name) {
                                 go(p);
@@ -5241,5 +5299,14 @@ MEDIA=rastapi
         let p = pages();
         assert!(search(&p, "night").iter().any(|r| r.1 == "Night light"));
         assert!(search(&p, "zzzz").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod pbk_tests {
+    #[test]
+    fn phonebook_types() {
+        let t = "[Work VPN]\nMEDIA=rastapi\nType=2\n\n[Home DSL]\nType=5\n[Old]\n";
+        assert_eq!(super::pbk_typed(t), vec![("Work VPN".to_string(), 2), ("Home DSL".to_string(), 5), ("Old".to_string(), 0)]);
     }
 }
