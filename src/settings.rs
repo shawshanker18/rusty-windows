@@ -1387,6 +1387,261 @@ fn copy_update(_: &str, name: &str) {
     copy_text(name);
 }
 
+
+// ======================= System pages, part 2 (PLAN-600 S1-S40) =======================
+
+// S1 brightness (built-in screens; WMI)
+fn brightness_get() -> f32 { unsafe { crate::quick::get_brightness() }.unwrap_or(0) as f32 / 100.0 }
+fn brightness_set(v: f32) { crate::quick::set_brightness((v * 100.0).round() as u32) }
+
+// S6 refresh rate of the main display (same resolution and colour depth)
+fn rates() -> Vec<u32> {
+    let cur = current_mode();
+    let mut v = Vec::new();
+    let mut m = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+    let mut i = 0;
+    unsafe {
+        while EnumDisplaySettingsW(PCWSTR::null(), ENUM_DISPLAY_SETTINGS_MODE(i), &mut m).as_bool() {
+            if (m.dmPelsWidth, m.dmPelsHeight, m.dmBitsPerPel) == (cur.dmPelsWidth, cur.dmPelsHeight, cur.dmBitsPerPel) && m.dmDisplayFrequency > 1 && !v.contains(&m.dmDisplayFrequency) {
+                v.push(m.dmDisplayFrequency);
+            }
+            i += 1;
+        }
+    }
+    v.sort_unstable_by(|a, b| b.cmp(a));
+    v
+}
+fn refresh() -> String { format!("{} Hz", current_mode().dmDisplayFrequency) }
+fn refreshes() -> Vec<String> { rates().iter().map(|r| format!("{r} Hz")).collect() }
+fn set_refresh(i: usize) {
+    if let Some(r) = rates().get(i).copied() {
+        let mut m = current_mode();
+        if m.dmDisplayFrequency != r {
+            m.dmDisplayFrequency = r;
+            m.dmFields = DM_DISPLAYFREQUENCY;
+            try_mode(m);
+        }
+    }
+}
+fn display_facts() -> Vec<Line> {
+    let m = current_mode();
+    let line = |k: &str, v: String| (k.to_string(), v, false, String::new());
+    let mut name = String::new();
+    unsafe {
+        let mut dd = DISPLAY_DEVICEW { cb: size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
+        if EnumDisplayDevicesW(PCWSTR::null(), 0, &mut dd, 0).as_bool() {
+            let adapter = String::from_utf16_lossy(&dd.DeviceName[..dd.DeviceName.iter().position(|&c| c == 0).unwrap_or(32)]);
+            let mut mon = DISPLAY_DEVICEW { cb: size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
+            if EnumDisplayDevicesW(&HSTRING::from(adapter), 0, &mut mon, 0).as_bool() {
+                name = String::from_utf16_lossy(&mon.DeviceString[..mon.DeviceString.iter().position(|&c| c == 0).unwrap_or(128)]);
+            }
+            let gpu = String::from_utf16_lossy(&dd.DeviceString[..dd.DeviceString.iter().position(|&c| c == 0).unwrap_or(128)]);
+            return vec![
+                line("Display", name),
+                line("Connected to", gpu),
+                line("Desktop mode", format!("{} \u{00D7} {}, {} Hz", m.dmPelsWidth, m.dmPelsHeight, m.dmDisplayFrequency)),
+                line("Bit depth", format!("{}-bit", (m.dmBitsPerPel / 4).clamp(6, 12))),
+            ];
+        }
+    }
+    vec![line("Desktop mode", format!("{} \u{00D7} {}, {} Hz", m.dmPelsWidth, m.dmPelsHeight, m.dmDisplayFrequency))]
+}
+
+// S7 per-app graphics preference (what Windows' Graphics page writes)
+const GPU_PREF: &str = r"Software\Microsoft\DirectX\UserGpuPreferences";
+pub fn gpu_label(data: &str) -> &'static str {
+    match data.split(';').find_map(|p| p.strip_prefix("GpuPreference=")).and_then(|v| v.trim().parse::<u32>().ok()) {
+        Some(1) => "Power saving",
+        Some(2) => "High performance",
+        _ => "Let Windows decide",
+    }
+}
+fn gpu_apps() -> Vec<crate::qsx::Item> {
+    unsafe { reg_values(HKEY_CURRENT_USER, GPU_PREF) }.into_iter().filter(|(n, _)| n.contains('\\')).map(|(n, d)| {
+        let file = n.rsplit('\\').next().unwrap_or(&n).to_string();
+        crate::qsx::Item { key: format!("gpu\t{n}"), name: file, sub: gpu_label(&d).into(), ..Default::default() }
+    }).collect()
+}
+/// "Change": the next of the three preferences.
+fn gpu_next(id: &str, _: &str) {
+    let Some(path) = id.strip_prefix("gpu\t") else { return };
+    let now = unsafe { reg_values(HKEY_CURRENT_USER, GPU_PREF) }.into_iter().find(|(n, _)| n == path).map(|(_, d)| d).unwrap_or_default();
+    let next = match gpu_label(&now) { "Let Windows decide" => 1, "Power saving" => 2, _ => 0 };
+    let v: Vec<u16> = format!("GpuPreference={next};").encode_utf16().chain([0]).collect();
+    unsafe { let _ = RegSetKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(GPU_PREF), &HSTRING::from(path), REG_SZ.0, Some(v.as_ptr() as *const c_void), (v.len() * 2) as u32); }
+}
+
+// S8 multiple displays: duplicate / extend / one screen (shown only with two or more)
+const TOPOLOGIES: [(&str, u32); 4] = [("Duplicate these displays", 0x2), ("Extend these displays", 0x4), ("Show only on 1", 0x1), ("Show only on 2", 0x8)];
+fn several_displays() -> bool { unsafe { GetSystemMetrics(SM_CMONITORS) > 1 } }
+fn topology() -> String {
+    use windows::Win32::Devices::Display::*;
+    unsafe {
+        let (mut np, mut nm) = (0u32, 0u32);
+        if GetDisplayConfigBufferSizes(QDC_DATABASE_CURRENT, &mut np, &mut nm).is_err() { return String::new(); }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
+        let mut topo = DISPLAYCONFIG_TOPOLOGY_ID(0);
+        if QueryDisplayConfig(QDC_DATABASE_CURRENT, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), Some(&mut topo)).is_err() { return String::new(); }
+        TOPOLOGIES.iter().find(|t| t.1 == topo.0 as u32).map(|t| t.0.to_string()).unwrap_or_default()
+    }
+}
+fn topologies() -> Vec<String> { TOPOLOGIES.iter().map(|t| t.0.to_string()).collect() }
+fn set_topology(i: usize) {
+    use windows::Win32::Devices::Display::*;
+    if let Some(t) = TOPOLOGIES.get(i) {
+        let flag = match t.1 { 0x2 => SDC_TOPOLOGY_CLONE, 0x4 => SDC_TOPOLOGY_EXTEND, 0x1 => SDC_TOPOLOGY_INTERNAL, _ => SDC_TOPOLOGY_EXTERNAL };
+        unsafe { let _ = SetDisplayConfig(None, None, SDC_APPLY | flag); }
+    }
+}
+
+// S18 Focus: do not disturb with the shell's own switch
+
+fn set_dnd(on: bool) { crate::notify::dnd_set(on) }
+
+// S21 / S25 power plan values of the active scheme (AC: plugged in, DC: on battery)
+fn power_value(sub: u128, key: u128, dc: bool) -> Option<u32> {
+    use windows::Win32::System::Power::*;
+    unsafe {
+        let mut scheme = std::ptr::null_mut();
+        PowerGetActiveScheme(None, &mut scheme).ok().ok()?;
+        let (s, k) = (windows::core::GUID::from_u128(sub), windows::core::GUID::from_u128(key));
+        let mut v = 0u32;
+        let r = if dc { PowerReadDCValueIndex(None, Some(scheme), Some(&s), Some(&k), &mut v) == 0 } else { PowerReadACValueIndex(None, Some(scheme), Some(&s), Some(&k), &mut v).is_ok() };
+        let _ = LocalFree(Some(HLOCAL(scheme as *mut c_void)));
+        r.then_some(v)
+    }
+}
+fn set_power_value(sub: u128, key: u128, dc: bool, v: u32) {
+    use windows::Win32::System::Power::*;
+    unsafe {
+        let mut scheme = std::ptr::null_mut();
+        if PowerGetActiveScheme(None, &mut scheme).is_err() { return; }
+        let (s, k) = (windows::core::GUID::from_u128(sub), windows::core::GUID::from_u128(key));
+        if dc { let _ = PowerWriteDCValueIndex(None, &*scheme, Some(&s), Some(&k), v); } else { let _ = PowerWriteACValueIndex(None, &*scheme, Some(&s), Some(&k), v); }
+        let _ = PowerSetActiveScheme(None, Some(scheme)); // makes the change take effect now
+        let _ = LocalFree(Some(HLOCAL(scheme as *mut c_void)));
+    }
+}
+const IDLE: [(&str, u32); 16] = [("1 minute", 60), ("2 minutes", 120), ("3 minutes", 180), ("5 minutes", 300), ("10 minutes", 600), ("15 minutes", 900), ("20 minutes", 1200), ("25 minutes", 1500), ("30 minutes", 1800), ("45 minutes", 2700), ("1 hour", 3600), ("2 hours", 7200), ("3 hours", 10800), ("4 hours", 14400), ("5 hours", 18000), ("Never", 0)];
+/// A timeout in seconds as Settings words it (the nearest listed value).
+pub fn idle_label(secs: u32) -> String {
+    IDLE.iter().find(|i| i.1 == secs).map(|i| i.0.to_string()).unwrap_or_else(|| if secs == 0 { "Never".into() } else { format!("{} minutes", secs / 60) })
+}
+const SUB_VIDEO: u128 = 0x7516b95f_f776_4464_8c53_06167f40cc99;
+const VIDEOIDLE: u128 = 0x3c0bc021_c8a8_4e07_a973_6b14cbcb2b7e;
+const SUB_SLEEP: u128 = 0x238c9fa8_0aad_41ed_83f4_97be242c8f20;
+const STANDBYIDLE: u128 = 0x29f6c1db_86da_48c5_9fdb_f2b67b1f44da;
+const SUB_BUTTONS: u128 = 0x4f971e89_eebd_4455_a8de_9e59040e7347;
+const LIDACTION: u128 = 0x5ca83367_6e45_459f_a27b_476b1d01c936;
+const PBUTTONACTION: u128 = 0x7648efa3_dd9c_4e3e_b566_50f929386280;
+const SBUTTONACTION: u128 = 0x96996bc0_ad50_47ec_923b_6f41874dd9eb;
+macro_rules! idle_choice {
+    ($get:ident, $list:ident, $set:ident, $sub:expr, $key:expr, $dc:expr) => {
+        fn $get() -> String { power_value($sub, $key, $dc).map(idle_label).unwrap_or_default() }
+        fn $list() -> Vec<String> { IDLE.iter().map(|i| i.0.to_string()).collect() }
+        fn $set(i: usize) { if let Some(v) = IDLE.get(i) { set_power_value($sub, $key, $dc, v.1) } }
+    };
+}
+idle_choice!(screen_ac, screen_acs, set_screen_ac, SUB_VIDEO, VIDEOIDLE, false);
+idle_choice!(screen_dc, screen_dcs, set_screen_dc, SUB_VIDEO, VIDEOIDLE, true);
+idle_choice!(sleep_ac, sleep_acs, set_sleep_ac, SUB_SLEEP, STANDBYIDLE, false);
+idle_choice!(sleep_dc, sleep_dcs, set_sleep_dc, SUB_SLEEP, STANDBYIDLE, true);
+const BUTTON_ACTIONS: [&str; 5] = ["Do nothing", "Sleep", "Hibernate", "Shut down", "Turn off the display"];
+macro_rules! button_choice {
+    ($get:ident, $list:ident, $set:ident, $key:expr, $n:expr) => {
+        fn $get() -> String { power_value(SUB_BUTTONS, $key, false).and_then(|v| BUTTON_ACTIONS.get(v as usize)).unwrap_or(&"").to_string() }
+        fn $list() -> Vec<String> { BUTTON_ACTIONS[..$n].iter().map(|s| s.to_string()).collect() }
+        fn $set(i: usize) { set_power_value(SUB_BUTTONS, $key, false, i as u32); set_power_value(SUB_BUTTONS, $key, true, i as u32) }
+    };
+}
+button_choice!(lid_action, lid_actions, set_lid_action, LIDACTION, 4);
+button_choice!(power_button, power_buttons, set_power_button, PBUTTONACTION, 5);
+button_choice!(sleep_button, sleep_buttons, set_sleep_button, SBUTTONACTION, 4);
+fn has_battery() -> bool {
+    let mut st = windows::Win32::System::Power::SYSTEM_POWER_STATUS::default();
+    unsafe { windows::Win32::System::Power::GetSystemPowerStatus(&mut st).is_ok() && st.BatteryFlag != 128 }
+}
+
+// S29 temporary files: remove what has not been touched for a week (like Windows' cleanup), after asking
+fn temp_item() -> Vec<crate::qsx::Item> {
+    vec![crate::qsx::Item { key: "temp".into(), name: "Temporary files".into(), sub: format!("{} - files older than 7 days are removed", temp_size()), ..Default::default() }]
+}
+fn clean_temp(_: &str, _: &str) {
+    unsafe {
+        if MessageBoxW(None, w!("Remove temporary files that have not been used for 7 days?\n\nFiles in use are skipped."), w!("Temporary files"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES {
+            return;
+        }
+    }
+    let week = std::time::Duration::from_secs(7 * 86400);
+    fn walk(dir: &std::path::Path, week: std::time::Duration) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > week);
+            if p.is_dir() {
+                walk(&p, week);
+                if old { let _ = std::fs::remove_dir(&p); } // only once it is empty
+            } else if old {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+    walk(&std::env::temp_dir(), week);
+}
+
+// S31 nearby sharing (who can share with this PC)
+reg_choice!(near_share, near_shares, set_near_share, r"Software\Microsoft\Windows\CurrentVersion\CDP", "NearShareChannelUserAuthzPolicy",
+    [("Off", 0), ("My devices only", 1), ("Everyone nearby", 2)], missing = 0);
+// S32 desktops in Multitasking
+reg_choice!(vd_taskbar, vd_taskbars, set_vd_taskbar, ADV, "VirtualDesktopTaskbarFilter", [("Only on the desktop I'm using", 1), ("On all desktops", 0)], missing = 0);
+reg_choice!(vd_alttab, vd_alttabs, set_vd_alttab, ADV, "VirtualDesktopAltTabFilter", [("Only on the desktop I'm using", 1), ("On all desktops", 0)], missing = 0);
+
+// S35 Recovery: advanced startup restarts the PC into the recovery menu, after asking
+fn recovery_items() -> Vec<crate::qsx::Item> {
+    vec![crate::qsx::Item { key: "advstart".into(), name: "Advanced startup".into(), sub: "Restart from a device or disc, change firmware settings, Windows startup settings".into(), ..Default::default() }]
+}
+fn advanced_startup(_: &str, _: &str) {
+    unsafe {
+        if MessageBoxW(None, w!("Restart now into the recovery menu?\n\nSave your work first: every app closes."), w!("Advanced startup"), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES {
+            use std::os::windows::process::CommandExt;
+            let _ = std::process::Command::new("shutdown.exe").args(["/r", "/o", "/t", "0"]).creation_flags(0x0800_0000).spawn();
+        }
+    }
+}
+// S37 Remote Desktop (machine-wide: read here)
+fn remote_desktop() -> bool { reg_u32(HKEY_LOCAL_MACHINE, w!("SYSTEM\\CurrentControlSet\\Control\\Terminal Server"), w!("fDenyTSConnections")) == Some(0) }
+
+// S38 clipboard: clear the history (pinned items stay, as in Windows)
+fn clip_items() -> Vec<crate::qsx::Item> {
+    vec![crate::qsx::Item { key: "clip".into(), name: "Clear clipboard data".into(), sub: "Clear everything (except pinned items) on this device".into(), ..Default::default() }]
+}
+fn clear_clip(_: &str, _: &str) {
+    unsafe {
+        if MessageBoxW(None, w!("Clear your clipboard history?\n\nPinned items stay."), w!("Clipboard"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES {
+            let _ = windows::ApplicationModel::DataTransfer::Clipboard::ClearHistory();
+        }
+    }
+}
+// S5 colour profiles installed
+fn color_profiles() -> Vec<crate::qsx::Item> {
+    let dir = format!(r"{}\System32\spool\drivers\color", std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into()));
+    let mut v: Vec<crate::qsx::Item> = std::fs::read_dir(&dir).into_iter().flatten().flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("icm") || x.eq_ignore_ascii_case("icc")))
+        .map(|e| crate::qsx::Item { key: format!("icc\t{}", e.path().display()), name: e.file_name().to_string_lossy().to_string(), sub: size_label(e.metadata().map_or(0, |m| m.len())), ..Default::default() })
+        .collect();
+    v.sort_by_key(|i| i.name.to_lowercase());
+    v
+}
+fn open_profiles(_: &str, _: &str) {
+    let dir = format!(r"{}\System32\spool\drivers\color", std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into()));
+    crate::files::request(&dir);
+    unsafe {
+        if let Ok(h) = FindWindowW(w!("shellbits_apps"), None) {
+            let _ = PostMessageW(Some(h), WM_HOTKEY, WPARAM(crate::FILES_ID as usize), LPARAM(0));
+        }
+    }
+}
+
 fn mono() -> bool {
     access(3)
 }
@@ -1674,30 +1929,35 @@ fn pages() -> Vec<Page> {
             r(0xE7F8, "Display", "Monitors, brightness, night light, display profile", Sub("Display")),
             r(0xE767, "Sound", "Volume levels, output, input, sound devices", Sub("Sound")),
             r(0xEA8F, "Notifications", "Alerts from apps and system, do not disturb", Sub("Notifications")),
-            r(SET | 0xE5C4, "Focus", "Reduce distractions", Link("ms-settings:quiethours")),
+            r(SET | 0xE5C4, "Focus", "Reduce distractions", Sub("Focus")),
             r(0xE7E8, "Power & battery", "Screen and sleep, battery usage, power mode, energy saver", Sub("Power & battery")),
             r(0xEDA2, "Storage", "Storage space, drives, configuration rules", Sub("Storage")),
-            r(0xE72D, "Share", "Share files, photos, links and more", Link("ms-settings:crossdevice")),
+            r(0xE72D, "Share", "Share files, photos, links and more", Sub("Share")),
             r(0xE7C4, "Multitasking", "Snap windows, desktops, task switching", Sub("Multitasking")),
             r(0xE77F, "Clipboard", "Cut and copy history, sync, clear", Sub("Clipboard")),
+            r(0xE777, "Recovery", "Reset, advanced startup, go back", Sub("Recovery")),
+            r(0xE8AF, "Remote Desktop", "Remote Desktop users, connection permissions", Sub("Remote Desktop")),
             r(0xE946, "About", "Device specifications, rename PC, Windows specifications", Sub("About")),
         ]),
         sub("Display", "System", {
             // ponytail: no Brightness card here, like the real page on this PC (it lives in Quick Settings);
             // add it back when we know the rule Windows uses to show it
             let mut v = vec![r(0, "Brightness & color", "", Header)];
+            if unsafe { crate::quick::get_brightness() }.is_some() {
+                v.push(r(0xE706, "Brightness", "Adjust the brightness of the built-in display", Slider(brightness_get, brightness_set)));
+            }
             v.extend([
                 r(0xF08C, "Night light", "Use warmer colors to help block blue light", State(night_light, "ms-settings:nightlight")),
-                r(0xEF3C, "Color profile", "Determine how colors appear on your screen", Link("ms-settings:display")),
+                r(0xEF3C, "Color profile", "Determine how colors appear on your screen", Sub("Color profile")),
                 r(SET | 0xEA7F, "HDR", "More about HDR", Link("ms-settings:display")),
                 r(0, "Scale & layout", "", Header),
                 r(SET | 0xE58E, "Scale", "Change the size of text, apps, and other items", Choice(scale, scales, set_scale)),
                 r(0xE799, "Display resolution", "Adjust the resolution to fit your connected display", Choice(resolution, resolutions, set_resolution)),
                 r(0xE8B4, "Display orientation", "", Choice(orientation, orientations, set_orientation)),
-                r(0xEBC6, "Multiple displays", "Choose the presentation mode for your displays", Expand("ms-settings:display")),
+                r(0xEBC6, "Multiple displays", "Choose the presentation mode for your displays", if several_displays() { Choice(topology, topologies, set_topology) } else { Expand("ms-settings:display") }),
                 r(0, "Related settings", "", Header),
-                r(0xE7F4, "Advanced display", "Display information, refresh rate", Link("ms-settings:display-advanced")),
-                r(0xE7FC, "Graphics", "", Link("ms-settings:display-advancedgraphics")),
+                r(0xE7F4, "Advanced display", "Display information, refresh rate", Sub("Advanced display")),
+                r(0xE7FC, "Graphics", "", Sub("Graphics")),
             ]);
             v
         }),
@@ -1728,11 +1988,11 @@ fn pages() -> Vec<Page> {
             r(0xE946, "", "", Note(power_managed, "Some of these settings are managed by your organization.")),
             r(0xE8BE, "Energy recommendations", "Lower your carbon footprint by applying these recommendations", Link("ms-settings:energyrecommendations")),
             r(0xEC48, "Power Mode", "Optimize your device based on power use and performance", Flat(power_mode, power_modes, set_power_mode)),
-            r(0xEE3F, "Screen, sleep, & hibernate timeouts", "Choose what happens when your device is idle for a specified time", Expand("ms-settings:powersleep")),
+            r(0xEE3F, "Screen, sleep, & hibernate timeouts", "Choose what happens when your device is idle for a specified time", Sub("Screen and sleep")),
             r(0xEBB2, "Battery percentage", "Display battery percentage on taskbar", Toggle(battery_percent_shown, set_battery_percent)),
             r(0xEBBA, "Energy saver", "Reduce power consumption and increase battery life by limiting some background activities", Flat(saver_text, saver_choices, toggle_saver)),
             r(SET | 0xE9E6, "Battery usage", "", Expand("ms-settings:batterysaver-usagedetails")),
-            r(0xE762, "Lid & power button controls", "Choose what happens when you interact with your device's physical controls", Expand("ms-settings:powersleep")),
+            r(0xE762, "Lid & power button controls", "Choose what happens when you interact with your device's physical controls", Sub("Lid & power button controls")),
         ]),
         sub("About", "System", vec![
             r(0, "", "", Tiles(spec_tiles)),
@@ -1893,8 +2153,56 @@ fn pages() -> Vec<Page> {
             r(0, "", "", Actions(drive_list, "Open", open_drive)),
             r(0, "Storage management", "", Header),
             r(0xEDA2, "Storage Sense", "Automatically free up space, delete temporary files, and manage locally available cloud content", Toggle(storage_sense, set_storage_sense)),
-            r(0xE74D, "Temporary files", "Files your apps left in your temporary folder", Info(temp_size)),
+            r(0, "", "", Actions(temp_item, "Remove files", clean_temp)),
             r(0xE9F5, "Cleanup recommendations", "Windows' own list of what can be removed", Link("ms-settings:storagerecommendations")),
+        ]),
+        sub("Color profile", "Display", vec![
+            r(0, "", "", Actions(color_profiles, "Open folder", open_profiles)),
+        ]),
+        sub("Advanced display", "Display", vec![
+            r(0xE7F4, "Display information", "", Facts(display_facts)),
+            r(0xE7F4, "Choose a refresh rate", "A higher rate gives smoother motion, but also uses more power", Choice(refresh, refreshes, set_refresh)),
+        ]),
+        sub("Graphics", "Display", vec![
+            r(0, "Custom options for apps", "", Header),
+            r(0, "", "", Actions(gpu_apps, "Change", gpu_next)),
+            r(0xE713, "Add an app, default graphics settings", "In Windows' own page", Link("ms-settings:display-advancedgraphics")),
+        ]),
+        sub("Focus", "System", vec![
+            r(0xE5C4, "Do not disturb", "Notifications are silenced; they still go to the notification center", Toggle(dnd, set_dnd)),
+            r(0xE823, "Start a focus session", "Focus sessions run in the Clock app", Link("ms-clock:")),
+            r(0xEA8F, "Notifications", "Banners, sounds and priority", Sub("Notifications")),
+        ]),
+        sub("Screen and sleep", "Power & battery", {
+            let mut v = vec![
+                r(0xE7F4, "When plugged in, turn off my screen after", "", Choice(screen_ac, screen_acs, set_screen_ac)),
+                r(0xE708, "When plugged in, put my device to sleep after", "", Choice(sleep_ac, sleep_acs, set_sleep_ac)),
+            ];
+            if has_battery() {
+                v.push(r(0xE7F4, "On battery power, turn off my screen after", "", Choice(screen_dc, screen_dcs, set_screen_dc)));
+                v.push(r(0xE708, "On battery power, put my device to sleep after", "", Choice(sleep_dc, sleep_dcs, set_sleep_dc)));
+            }
+            v
+        }),
+        sub("Lid & power button controls", "Power & battery", {
+            let mut v = vec![
+                r(0xE7E8, "Pressing the power button will make my PC", "", Choice(power_button, power_buttons, set_power_button)),
+                r(0xE708, "Pressing the sleep button will make my PC", "", Choice(sleep_button, sleep_buttons, set_sleep_button)),
+            ];
+            if has_battery() {
+                v.push(r(0xE762, "Closing the lid will make my PC", "", Choice(lid_action, lid_actions, set_lid_action)));
+            }
+            v
+        }),
+        sub("Share", "System", vec![
+            r(0xE72D, "Nearby sharing", "Discoverable as this PC's name", Choice(near_share, near_shares, set_near_share)),
+        ]),
+        sub("Recovery", "System", vec![
+            r(0xE777, "Reset this PC", "Choose to keep or remove your personal files, then reinstall Windows", Link("ms-settings:recovery")),
+            r(0, "", "", Actions(recovery_items, "Restart now", advanced_startup)),
+        ]),
+        sub("Remote Desktop", "System", vec![
+            r(0xE8AF, "Remote Desktop", "Connect to and use this PC from another device (changing it needs an administrator)", State(remote_desktop, "ms-settings:remotedesktop")),
         ]),
         sub("Multitasking", "System", vec![
             r(0xE7C4, "Snap windows", "Automatically resize and arrange windows on your screen", Toggle(snap_on, set_snap)),
@@ -1903,6 +2211,9 @@ fn pages() -> Vec<Page> {
             r(0, "When I snap a window, suggest what I can snap next to it", "", Toggle(snap_suggest, set_snap_suggest)),
             r(0xE8AB, "Show tabs from apps when snapping or pressing Alt+Tab", "", Choice(alt_tab, alt_tabs, set_alt_tab)),
             r(0xE7C4, "Title bar window shake", "When I grab a window's title bar and shake it, minimize all other windows", Toggle(shake, set_shake)),
+            r(0, "Desktops", "", Header),
+            r(0xE7C4, "On the taskbar, show all the open windows", "", Choice(vd_taskbar, vd_taskbars, set_vd_taskbar)),
+            r(0xE7C4, "Show all open windows when I press Alt+Tab", "", Choice(vd_alttab, vd_alttabs, set_vd_alttab)),
         ]),
         sub("Magnifier", "Accessibility", vec![
             r(0xE8A3, "Magnifier", "Windows logo key + Plus to turn on, Windows logo key + Esc to turn off", Toggle(magnifier, set_magnifier)),
@@ -1987,7 +2298,8 @@ fn pages() -> Vec<Page> {
         ]),
         sub("Clipboard", "System", vec![
             r(0xE77F, "Clipboard history", "Save multiple items to the clipboard to use later. Press Windows logo key + V to view your clipboard history and paste from it.", Toggle(clip_history, set_clip_history)),
-            r(0xE72E, "Sync across your devices and clear clipboard data", "On Windows' own Clipboard page", Link("ms-settings:clipboard")),
+            r(0, "", "", Actions(clip_items, "Clear", clear_clip)),
+            r(0xE72E, "Sync across your devices", "On Windows' own Clipboard page", Link("ms-settings:clipboard")),
         ]),
         sub("Taskbar", "Personalization", vec![
             r(0, "Taskbar items", "", Header),
@@ -3403,6 +3715,15 @@ pub unsafe fn snapshot(path: &str, page: &str) -> windows::core::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn system_page_helpers() {
+        assert_eq!(super::gpu_label("GpuPreference=2;"), "High performance");
+        assert_eq!(super::gpu_label("SwapEffectUpgradeEnable=1;"), "Let Windows decide");
+        assert_eq!(super::idle_label(300), "5 minutes");
+        assert_eq!(super::idle_label(0), "Never");
+        assert_eq!(super::idle_label(420), "7 minutes");
+    }
+
     #[test]
     fn civil_dates() {
         assert_eq!(super::civil(0), (1970, 1, 1));

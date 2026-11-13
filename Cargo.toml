@@ -20,6 +20,8 @@ features = [
   "Win32_UI_Controls_Dialogs",
   "Win32_Storage_Xps",
   "Win32_System_UpdateAgent",
+  "Win32_Devices",
+  "Win32_Devices_Display",
   "Win32_Graphics_Gdi",
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Direct2D",
