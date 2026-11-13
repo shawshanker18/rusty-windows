@@ -172,6 +172,8 @@ fn idle_limit() -> u64 {
 static TODOS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 /// Messages typed with Ctrl+Enter while a reply was being written: sent, in order, once it ends.
 static QUEUE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Unsent text per session, kept while you look at other sessions.
+static DRAFTS: Mutex<std::collections::BTreeMap<String, String>> = Mutex::new(std::collections::BTreeMap::new());
 
 /// Height of the task card pinned above the message box: none once every task is done.
 pub fn task_card_h(todos: &[(String, String)]) -> f32 {
@@ -801,6 +803,33 @@ pub fn question_answer(input: &serde_json::Value, picks: &[String]) -> serde_jso
     out
 }
 
+/// What an expanded step shows under its first line: an edit's removed and added lines, the start
+/// of a written file, a read's line range. Each line starts "- " / "+ " / "  " for its colour.
+pub fn tool_detail(name: &str, input: &serde_json::Value) -> String {
+    let take = |t: &str, mark: &str| t.lines().take(4).map(|l| format!("{mark}{}", l.chars().take(160).collect::<String>())).collect::<Vec<_>>().join("\n");
+    match name {
+        "Edit" => {
+            let (old, new) = (input["old_string"].as_str().unwrap_or(""), input["new_string"].as_str().unwrap_or(""));
+            [take(old, "- "), take(new, "+ ")].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join("\n")
+        }
+        "MultiEdit" => format!("  {} edits", input["edits"].as_array().map_or(0, |a| a.len())),
+        "Write" => {
+            let c = input["content"].as_str().unwrap_or("");
+            let n = c.lines().count();
+            let mut t = take(c, "+ ");
+            if n > 4 { t.push_str(&format!("\n  \u{2026} {} lines in all", n)); }
+            t
+        }
+        "Read" => match (input["offset"].as_u64(), input["limit"].as_u64()) {
+            (Some(o), Some(l)) => format!("  lines {o}-{}", o + l),
+            (Some(o), None) => format!("  from line {o}"),
+            (None, Some(l)) => format!("  first {l} lines"),
+            _ => String::new(),
+        },
+        _ => String::new(),
+    }
+}
+
 pub fn tool_line(name: &str, input: &serde_json::Value) -> String {
     let key = ["command", "file_path", "pattern", "path", "url", "description", "query", "prompt"]
         .iter()
@@ -897,7 +926,9 @@ pub fn apply(v: &serde_json::Value, log: &mut Vec<Entry>, live: &mut Option<usiz
                                 .map(|t| (t["content"].as_str().unwrap_or("").to_string(), t["status"].as_str().unwrap_or("pending").to_string()))
                                 .collect();
                         }
-                        let mut e = Entry::new(Kind::Tool, tool_line(name, &b["input"]));
+                        let detail = tool_detail(name, &b["input"]);
+                        let line = tool_line(name, &b["input"]);
+                        let mut e = Entry::new(Kind::Tool, if detail.is_empty() { line } else { format!("{line}\n{detail}") });
                         e.tool = name.to_string();
                         if matches!(name, "Write" | "Edit" | "MultiEdit" | "NotebookEdit") {
                             // the file it wrote, for the Outputs list
@@ -931,13 +962,18 @@ pub fn apply(v: &serde_json::Value, log: &mut Vec<Entry>, live: &mut Option<usiz
             let before = log.len();
             for b in content.as_array().into_iter().flatten() {
                 if b["type"] == "tool_result" {
+                    let failed = b["is_error"] == true;
                     let t = text_of(&b["content"]);
                     let lines: Vec<&str> = t.lines().collect();
                     let mut s = lines.iter().take(4).copied().collect::<Vec<_>>().join("\n");
                     if lines.len() > 4 {
                         s.push_str(&format!("\n\u{2026} {} more lines", lines.len() - 4));
                     }
-                    log.push(Entry::new(Kind::ToolResult, s));
+                    let mut e = Entry::new(Kind::ToolResult, s);
+                    if failed {
+                        e.tool = "error".into(); // drawn in red when the step is opened
+                    }
+                    log.push(e);
                     changed = true;
                 } else if history && b["type"] == "text" {
                     let t = b["text"].as_str().unwrap_or("");
@@ -2167,22 +2203,38 @@ unsafe fn build(g: &Gfx, log: &[Entry], width: f32, ui: &Ui) -> Vec<(Item, f32)>
                     if log[i].kind == Kind::Tool {
                         names.push(log[i].tool.as_str());
                     }
-                    lines.push(log[i].text.clone());
+                    lines.push((log[i].text.clone(), log[i].tool == "error"));
                     i += 1;
                 }
                 let open = ui.expanded.contains(&start);
                 let mut ls = Vec::new();
                 let mut h = 22.0;
                 if open {
-                    for t in &lines {
+                    for (t, failed) in &lines {
                         if let Ok(l) = g.dw.CreateTextLayout(&utf16(t), &g.mono, width - 24.0, 1e6) {
+                            // a failed result in red; an edit's removed lines red, added lines green
+                            let paint = |start: u32, len: u32, c: u32| {
+                                if let Ok(br) = g.rt.CreateSolidColorBrush(&rgb(c), None) {
+                                    let _ = l.SetDrawingEffect(&br, DWRITE_TEXT_RANGE { startPosition: start, length: len });
+                                }
+                            };
+                            if *failed {
+                                paint(0, t.encode_utf16().count() as u32, 0xE06C6C);
+                            } else {
+                                let mut at = 0u32;
+                                for line in t.split('\n') {
+                                    let n = line.encode_utf16().count() as u32;
+                                    if line.starts_with("+ ") { paint(at, n, 0x6CC36C) } else if line.starts_with("- ") { paint(at, n, 0xE06C6C) }
+                                    at += n + 1;
+                                }
+                            }
                             h += metrics(&l).height + 6.0;
                             ls.push(l);
                         }
                     }
                     h += 4.0;
                 }
-                let first_line = log[start..i].iter().find(|e| e.kind == Kind::Tool).map(|e| e.text.clone()).unwrap_or_default();
+                let first_line = log[start..i].iter().find(|e| e.kind == Kind::Tool).map(|e| e.text.lines().next().unwrap_or("").to_string()).unwrap_or_default();
                 let target = if names.len() == 1 { single_step(names[0], &first_line) } else { None };
                 let label = match &target { Some((v, _)) => v.to_string(), None => summary(&names) };
                 out.push((Item::Group { start, label, target: target.map(|t| t.1), lines: ls, open }, h));
@@ -3435,6 +3487,22 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         submit(hwnd);
         return LRESULT(0);
     }
+    // Esc while a reply is being written stops it, like the app
+    if msg == WM_KEYDOWN && wp.0 == VK_ESCAPE.0 as usize && BUSY.load(Relaxed) {
+        interrupt();
+        return LRESULT(0);
+    }
+    if msg == WM_CHAR && wp.0 == 27 {
+        return LRESULT(0); // no beep
+    }
+    // Up in an empty box brings back your last message to edit
+    if msg == WM_KEYDOWN && wp.0 == VK_UP.0 as usize && GetWindowTextLengthW(hwnd) == 0 {
+        if let Some(last) = LOG.lock().unwrap().iter().rev().find(|e| e.kind == Kind::User && !e.text.is_empty()).map(|e| e.text.clone()) {
+            let _ = SetWindowTextW(hwnd, &windows::core::HSTRING::from(last.replace('\n', "\r\n")));
+            SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(usize::MAX)), Some(LPARAM(-1)));
+            return LRESULT(0);
+        }
+    }
     if msg == WM_CHAR && wp.0 == 13 && GetKeyState(VK_SHIFT.0 as i32) >= 0 {
         return LRESULT(0);
     }
@@ -3605,6 +3673,13 @@ unsafe fn click(hwnd: HWND, act: Act) {
         }
         Act::Session(i) => {
             let Some(info) = SESSIONS.lock().unwrap().get(i).cloned() else { return };
+            // each session keeps its own unsent text
+            let e = HWND(EDIT.load(Relaxed) as *mut c_void);
+            if let Some(old) = settings().session {
+                DRAFTS.lock().unwrap().insert(old, edit_text(e));
+            }
+            let draft = DRAFTS.lock().unwrap().remove(&info.id).unwrap_or_default();
+            let _ = SetWindowTextW(e, &windows::core::HSTRING::from(draft));
             stop_proc();
             *LOG.lock().unwrap() = load_history(&info);
             *LIVE.lock().unwrap() = None;
@@ -4380,6 +4455,14 @@ mod tests {
         assert!(super::lines("- [ ] todo\n- [x] done").contains('\u{2611}'));
         let (t, runs) = super::inline("a ~~b~~ c");
         assert_eq!((t.as_str(), runs[0].2), ("a b c", super::Style::Strike));
+    }
+
+    #[test]
+    fn step_details() {
+        let v = serde_json::json!({"file_path": "a.rs", "old_string": "x = 1", "new_string": "x = 2"});
+        assert_eq!(super::tool_detail("Edit", &v), "- x = 1\n+ x = 2");
+        assert_eq!(super::tool_detail("Read", &serde_json::json!({"offset": 10, "limit": 5})), "  lines 10-15");
+        assert_eq!(super::tool_detail("Bash", &serde_json::json!({"command": "ls"})), "");
     }
 
     #[test]
