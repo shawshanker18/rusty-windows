@@ -22,6 +22,7 @@ features = [
   "Win32_System_UpdateAgent",
   "Win32_Devices",
   "Win32_Devices_Display",
+  "Win32_System_Services",
   "Win32_Graphics_Gdi",
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Direct2D",

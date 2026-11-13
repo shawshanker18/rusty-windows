@@ -293,6 +293,10 @@ unsafe fn open(it: &Item) {
         crate::files::request(&it.parse);
         return;
     }
+    // things the shell has its own Rust app for (pictures, Calculator ...) open there
+    if !it.parse.starts_with("::") && crate::launcher::open_rust(&it.parse) {
+        return;
+    }
     let (file, args) = if it.parse.starts_with("::") { (String::from("explorer.exe"), format!("shell:{}", it.parse)) } else { (it.parse.clone(), String::new()) };
     crate::launcher::start_front(&file, &args, "open");
 }
@@ -322,7 +326,14 @@ unsafe fn context_menu(hwnd: HWND, items: &[Item], pt: POINT) {
     if cm.QueryContextMenu(m, 0, 1, 0x7FFF, CMF_NORMAL | if items.is_empty() { CMF_NODEFAULT } else { CMF_EXPLORE }).is_ok() {
         crate::flyout::force_foreground(hwnd);
         let cmd = TrackPopupMenuEx(m, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, pt.x, pt.y, hwnd, None).0;
-        if cmd > 0 {
+        // the background menu's Display settings / Personalize open the Rust Settings pages
+        let mut label = [0u16; 128];
+        let n = if cmd > 0 { GetMenuStringW(m, cmd as u32, Some(&mut label), MF_BYCOMMAND) } else { 0 };
+        let label = String::from_utf16_lossy(&label[..n.max(0) as usize]).replace('&', "");
+        let rust_page = if label.starts_with("Display settings") { Some("ms-settings:display") } else if label.starts_with("Personali") { Some("ms-settings:personalization") } else { None };
+        if let Some(page) = rust_page.filter(|_| items.is_empty()) {
+            crate::launcher::open_rust(page);
+        } else if cmd > 0 {
             let ici = CMINVOKECOMMANDINFOEX {
                 cbSize: size_of::<CMINVOKECOMMANDINFOEX>() as u32,
                 fMask: 0x4000 | CMIC_MASK_PTINVOKE, // CMIC_MASK_UNICODE
@@ -338,6 +349,59 @@ unsafe fn context_menu(hwnd: HWND, items: &[Item], pt: POINT) {
     }
     let _ = DestroyMenu(m);
     let _ = PostMessageW(Some(hwnd), WM_DESK_REFRESH, WPARAM(0), LPARAM(0));
+}
+
+// ---- rename in place (F2) ----
+static RENAME_OF: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+static RENAME_PROC: AtomicIsize = AtomicIsize::new(0);
+
+/// A text box over the icon's name. The desktop is a layered window, which cannot show child
+/// controls, so the box is its own small popup window placed over the label.
+unsafe fn rename_box(hwnd: HWND, k: usize) {
+    let Some((name, path, cx, cy, sc)) = ST.with(|s| { let st = s.borrow(); let sc = if st.scale > 0.0 { st.scale } else { 1.0 }; st.items.get(k).map(|it| { let (x, y) = cell(k, st.size.1 as f32 / sc); (it.name.clone(), it.parse.clone(), x, y, sc) }) }) else { return };
+    if path.starts_with("::") { return; } // This PC, Recycle Bin: not renamed here
+    *RENAME_OF.lock().unwrap() = path;
+    let (x, y, w, h) = (((cx - 6.0) * sc) as i32, ((cy + ICON + 4.0) * sc) as i32, ((CELL_W + 12.0) * sc) as i32, (22.0 * sc) as i32);
+    let Ok(e) = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, w!("EDIT"), &HSTRING::from(name.as_str()), WS_POPUP | WS_BORDER | WS_VISIBLE | WINDOW_STYLE((ES_AUTOHSCROLL | ES_CENTER) as u32), x, y, w, h, Some(hwnd), None, None, None) else { return };
+    let font = CreateFontW(-(12.0 * sc) as i32, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI"));
+    SendMessageW(e, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+    // the name without its extension is selected, as Explorer does
+    let stem = std::path::Path::new(&name).file_stem().map(|s| s.to_string_lossy().encode_utf16().count()).unwrap_or(0);
+    SendMessageW(e, windows::Win32::UI::Controls::EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(stem as isize)));
+    RENAME_PROC.store(SetWindowLongPtrW(e, GWLP_WNDPROC, rename_proc as *const () as usize as isize), Relaxed);
+    crate::flyout::force_foreground(e);
+    let _ = SetFocus(Some(e));
+}
+
+unsafe extern "system" fn rename_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let finish = |save: bool| {
+        if save {
+            let len = GetWindowTextLengthW(hwnd) as usize;
+            let mut buf = vec![0u16; len + 1];
+            let n = GetWindowTextW(hwnd, &mut buf) as usize;
+            let new = String::from_utf16_lossy(&buf[..n]).trim().to_string();
+            let old = RENAME_OF.lock().unwrap().clone();
+            if !new.is_empty() && !new.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
+                // the shell's own rename: undoable, and it asks about clashes itself
+                if let (Ok(op), Ok(item)) = (CoCreateInstance::<_, IFileOperation>(&FileOperation, None, CLSCTX_ALL), SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(old.as_str()), None)) {
+                    let _ = op.RenameItem(&item, &HSTRING::from(new.as_str()), None);
+                    let _ = op.PerformOperations();
+                }
+            }
+        }
+        let desk = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
+        let _ = DestroyWindow(hwnd);
+        let _ = PostMessageW(Some(desk), WM_DESK_REFRESH, WPARAM(0), LPARAM(0));
+    };
+    match msg {
+        WM_KEYDOWN if wp.0 == 0x0D => { finish(true); return LRESULT(0); }
+        WM_KEYDOWN if wp.0 == 0x1B => { finish(false); return LRESULT(0); }
+        WM_CHAR if wp.0 == 13 || wp.0 == 27 => return LRESULT(0),
+        WM_KILLFOCUS => { finish(true); return LRESULT(0); }
+        _ => {}
+    }
+    let prev: WNDPROC = std::mem::transmute(RENAME_PROC.load(Relaxed));
+    CallWindowProcW(prev, hwnd, msg, wp, lp)
 }
 
 /// Delete key: send the selection to the Recycle Bin (undoable, with Windows' own progress UI).
@@ -437,6 +501,10 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 0x2E => recycle(hwnd, &items), // Delete
                 0x0D => items.iter().for_each(|i| open(i)), // Enter
                 0x74 => reload(hwnd), // F5
+                0x71 => { // F2: rename the selected icon in place
+                    let k = ST.with(|s| s.borrow().sel.first().copied());
+                    if let Some(k) = k { rename_box(hwnd, k); }
+                }
                 _ => return DefWindowProcW(hwnd, msg, wp, lp),
             }
         }

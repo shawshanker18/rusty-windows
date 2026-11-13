@@ -234,7 +234,36 @@ unsafe fn windowed() -> HashSet<u32> {
 // ======================= state =======================
 
 const NAV: f32 = 48.0;
-const PAGES: [(&str, &str); 4] = [("\u{E71D}", "Processes"), ("\u{E9D2}", "Performance"), ("\u{E7E8}", "Startup apps"), ("\u{E8FD}", "Details")];
+const PAGES: [(&str, &str); 5] = [("\u{E71D}", "Processes"), ("\u{E9D2}", "Performance"), ("\u{E7E8}", "Startup apps"), ("\u{E8FD}", "Details"), ("\u{E912}", "Services")];
+
+/// One Windows service: name, the name shown, running?, its process id.
+#[derive(Clone, Debug)]
+pub struct Svc { pub name: String, pub display: String, pub running: bool, pub pid: u32 }
+
+/// Every Win32 service and its state (reading needs no administrator; starting / stopping does).
+unsafe fn services() -> Vec<Svc> {
+    use windows::Win32::System::Services::*;
+    let mut out = Vec::new();
+    let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ENUMERATE_SERVICE) else { return out };
+    let (mut need, mut count, mut resume) = (0u32, 0u32, 0u32);
+    let _ = EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL, None, &mut need, &mut count, Some(&mut resume), PCWSTR::null());
+    let mut buf = vec![0u8; need as usize + 4096];
+    resume = 0;
+    if EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL, Some(&mut buf), &mut need, &mut count, Some(&mut resume), PCWSTR::null()).is_ok() {
+        let list = std::slice::from_raw_parts(buf.as_ptr() as *const ENUM_SERVICE_STATUS_PROCESSW, count as usize);
+        for e in list {
+            out.push(Svc {
+                name: e.lpServiceName.to_string().unwrap_or_default(),
+                display: e.lpDisplayName.to_string().unwrap_or_default(),
+                running: e.ServiceStatusProcess.dwCurrentState == SERVICE_RUNNING,
+                pid: e.ServiceStatusProcess.dwProcessId,
+            });
+        }
+    }
+    let _ = CloseServiceHandle(scm);
+    out.sort_by_key(|s| s.display.to_lowercase());
+    out
+}
 const HIST: usize = 60;
 const WM_TM_PERF: u32 = WM_APP + 1;
 
@@ -243,7 +272,7 @@ enum Act { Row(usize), Chevron(usize), Sort(Sort), End, Page(u8), Metric(u8), Ru
 
 /// A visible line: a group, one process of an open group, or (Details) one process.
 #[derive(Clone)]
-enum Line { Head(String), G(usize), P(usize, usize), D(usize), S(usize) }
+enum Line { Head(String), G(usize), P(usize, usize), D(usize), S(usize), V(usize) }
 
 #[derive(Default)]
 struct State {
@@ -251,6 +280,7 @@ struct State {
     groups: Vec<Group>,
     procs: Vec<Proc>,
     startup: Vec<crate::qsx::Item>,
+    services: Vec<Svc>,
     total_cpu: f32,
     mem_load: u32,
     sort: Option<Sort>,
@@ -286,7 +316,7 @@ pub fn parse_prefs(t: &str) -> (u8, Option<Sort>) {
     let mut out = (0, None);
     for l in t.lines() {
         match l.split_once('=') {
-            Some(("page", v)) => out.0 = v.trim().parse::<u8>().unwrap_or(0).min(3),
+            Some(("page", v)) => out.0 = v.trim().parse::<u8>().unwrap_or(0).min(4),
             Some(("sort", v)) => out.1 = match v.trim() { "cpu" => Some(Sort::Cpu), "mem" => Some(Sort::Mem), "name" => Some(Sort::Name), _ => None },
             _ => {}
         }
@@ -328,6 +358,7 @@ fn lines(st: &State) -> Vec<Line> {
     match st.page {
         3 => v.extend((0..st.procs.len()).filter(|&i| { let p = &st.procs[i]; matches(&st.filter, &p.exe, &p.exe, p.pid) }).map(Line::D)),
         2 => v.extend((0..st.startup.len()).map(Line::S)),
+        4 => v.extend((0..st.services.len()).filter(|&i| { let x = &st.services[i]; matches(&st.filter, &x.display, &x.name, x.pid) }).map(Line::V)),
         _ => {
             for (app, head) in [(true, "Apps"), (false, "Background processes")] {
                 let ids: Vec<usize> = st.groups.iter().enumerate()
@@ -480,6 +511,11 @@ unsafe fn draw(st: &mut State, w: f32, h: f32) -> windows::core::Result<()> {
                 Ok(())
             };
             match st.page {
+                4 => {
+                    txt("Status", &small_r, rect(mx - 180.0, hy + 26.0, mx - 8.0, HEAD - 1.0), &soft);
+                    txt("PID", &small_r, rect(cx - 260.0, hy + 26.0, cx - 160.0, HEAD - 1.0), &soft);
+                    txt("Service name", &small_l, rect(cx - 150.0, hy + 26.0, mx - 200.0, HEAD - 1.0), &soft);
+                }
                 2 => {
                     txt("Status", &small_r, rect(mx - 180.0, hy + 26.0, mx - 8.0, HEAD - 1.0), &soft);
                     txt("Command", &small_l, rect(cx - 280.0, hy + 26.0, mx - 200.0, HEAD - 1.0), &soft);
@@ -513,6 +549,7 @@ unsafe fn draw(st: &mut State, w: f32, h: f32) -> windows::core::Result<()> {
                     Line::P(i, k) => { let g = &st.groups[*i]; let p = &g.procs[*k]; Some((g.key.clone(), Some(p.pid), format!("{}  ({})", p.exe, p.pid), Some(p.cpu), Some(p.mem), g.path.clone(), 56.0, false)) }
                     Line::D(i) => { let p = &st.procs[*i]; Some((p.exe.to_lowercase(), Some(p.pid), p.exe.clone(), Some(p.cpu), Some(p.mem), p.path.clone(), 28.0, false)) }
                     Line::S(i) => { let it = &st.startup[*i]; let exe = it.key.split('\t').nth(1).unwrap_or("").to_string(); Some((it.key.clone(), None, it.name.clone(), None, None, exe, 28.0, false)) }
+                    Line::V(i) => { let x = &st.services[*i]; Some((x.name.clone(), None, x.display.clone(), None, None, String::new(), 28.0, false)) }
                 };
                 let Some((key, pid, label, cpu, mem, path, indent, chev)) = row else { continue };
                 let selected = st.sel.as_ref() == Some(&(key.clone(), pid));
@@ -531,6 +568,12 @@ unsafe fn draw(st: &mut State, w: f32, h: f32) -> windows::core::Result<()> {
                 }
                 if let (3, Some(p)) = (st.page, pid) {
                     txt(&p.to_string(), &right, rect(cx - 260.0, y, cx - 160.0, y + ROW), &soft);
+                }
+                if let Line::V(i) = line {
+                    let x = &st.services[*i];
+                    txt(if x.running { "Running" } else { "Stopped" }, &right, rect(mx - 180.0, y, mx - 8.0, y + ROW), &b(if x.running { 0xFFFFFF } else { 0x9A9A9A })?);
+                    if x.pid != 0 { txt(&x.pid.to_string(), &right, rect(cx - 260.0, y, cx - 160.0, y + ROW), &soft); }
+                    txt(&x.name, &small_l, rect(cx - 150.0, y, mx - 200.0, y + ROW), &soft);
                 }
                 if let Line::S(i) = line {
                     let it = &st.startup[*i];
@@ -714,6 +757,7 @@ unsafe fn click(st: &mut State, a: Act) -> bool {
                 Line::P(i, k) => st.sel = Some((st.groups[i].key.clone(), Some(st.groups[i].procs[k].pid))),
                 Line::D(i) => st.sel = Some((st.procs[i].exe.to_lowercase(), Some(st.procs[i].pid))),
                 Line::S(i) => st.sel = Some((st.startup[i].key.clone(), None)),
+                Line::V(i) => st.sel = Some((st.services[i].name.clone(), None)),
                 Line::Head(_) => {}
             }
             false
@@ -731,7 +775,10 @@ unsafe fn click(st: &mut State, a: Act) -> bool {
             if p == 2 {
                 st.startup = crate::settings::startup_apps();
             }
-            let _ = ShowWindow(st.search, if p == 0 || p == 3 { SW_SHOW } else { SW_HIDE });
+            if p == 4 {
+                st.services = services();
+            }
+            let _ = ShowWindow(st.search, if p == 0 || p == 3 || p == 4 { SW_SHOW } else { SW_HIDE });
             save_prefs(st);
             false
         }
@@ -1005,6 +1052,9 @@ pub unsafe fn snapshot(out: &str, sort: &str, page: &str) -> windows::core::Resu
         if page == 2 {
             st.startup = crate::settings::startup_apps();
         }
+        if page == 4 {
+            st.services = services();
+        }
         if page == 0 {
             if let Some(g) = st.groups.iter().find(|g| g.procs.len() > 1).map(|g| g.key.clone()) {
                 st.open.insert(g.clone()); // one group open, to show the process rows
@@ -1054,6 +1104,6 @@ mod tests {
         assert!(!matches("zzz", "Google Chrome", "chrome.exe", 5));
         assert!(matches("", "a", "a", 1));
         assert_eq!(parse_prefs("page=2\nsort=mem\n"), (2, Some(Sort::Mem)));
-        assert_eq!(parse_prefs("page=9"), (3, None));
+        assert_eq!(parse_prefs("page=9"), (4, None));
     }
 }

@@ -929,6 +929,8 @@ pub(crate) fn rust_app(target: &str) -> Option<i32> {
         Some(crate::SETTINGS_ID)
     } else if matches!(t, "taskmgr" | "taskmgr.exe") || t.ends_with(r"\system32\taskmgr.exe") {
         Some(crate::TASKMGR_ID)
+    } else if crate::photos::is_picture(t) && std::path::Path::new(t).is_file() {
+        Some(crate::PHOTOS_ID) // a picture file opened from the shell's own lists
     } else if t == "microsoft.windows.explorer" || matches!(t, "explorer" | "explorer.exe") {
         Some(crate::FILES_ID)
     } else {
@@ -942,6 +944,9 @@ pub(crate) unsafe fn open_rust(target: &str) -> bool {
     // a page of Settings ("ms-settings:display"): leave its name for the Settings window to open at
     if let Some(page) = crate::settings::page_for_uri(&target.trim().to_lowercase()) {
         crate::settings::request(page);
+    }
+    if id == crate::PHOTOS_ID {
+        crate::photos::request(target.trim().trim_matches('"'));
     }
     PostMessageW(Some(f), WM_HOTKEY, WPARAM(id as usize), LPARAM(0)).is_ok()
 }
