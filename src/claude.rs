@@ -946,6 +946,11 @@ pub fn apply(v: &serde_json::Value, log: &mut Vec<Entry>, live: &mut Option<usiz
             if v["isMeta"] == true {
                 return false;
             }
+            // the summary written when a long conversation is compacted: a marker, not the summary text
+            if v["isCompactSummary"] == true {
+                log.push(Entry::new(Kind::Info, "Conversation compacted: earlier messages were summarised to free up context."));
+                return true;
+            }
             let content = &v["message"]["content"];
             if history {
                 if let Some(s) = content.as_str() {
@@ -3487,6 +3492,18 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         submit(hwnd);
         return LRESULT(0);
     }
+    // Shift+Tab cycles the permission mode: ask, accept edits, plan (takes effect on the next message)
+    if msg == WM_KEYDOWN && wp.0 == VK_TAB.0 as usize && GetKeyState(VK_SHIFT.0 as i32) < 0 {
+        set_settings(|s| s.mode = next_mode(&s.mode).to_string());
+        if !BUSY.load(Relaxed) {
+            stop_proc(); // the helper is restarted with the new mode, resuming the same session
+        }
+        if let Ok(p) = GetParent(hwnd) { let _ = InvalidateRect(Some(p), None, false); }
+        return LRESULT(0);
+    }
+    if msg == WM_CHAR && wp.0 == 9 && GetKeyState(VK_SHIFT.0 as i32) < 0 {
+        return LRESULT(0);
+    }
     // Esc while a reply is being written stops it, like the app
     if msg == WM_KEYDOWN && wp.0 == VK_ESCAPE.0 as usize && BUSY.load(Relaxed) {
         interrupt();
@@ -3535,8 +3552,22 @@ unsafe fn edit_text(e: HWND) -> String {
     String::from_utf16_lossy(&buf[..n as usize])
 }
 
+/// The permission mode after `mode` in Shift+Tab's cycle.
+pub fn next_mode(mode: &str) -> &'static str {
+    match mode { "default" => "acceptEdits", "acceptEdits" => "plan", _ => "default" }
+}
+
 unsafe fn submit(edit: HWND) {
     let text = edit_text(edit);
+    // /clear starts a fresh conversation in the same folder, as the app does
+    if text.trim() == "/clear" {
+        let _ = SetWindowTextW(edit, w!(""));
+        let folder = settings().folder;
+        new_session(Some(folder));
+        UI.with(|u| u.borrow_mut().selected = None);
+        notify();
+        return;
+    }
     // Ctrl+Enter while a reply is being written: queue it for later, like the app
     if BUSY.load(Relaxed) && GetKeyState(VK_CONTROL.0 as i32) < 0 {
         if !text.trim().is_empty() {
@@ -3599,7 +3630,7 @@ unsafe fn gear_menu(hwnd: HWND) {
                 let _ = PostMessageW(Some(fly), WM_HOTKEY, WPARAM(crate::NOTEPAD_ID as usize), LPARAM(0));
             }
         }
-        "keys" => say("Keyboard shortcuts", "Enter  send\nShift+Enter  new line\nCtrl+Alt+C  open this window\nWheel over the list  scroll sessions\nRight-click a session  pin, rename, open folder\nRight-click a message  copy"),
+        "keys" => say("Keyboard shortcuts", "Enter  send\nShift+Enter  new line\nCtrl+Enter  queue while Claude is working\nEsc  stop the reply\nUp (empty box)  edit your last message\nShift+Tab  switch permission mode\nCtrl+K  search sessions\nCtrl+N  new session\nCtrl+Shift+N  new window\nCtrl+,  settings\nCtrl+Alt+C  open this window\nRight-click a session  pin, rename, archive\nRight-click a message  copy"),
         "help" => open("https://support.claude.com", ""),
         "learn" => open("https://docs.claude.com/en/docs/claude-code/overview", ""),
         _ => say("About", "Claude Code window from Rusty Windows.\nIt runs the official claude tool; your sessions are shared with the Claude app."),
@@ -4463,6 +4494,14 @@ mod tests {
         assert_eq!(super::tool_detail("Edit", &v), "- x = 1\n+ x = 2");
         assert_eq!(super::tool_detail("Read", &serde_json::json!({"offset": 10, "limit": 5})), "  lines 10-15");
         assert_eq!(super::tool_detail("Bash", &serde_json::json!({"command": "ls"})), "");
+    }
+
+    #[test]
+    fn mode_cycle() {
+        assert_eq!(super::next_mode("default"), "acceptEdits");
+        assert_eq!(super::next_mode("acceptEdits"), "plan");
+        assert_eq!(super::next_mode("plan"), "default");
+        assert_eq!(super::next_mode("bypassPermissions"), "default");
     }
 
     #[test]
