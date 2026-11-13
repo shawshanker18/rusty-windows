@@ -1907,6 +1907,237 @@ fn open_font(id: &str, _: &str) {
     }
 }
 
+
+// ======================= Privacy & security pages (PLAN-600 S141-S175) =======================
+
+/// Sub-keys of a registry key.
+unsafe fn reg_subkeys(root: HKEY, key: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut k = HKEY::default();
+    if RegOpenKeyExW(root, &HSTRING::from(key), Some(0), KEY_READ, &mut k).is_err() {
+        return out;
+    }
+    let mut i = 0;
+    loop {
+        let mut name = [0u16; 512];
+        let mut n = name.len() as u32;
+        if windows::Win32::System::Registry::RegEnumKeyExW(k, i, Some(windows::core::PWSTR(name.as_mut_ptr())), &mut n, None, None, None, None).is_err() {
+            break;
+        }
+        out.push(String::from_utf16_lossy(&name[..n as usize]));
+        i += 1;
+    }
+    let _ = RegCloseKey(k);
+    out
+}
+
+/// A consent store entry's name as a person reads it: "Microsoft.WindowsCamera_8wekyb3d8bbwe" -> "WindowsCamera",
+/// "C:#Program Files#App#app.exe" -> "app.exe".
+pub fn consent_name(sub: &str) -> String {
+    if sub.contains('#') {
+        return sub.rsplit('#').next().unwrap_or(sub).to_string();
+    }
+    let base = sub.split('_').next().unwrap_or(sub);
+    base.rsplit('.').next().unwrap_or(base).to_string()
+}
+
+/// The apps that asked for a capability: Store apps, then desktop apps, each with its Allow / Deny.
+fn consent_apps(cap: &str) -> Vec<crate::qsx::Item> {
+    let mut v = Vec::new();
+    unsafe {
+        for (prefix, sub) in [("", format!("{CONSENT}{cap}")), ("NonPackaged\\", format!("{CONSENT}{cap}\\NonPackaged"))] {
+            for k in reg_subkeys(HKEY_CURRENT_USER, &sub) {
+                if k == "NonPackaged" { continue; }
+                let on = reg_str(HKEY_CURRENT_USER, PCWSTR(HSTRING::from(format!("{sub}\\{k}")).as_ptr()), w!("Value")) != "Deny";
+                v.push(crate::qsx::Item { key: format!("consent\t{cap}\t{prefix}{k}"), name: consent_name(&k), sub: if prefix.is_empty() { "App".into() } else { "Desktop app".into() }, on, ..Default::default() });
+            }
+        }
+    }
+    v.sort_by_key(|i| i.name.to_lowercase());
+    v
+}
+fn set_consent_app(id: &str, on: bool) {
+    let mut parts = id.splitn(3, '\t');
+    let (_, Some(cap), Some(sub)) = (parts.next(), parts.next(), parts.next()) else { return };
+    let v: Vec<u16> = (if on { "Allow" } else { "Deny" }).encode_utf16().chain([0]).collect();
+    unsafe { let _ = RegSetKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(format!("{CONSENT}{cap}\\{sub}")), w!("Value"), REG_SZ.0, Some(v.as_ptr() as *const c_void), (v.len() * 2) as u32); }
+}
+macro_rules! consent_page {
+    ($get:ident, $set:ident, $apps:ident, $cap:expr) => {
+        fn $get() -> bool { consent($cap) }
+        fn $set(on: bool) { set_consent($cap, on) }
+        fn $apps() -> Vec<crate::qsx::Item> { consent_apps($cap) }
+    };
+}
+consent_page!(cam_ok2, set_cam_ok2, cam_apps, "webcam");
+consent_page!(mic_ok2, set_mic_ok2, mic_apps, "microphone");
+consent_page!(loc_ok2, set_loc_ok2, loc_apps, "location");
+consent_page!(c_notif, set_c_notif, apps_notif, "userNotificationListener");
+consent_page!(c_account, set_c_account, apps_account, "userAccountInformation");
+consent_page!(c_contacts, set_c_contacts, apps_contacts, "contacts");
+consent_page!(c_calendar, set_c_calendar, apps_calendar, "appointments");
+consent_page!(c_calls, set_c_calls, apps_calls, "phoneCall");
+consent_page!(c_history, set_c_history, apps_history, "phoneCallHistory");
+consent_page!(c_email, set_c_email, apps_email, "email");
+consent_page!(c_tasks, set_c_tasks, apps_tasks, "userDataTasks");
+consent_page!(c_messaging, set_c_messaging, apps_messaging, "chat");
+consent_page!(c_radios, set_c_radios, apps_radios, "radios");
+consent_page!(c_otherdev, set_c_otherdev, apps_otherdev, "bluetoothSync");
+consent_page!(c_diag, set_c_diag, apps_diag, "appDiagnostics");
+consent_page!(c_docs, set_c_docs, apps_docs, "documentsLibrary");
+consent_page!(c_downloads, set_c_downloads, apps_downloads, "downloadsFolder");
+consent_page!(c_music, set_c_music, apps_music, "musicLibrary");
+consent_page!(c_pics, set_c_pics, apps_pics, "picturesLibrary");
+consent_page!(c_videos, set_c_videos, apps_videos, "videosLibrary");
+consent_page!(c_fs, set_c_fs, apps_fs, "broadFileSystemAccess");
+consent_page!(c_borders, set_c_borders, apps_borders, "graphicsCaptureWithoutBorder");
+consent_page!(c_shots, set_c_shots, apps_shots, "graphicsCaptureProgrammatic");
+consent_page!(c_genai, set_c_genai, apps_genai, "systemAIModels");
+consent_page!(c_presence, set_c_presence, apps_presence, "humanPresence");
+
+// S145 inking & typing, S146 diagnostics, S148 search permissions
+reg_switch!(ink_personal, set_ink_personal, r"Software\Microsoft\InputPersonalization", "RestrictImplicitTextCollection", on = 0, off = 1, missing = true);
+reg_switch!(tailored, set_tailored, r"Software\Microsoft\Windows\CurrentVersion\Privacy", "TailoredExperiencesWithDiagnosticDataEnabled", on = 1, off = 0, missing = false);
+reg_choice!(feedback_freq, feedback_freqs, set_feedback_freq, r"Software\Microsoft\Siuf\Rules", "NumberOfSIUFInPeriod", [("Automatically (recommended)", 99), ("Never", 0), ("Always", 1)], missing = 0);
+reg_choice!(safe_search, safe_searches, set_safe_search, r"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "SafeSearchMode", [("Strict", 2), ("Moderate", 1), ("Off", 0)], missing = 1);
+reg_switch!(msa_cloud, set_msa_cloud, r"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsMSACloudSearchEnabled", on = 1, off = 0, missing = true);
+reg_switch!(aad_cloud, set_aad_cloud, r"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsAADCloudSearchEnabled", on = 1, off = 0, missing = true);
+reg_switch!(search_history, set_search_history, r"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsDeviceSearchHistoryEnabled", on = 1, off = 0, missing = true);
+fn diag_level() -> String {
+    match reg_u32(HKEY_LOCAL_MACHINE, w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\DataCollection"), w!("AllowTelemetry")) {
+        Some(0) | Some(1) => "Required diagnostic data".into(),
+        Some(_) => "Optional diagnostic data".into(),
+        None => "Set by Windows".into(),
+    }
+}
+// S144 for developers (machine-wide parts read only)
+fn dev_mode() -> bool { reg_u32(HKEY_LOCAL_MACHINE, w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock"), w!("AllowDevelopmentWithoutDevLicense")) == Some(1) }
+reg_switch!(show_ext, set_show_ext, ADV, "HideFileExt", on = 0, off = 1, missing = false);
+reg_switch!(show_hidden, set_show_hidden, ADV, "Hidden", on = 1, off = 2, missing = false);
+reg_switch!(show_full_path, set_show_full_path, r"Software\Microsoft\Windows\CurrentVersion\Explorer\CabinetState", "FullPath", on = 1, off = 0, missing = false);
+// S141 Windows Security: each area's health from the Security Center
+fn security_facts() -> Vec<Line> {
+    #[link(name = "wscapi", kind = "raw-dylib")]
+    unsafe extern "system" { fn WscGetSecurityProviderHealth(providers: u32, health: *mut i32) -> i32; }
+    let area = |name: &str, bit: u32| {
+        let mut h = 0i32;
+        let ok = unsafe { WscGetSecurityProviderHealth(bit, &mut h) } == 0;
+        (name.to_string(), if !ok { "Unknown".into() } else { match h { 0 => "No actions needed".into(), 1 => "Not monitored".into(), 2 => "Needs attention".into(), _ => "At risk".into() } }, false, String::new())
+    };
+    vec![area("Virus & threat protection", 4), area("Firewall & network protection", 1), area("Automatic updates", 2), area("Internet settings", 8), area("User Account Control", 16), area("Security service", 32)]
+}
+// S105 sign-in options: restart apps
+reg_switch!(restart_apps, set_restart_apps, r"Software\Microsoft\Windows NT\CurrentVersion\Winlogon", "RestartApps", on = 1, off = 0, missing = false);
+// S102 email & accounts: Microsoft accounts known to this user
+fn ms_accounts() -> Vec<crate::qsx::Item> {
+    unsafe { reg_subkeys(HKEY_CURRENT_USER, r"Software\Microsoft\IdentityCRL\UserExtendedProperties") }.into_iter()
+        .map(|e| crate::qsx::Item { key: format!("msa\t{e}"), name: e, sub: "Microsoft account".into(), ..Default::default() }).collect()
+}
+fn manage_account(_: &str, _: &str) {
+    unsafe { windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), w!("https://account.microsoft.com"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL); }
+}
+// S107 other users on this PC
+fn local_users() -> Vec<crate::qsx::Item> {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new("powershell.exe").args(["-NoProfile", "-Command", "Get-LocalUser | ForEach-Object { $_.Name + '|' + $_.Enabled + '|' + $_.Description }"]).creation_flags(0x0800_0000).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+    out.lines().filter_map(|l| { let p: Vec<&str> = l.splitn(3, '|').collect(); (p.len() == 3).then(|| crate::qsx::Item { key: format!("user\t{}", p[0]), name: p[0].trim().into(), sub: format!("{}{}", if p[1].trim() == "True" { "Enabled" } else { "Disabled" }, if p[2].trim().is_empty() { String::new() } else { format!("  |  {}", p[2].trim()) }), ..Default::default() }) }).collect()
+}
+fn manage_users(_: &str, _: &str) {
+    unsafe { windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), w!("ms-settings:otherusers"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL); }
+}
+// S109 work or school accounts joined to this PC
+fn work_accounts() -> Vec<crate::qsx::Item> {
+    let base = r"SYSTEM\CurrentControlSet\Control\CloudDomainJoin\JoinInfo";
+    unsafe { reg_subkeys(HKEY_LOCAL_MACHINE, base) }.into_iter().map(|k| {
+        let mail = reg_str(HKEY_LOCAL_MACHINE, PCWSTR(HSTRING::from(format!("{base}\\{k}")).as_ptr()), w!("UserEmail"));
+        crate::qsx::Item { key: format!("work\t{k}"), name: if mail.is_empty() { "Work or school account".into() } else { mail }, sub: "Connected".into(), ..Default::default() }
+    }).collect()
+}
+// S112 time zone: Windows' list, changed with tzutil (allowed for standard users)
+fn zone_list() -> Vec<(String, String)> {
+    let base = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Time Zones";
+    let mut v: Vec<(String, String)> = unsafe { reg_subkeys(HKEY_LOCAL_MACHINE, base) }.into_iter()
+        .map(|k| { let d = reg_str(HKEY_LOCAL_MACHINE, PCWSTR(HSTRING::from(format!("{base}\\{k}")).as_ptr()), w!("Display")); (k, d) }).filter(|z| !z.1.is_empty()).collect();
+    // Windows sorts by UTC offset: "(UTC-08:00)" before "(UTC+05:30)"
+    v.sort_by_key(|z| (zone_offset(&z.1), z.1.clone()));
+    v
+}
+/// Minutes east of UTC in a display name like "(UTC+05:30) Chennai, ...".
+pub fn zone_offset(display: &str) -> i32 {
+    let Some(t) = display.strip_prefix("(UTC").and_then(|t| t.split(')').next()) else { return 0 };
+    if t.is_empty() { return 0; }
+    let sign = if t.starts_with('-') { -1 } else { 1 };
+    let (h, m) = t[1..].split_once(':').unwrap_or((&t[1..], "0"));
+    sign * (h.parse::<i32>().unwrap_or(0) * 60 + m.parse::<i32>().unwrap_or(0))
+}
+fn zone_now() -> String {
+    let mut tz = windows::Win32::System::Time::DYNAMIC_TIME_ZONE_INFORMATION::default();
+    unsafe { windows::Win32::System::Time::GetDynamicTimeZoneInformation(&mut tz); }
+    let key = String::from_utf16_lossy(&tz.TimeZoneKeyName[..tz.TimeZoneKeyName.iter().position(|&c| c == 0).unwrap_or(128)]);
+    zone_list().into_iter().find(|z| z.0 == key).map(|z| z.1).unwrap_or(key)
+}
+fn zones() -> Vec<String> { zone_list().into_iter().map(|z| z.1).collect() }
+fn set_zone(i: usize) {
+    if let Some((key, _)) = zone_list().get(i) {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("tzutil.exe").args(["/s", key]).creation_flags(0x0800_0000).status();
+    }
+}
+// S114 additional clocks
+fn extra_clocks() -> Vec<Line> {
+    (1..=2).filter_map(|n| {
+        let key = HSTRING::from(format!(r"Control Panel\TimeDate\AdditionalClocks\{n}"));
+        (reg_u32(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), w!("Enable")) == Some(1)).then(|| (reg_str(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), w!("DisplayName")), reg_str(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), w!("TzRegKeyName")), false, String::new()))
+    }).collect()
+}
+// S120 speech voices installed
+fn voices() -> Vec<Line> {
+    let mut v = Vec::new();
+    for base in [r"SOFTWARE\Microsoft\Speech_OneCore\Voices\Tokens", r"SOFTWARE\Microsoft\Speech\Voices\Tokens"] {
+        for k in unsafe { reg_subkeys(HKEY_LOCAL_MACHINE, base) } {
+            let name = reg_str(HKEY_LOCAL_MACHINE, PCWSTR(HSTRING::from(format!("{base}\\{k}")).as_ptr()), PCWSTR::null());
+            if !name.is_empty() && !v.iter().any(|x: &Line| x.0 == name) {
+                v.push((name, "Installed".into(), false, String::new()));
+            }
+        }
+    }
+    v
+}
+// S121 captures
+reg_switch!(cap_background, set_cap_background, r"Software\Microsoft\Windows\CurrentVersion\GameDVR", "HistoricalCaptureEnabled", on = 1, off = 0, missing = false);
+reg_switch!(cap_audio, set_cap_audio, r"Software\Microsoft\Windows\CurrentVersion\GameDVR", "AudioCaptureEnabled", on = 1, off = 0, missing = true);
+reg_switch!(cap_cursor, set_cap_cursor, r"Software\Microsoft\Windows\CurrentVersion\GameDVR", "CursorCaptureEnabled", on = 1, off = 0, missing = false);
+fn capture_folder() -> String {
+    format!(r"{}\Videos\Captures", std::env::var("USERPROFILE").unwrap_or_default())
+}
+// S122 Game Bar shortcuts (Windows' defaults)
+fn gamebar_keys() -> Vec<Line> {
+    [("Open Game Bar", "Windows logo key + G"), ("Record that", "Windows logo key + Alt + G"), ("Start/stop recording", "Windows logo key + Alt + R"), ("Take screenshot", "Windows logo key + Alt + Print Screen"), ("Microphone on/off", "Windows logo key + Alt + M")]
+        .iter().map(|(a, b)| (a.to_string(), b.to_string(), false, String::new())).collect()
+}
+// S128 text cursor thickness
+fn caret_width() -> String { format!("{}", spi_u32(0x2006).max(1)) } // SPI_GETCARETWIDTH
+fn caret_widths() -> Vec<String> { (1..=20).map(|n| n.to_string()).collect() }
+fn set_caret_width(i: usize) {
+    unsafe { let _ = SystemParametersInfoW(SYSTEM_PARAMETERS_INFO_ACTION(0x2007), 0, Some((i + 1) as usize as *mut c_void), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE); }
+}
+// S129 Magnifier options
+reg_choice!(mag_level, mag_levels, set_mag_level, r"Software\Microsoft\ScreenMagnifier", "Magnification", [("100%", 100), ("200%", 200), ("300%", 300), ("400%", 400), ("800%", 800), ("1600%", 1600)], missing = 1);
+reg_choice!(mag_step, mag_steps, set_mag_step, r"Software\Microsoft\ScreenMagnifier", "ZoomIncrement", [("25%", 25), ("50%", 50), ("100%", 100), ("150%", 150), ("200%", 200), ("400%", 400)], missing = 2);
+reg_choice!(mag_view, mag_views, set_mag_view, r"Software\Microsoft\ScreenMagnifier", "MagnificationMode", [("Full screen", 2), ("Docked", 1), ("Lens", 3)], missing = 0);
+// S130 colour filter type
+reg_choice!(filter_type, filter_types, set_filter_type, r"Software\Microsoft\ColorFiltering", "FilterType",
+    [("Grayscale", 0), ("Inverted", 1), ("Grayscale inverted", 2), ("Red-green (green weak, deuteranopia)", 3), ("Red-green (red weak, protanopia)", 4), ("Blue-yellow (tritanopia)", 5)], missing = 0);
+// S133 Narrator speed
+reg_choice!(narrator_speed, narrator_speeds, set_narrator_speed, r"Software\Microsoft\Narrator", "SpeechSpeed", [("Slow", 5), ("Normal", 10), ("Fast", 15), ("Fastest", 20)], missing = 1);
+// S137 on-screen keyboard
+fn osk_items() -> Vec<crate::qsx::Item> {
+    vec![crate::qsx::Item { key: "osk".into(), name: "On-screen keyboard".into(), sub: "Windows logo key + Ctrl + O".into(), ..Default::default() }]
+}
+fn open_osk(_: &str, _: &str) {
+    unsafe { windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), w!("osk.exe"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL); }
+}
+
 fn mono() -> bool {
     access(3)
 }
@@ -2408,7 +2639,8 @@ fn pages() -> Vec<Page> {
             r(0xE823, "Date and time", "", Info(now_text)),
             r(0xE823, "Set time automatically", "Your PC keeps its clock right using an internet time server", State(auto_time, "ms-settings:dateandtime")),
             r(0xE909, "Set time zone automatically", "", State(auto_zone, "ms-settings:dateandtime")),
-            r(0xE909, "Time zone", "", Info(zone_text)),
+            r(0xE909, "Time zone", "", Choice(zone_now, zones, set_zone)),
+            r(0xE823, "Additional clocks", "", Facts(extra_clocks)),
             r(0xE774, "Time server", "", Info(time_server)),
             r(0xE823, "Show time and date in the System tray", "", Toggle(tray_time, set_tray_time)),
             r(0xE787, "Change the time, time zone or sync now", "These need administrator rights: Windows' own page asks for them", Link("ms-settings:dateandtime")),
@@ -2521,6 +2753,167 @@ fn pages() -> Vec<Page> {
             r(0, "Available fonts", "", Header),
             r(0, "", "", Actions(font_list, "Open", open_font)),
         ]),
+        sub("Notifications permission", "Privacy & security", vec![
+            r(0xE72E, "Notification access", "Let apps access your notifications", Toggle(c_notif, set_c_notif)),
+            r(0, "Apps", "", Header),
+            r(0, "", "", Senders(apps_notif, set_consent_app)),
+        ]),
+        sub("Account info", "Privacy & security", vec![
+            r(0xE72E, "Account information access", "Let apps access your account info", Toggle(c_account, set_c_account)),
+            r(0, "Apps", "", Header),
+            r(0, "", "", Senders(apps_account, set_consent_app)),
+        ]),
+        sub("Contacts", "Privacy & security", vec![
+            r(0xE72E, "Contacts access", "Let apps access your contacts", Toggle(c_contacts, set_c_contacts)),
+            r(0, "Apps", "", Header),
+            r(0, "", "", Senders(apps_contacts, set_consent_app)),
+        ]),
+        sub("Calendar", "Privacy & security", vec![
+            r(0xE72E, "Calendar access", "Let apps access your calendar", Toggle(c_calendar, set_c_calendar)),
+            r(0, "Apps", "", Header),
+            r(0, "", "", Senders(apps_calendar, set_consent_app)),
+        ]),
+        sub("Phone calls", "Privacy & security", vec![
+            r(0xE72E, "Phone call access", "Let apps make phone calls", Toggle(c_calls, set_c_calls)),
+            r(0, "Apps", "", Header),
+            r(0, "", "", Senders(apps_calls, set_consent_app)),
+        ]),
+        sub("Call history", "Privacy & security", vec![
+            r(0xE72E, "Call history access", "Let apps access your call history", Toggle(c_history, set_c_history)),
+            r(0, "Apps", "", Header),
+            r(0, "", "", Senders(apps_history, set_consent_app)),
+        ]),
+        sub("Email", "Privacy & security", vec![
+            r(0xE72E, "Email access", "Let apps access your email", Toggle(c_email, set_c_email)),
+            r(0, "Apps", "", Header),
+            r(0, "", "", Senders(apps_email, set_consent_app)),
+        ]),
+        sub("Tasks", "Privacy & security", vec![
+            r(0xE72E, "Tasks access", "Let apps access your tasks", Toggle(c_tasks, set_c_tasks)),
+            r(0, "Apps", "", Header),
+            r(0, "", "", Senders(apps_tasks, set_consent_app)),
+        ]),
+        sub("Messaging", "Privacy & security", vec![
+            r(0xE72E, "Messaging access", "Let apps read or send messages", Toggle(c_messaging, set_c_messaging)),
+            r(0, "Apps", "", Header),
+            r(0, "", "", Senders(apps_messaging, set_consent_app)),
+        ]),
+        sub("Radios", "Privacy & security", vec![
+            r(0xE72E, "Radio control access", "Let apps control device radios", Toggle(c_radios, set_c_radios)),
+            r(0, "Apps", "", Header),
+            r(0, "", "", Senders(apps_radios, set_consent_app)),
+        ]),
+        sub("Other devices", "Privacy & security", vec![
+            r(0xE72E, "Communicate with unpaired devices", "Let apps automatically share and sync info with wireless devices", Toggle(c_otherdev, set_c_otherdev)),
+            r(0, "Apps", "", Header),
+            r(0, "", "", Senders(apps_otherdev, set_consent_app)),
+        ]),
+        sub("App diagnostics", "Privacy & security", vec![
+            r(0xE72E, "App diagnostic access", "Let apps access diagnostic info about your other apps", Toggle(c_diag, set_c_diag)),
+            r(0, "Apps", "", Header),
+            r(0, "", "", Senders(apps_diag, set_consent_app)),
+        ]),
+        sub("Documents", "Privacy & security", vec![
+            r(0xE72E, "Documents library access", "Let apps access your documents library", Toggle(c_docs, set_c_docs)),
+            r(0, "Apps", "", Header),
+            r(0, "", "", Senders(apps_docs, set_consent_app)),
+        ]),
+        sub("Downloads folder", "Privacy & security", vec![
+            r(0xE72E, "Downloads folder access", "Let apps access your downloads folder", Toggle(c_downloads, set_c_downloads)),
+            r(0, "Apps", "", Header),
+            r(0, "", "", Senders(apps_downloads, set_consent_app)),
+        ]),
+        sub("Music library", "Privacy & security", vec![
+            r(0xE72E, "Music library access", "Let apps access your music library", Toggle(c_music, set_c_music)),
+            r(0, "Apps", "", Header),
+            r(0, "", "", Senders(apps_music, set_consent_app)),
+        ]),
+        sub("Pictures", "Privacy & security", vec![
+            r(0xE72E, "Pictures library access", "Let apps access your pictures library", Toggle(c_pics, set_c_pics)),
+            r(0, "Apps", "", Header),
+            r(0, "", "", Senders(apps_pics, set_consent_app)),
+        ]),
+        sub("Videos", "Privacy & security", vec![
+            r(0xE72E, "Videos library access", "Let apps access your videos library", Toggle(c_videos, set_c_videos)),
+            r(0, "Apps", "", Header),
+            r(0, "", "", Senders(apps_videos, set_consent_app)),
+        ]),
+        sub("File system", "Privacy & security", vec![
+            r(0xE72E, "File system access", "Let apps access your file system", Toggle(c_fs, set_c_fs)),
+            r(0, "Apps", "", Header),
+            r(0, "", "", Senders(apps_fs, set_consent_app)),
+        ]),
+        sub("Screenshot borders", "Privacy & security", vec![
+            r(0xE72E, "Screenshot border settings", "Let apps turn off the screenshot border", Toggle(c_borders, set_c_borders)),
+            r(0, "Apps", "", Header),
+            r(0, "", "", Senders(apps_borders, set_consent_app)),
+        ]),
+        sub("Screenshots and apps", "Privacy & security", vec![
+            r(0xE72E, "Screenshot access", "Let apps take screenshots of various windows or displays", Toggle(c_shots, set_c_shots)),
+            r(0, "Apps", "", Header),
+            r(0, "", "", Senders(apps_shots, set_consent_app)),
+        ]),
+        sub("Text and image generation", "Privacy & security", vec![
+            r(0xE72E, "Text and image generation access", "Let apps use generative AI in Windows", Toggle(c_genai, set_c_genai)),
+            r(0, "Apps", "", Header),
+            r(0, "", "", Senders(apps_genai, set_consent_app)),
+        ]),
+        sub("Presence sensing", "Privacy & security", vec![
+            r(0xE72E, "Presence sensor access", "Let apps access presence sensing", Toggle(c_presence, set_c_presence)),
+            r(0, "Apps", "", Header),
+            r(0, "", "", Senders(apps_presence, set_consent_app)),
+        ]),
+        sub("Windows Security", "Privacy & security", vec![
+            r(0xEA18, "Protection areas", "", Facts(security_facts)),
+            r(0xE713, "Open Windows Security", "Scans, firewall rules and protection history", Link("windowsdefender:")),
+        ]),
+        sub("Inking & typing personalization", "Privacy & security", vec![
+            r(0xEADF, "Custom inking and typing dictionary", "Use your typing history and handwriting patterns to create a custom dictionary", Toggle(ink_personal, set_ink_personal)),
+        ]),
+        sub("Diagnostics & feedback", "Privacy & security", vec![
+            r(0xE9D9, "Diagnostic data", "Set by Windows or your organization", Info(diag_level)),
+            r(0xE9D9, "Tailored experiences", "Let Microsoft use your diagnostic data for personalized tips, ads, and recommendations", Toggle(tailored, set_tailored)),
+            r(0xED15, "Feedback frequency", "Windows should ask for my feedback", Choice(feedback_freq, feedback_freqs, set_feedback_freq)),
+        ]),
+        sub("Search permissions", "Privacy & security", vec![
+            r(0xE773, "SafeSearch", "Filter adult content in web previews", Choice(safe_search, safe_searches, set_safe_search)),
+            r(0, "Cloud content search", "", Header),
+            r(0xE753, "Microsoft account", "Search your Microsoft account content", Toggle(msa_cloud, set_msa_cloud)),
+            r(0xE821, "Work or school account", "Search your work or school content", Toggle(aad_cloud, set_aad_cloud)),
+            r(0, "History", "", Header),
+            r(0xE81C, "Search history on this device", "Improve results using your search history on this device", Toggle(search_history, set_search_history)),
+        ]),
+        sub("For developers", "Privacy & security", vec![
+            r(0xEC7A, "Developer Mode", "Install apps from any source, including loose files (needs an administrator to change)", State(dev_mode, "ms-settings:developers")),
+            r(0, "File Explorer", "", Header),
+            r(0xE8E5, "Show file extensions", "", Toggle(show_ext, set_show_ext)),
+            r(0xE8E5, "Show hidden and system files", "", Toggle(show_hidden, set_show_hidden)),
+            r(0xE8E5, "Show full path in title bar", "", Toggle(show_full_path, set_show_full_path)),
+        ]),
+        sub("Email & accounts", "Accounts", vec![
+            r(0, "Accounts used by other apps", "", Header),
+            r(0, "", "", Actions(ms_accounts, "Manage", manage_account)),
+        ]),
+        sub("Other users", "Accounts", vec![
+            r(0, "Accounts on this PC", "", Header),
+            r(0, "", "", Actions(local_users, "Manage", manage_users)),
+        ]),
+        sub("Access work or school", "Accounts", vec![
+            r(0, "", "", Actions(work_accounts, "Manage", manage_users)),
+        ]),
+        sub("Speech", "Time & language", vec![
+            r(0, "Installed voices", "", Header),
+            r(0xEFA9, "Voices", "", Facts(voices)),
+        ]),
+        sub("Captures", "Gaming", vec![
+            r(0xF7EE, "Captures location", "", Info(capture_folder)),
+            r(0xE7FC, "Record what happened", "Record the last few minutes in the background", Toggle(cap_background, set_cap_background)),
+            r(0xE767, "Capture audio when recording a game", "", Toggle(cap_audio, set_cap_audio)),
+            r(0xE962, "Capture mouse cursor when recording a game", "", Toggle(cap_cursor, set_cap_cursor)),
+        ]),
+        sub("Text cursor", "Accessibility", vec![
+            r(0xE330, "Text cursor thickness", "", Choice(caret_width, caret_widths, set_caret_width)),
+        ]),
         sub("Multitasking", "System", vec![
             r(0xE7C4, "Snap windows", "Automatically resize and arrange windows on your screen", Toggle(snap_on, set_snap)),
             r(0, "Show snap layouts when I hover over a window's maximize button", "", Toggle(snap_flyout, set_snap_flyout)),
@@ -2534,14 +2927,17 @@ fn pages() -> Vec<Page> {
         ]),
         sub("Magnifier", "Accessibility", vec![
             r(0xE8A3, "Magnifier", "Windows logo key + Plus to turn on, Windows logo key + Esc to turn off", Toggle(magnifier, set_magnifier)),
-            r(0xE713, "Zoom increment, views and reading", "In Windows' own page", Sub("Magnifier")),
+            r(0xE8A3, "Zoom level", "", Choice(mag_level, mag_levels, set_mag_level)),
+            r(0xE8A3, "Zoom increment", "", Choice(mag_step, mag_steps, set_mag_step)),
+            r(0xE8A3, "View", "", Choice(mag_view, mag_views, set_mag_view)),
         ]),
         sub("Color filters", "Accessibility", vec![
             r(0xE790, "Color filters", "Make photos and colors easier to see", Toggle(color_filters, set_color_filters)),
-            r(0xE713, "Filter type", "Grayscale, inverted, red-green, blue-yellow - in Windows' own page", Link("ms-settings:easeofaccess-colorfilter")),
+            r(0xE790, "Filter type", "", Choice(filter_type, filter_types, set_filter_type)),
         ]),
         sub("Narrator", "Accessibility", vec![
             r(0xED4D, "Narrator", "A screen reader that describes what's on your screen", Toggle(narrator, set_narrator)),
+            r(0xED4D, "Voice speed", "", Choice(narrator_speed, narrator_speeds, set_narrator_speed)),
             r(0xE713, "Voice, verbosity and braille", "In Windows' own page", Link("ms-settings:easeofaccess-narrator")),
         ]),
         sub("Audio", "Accessibility", vec![
@@ -2554,18 +2950,22 @@ fn pages() -> Vec<Page> {
             r(0xE765, "Underline access keys", "Access keys are underlined even when not holding Alt", Toggle(access_keys, set_access_keys)),
             r(0xE722, "Use the Print screen key to open screen capture", "", Toggle(prtscn_snip, set_prtscn_snip)),
             r(0xE765, "On-screen keyboard", "In Windows' own page", Link("ms-settings:easeofaccess-keyboard")),
+            r(0, "", "", Actions(osk_items, "Open", open_osk)),
         ]),
         sub("Camera", "Privacy & security", vec![
             r(0xE722, "Camera access", "Let apps use your camera", Toggle(camera_ok, set_camera_ok)),
-            r(0xE713, "Choose which apps can use your camera", "In Windows' own page", Link("ms-settings:privacy-webcam")),
+            r(0, "Let apps access your camera", "", Header),
+            r(0, "", "", Senders(cam_apps, set_consent_app)),
         ]),
         sub("Microphone", "Privacy & security", vec![
             r(0xE720, "Microphone access", "Let apps use your microphone", Toggle(mic_ok, set_mic_ok)),
-            r(0xE713, "Choose which apps can use your microphone", "In Windows' own page", Link("ms-settings:privacy-microphone")),
+            r(0, "Let apps access your microphone", "", Header),
+            r(0, "", "", Senders(mic_apps, set_consent_app)),
         ]),
         sub("Location", "Privacy & security", vec![
             r(0xE81D, "Location services", "Let apps use your location (the device-wide switch needs an administrator)", Toggle(location_ok, set_location_ok)),
-            r(0xE713, "Choose which apps can use your location", "In Windows' own page", Link("ms-settings:privacy-location")),
+            r(0, "Let apps access your location", "", Header),
+            r(0, "", "", Senders(loc_apps, set_consent_app)),
         ]),
         sub("Text size", "Accessibility", vec![
             r(0xE8E9, "Text size", "Apps pick a new size up when they next start", Choice(text_size, text_sizes, set_text_size)),
@@ -2661,11 +3061,11 @@ fn pages() -> Vec<Page> {
             r(0, "Account settings", "", Header),
             r(0xE77B, "Your info", "Profile photo", Sub("Your info")),
             r(0xE192, "Sign-in options", "Windows Hello, security key, password, dynamic lock", Sub("Sign-in options")),
-            r(0xE715, "Email & accounts", "Accounts used by email, calendar, and contacts", Link("ms-settings:emailandaccounts")),
+            r(0xE715, "Email & accounts", "Accounts used by email, calendar, and contacts", Sub("Email & accounts")),
             r(0xE716, "Family", "Manage your family group, edit account types and device permissions", Link("ms-settings:family-group")),
             r(0xE753, "Windows backup", "Back up your files, apps, preferences to restore them across devices", Link("ms-settings:backup")),
-            r(0xE8FA, "Other users", "Device access, work or school users, kiosk assigned access", Link("ms-settings:otherusers")),
-            r(0xE821, "Access work or school", "Organization resources like email, apps, and network", Link("ms-settings:workplace")),
+            r(0xE8FA, "Other users", "Device access, work or school users, kiosk assigned access", Sub("Other users")),
+            r(0xE821, "Access work or school", "Organization resources like email, apps, and network", Sub("Access work or school")),
             r(0xE8D7, "Passkeys", "Use your face, fingerprint, or PIN to sign in to apps and websites", Link("ms-settings:savedpasskeys")),
         ]),
         top("Time & language", 0xE775, vec![
@@ -2678,7 +3078,7 @@ fn pages() -> Vec<Page> {
         top("Gaming", 0xE7FC, vec![
             r(SET | 0xF28C, "XBOX mode", "Enable, accessibility control hints", Link("ms-settings:gaming-fullscreenexperience")),
             r(SET | 0xF192, "Game Bar", "Controller and keyboard shortcuts", Sub("Game Bar")),
-            r(0xF7EE, "Captures", "Save location, recording preferences", Link("ms-settings:gaming-gamedvr")),
+            r(0xF7EE, "Captures", "Save location, recording preferences", Sub("Captures")),
             r(0xE7FC, "Game Mode", "Optimize your PC for play", Sub("Game Mode")),
         ]),
         top("Accessibility", 0xE776, vec![
@@ -2686,7 +3086,7 @@ fn pages() -> Vec<Page> {
             r(0xE8E9, "Text size", "Text size that appears throughout Windows and your apps", Sub("Text size")),
             r(0xE794, "Visual effects", "Scroll bars, transparency, animations, notification timeout", Sub("Visual effects")),
             r(0xE7C9, "Mouse pointer and touch", "Mouse pointer color, size", Sub("Mouse pointer and touch")),
-            r(SET | 0xE330, "Text cursor", "Appearance and thickness, text cursor indicator", Link("ms-settings:easeofaccess-cursor")),
+            r(SET | 0xE330, "Text cursor", "Appearance and thickness, text cursor indicator", Sub("Text cursor")),
             r(0xE8A3, "Magnifier", "Magnifier reading, zoom increment", Link("ms-settings:easeofaccess-magnifier")),
             r(0xE790, "Color filters", "Colorblindness filters, grayscale, inverted", Sub("Color filters")),
             r(0xE81E, "Screen tint", "Add a subtle color overlay to make your screen more comfortable to view", Link("ms-settings:easeofaccess-colorfilter")),
@@ -2704,19 +3104,41 @@ fn pages() -> Vec<Page> {
         ]),
         top("Privacy & security", 0xE72E, vec![
             r(0, "Security", "", Section),
-            r(0xEA18, "Windows Security", "Antivirus, browser, firewall, and network protection for your device", Link("windowsdefender:")),
+            r(0xEA18, "Windows Security", "Antivirus, browser, firewall, and network protection for your device", Sub("Windows Security")),
             r(0xE707, "Find my device", "Track your device if you think you've lost it", Link("ms-settings:findmydevice")),
             r(0, "Windows permissions", "", Section),
             r(0xE72E, "Recommendations & offers", "Advertising ID, personalized offers, local content, app launches, settings suggestions, productivity tools", Sub("Recommendations & offers")),
             r(0xEFA9, "Speech", "Online speech recognition for dictation and other voice-based interactions", Sub("Speech privacy")),
-            r(0xEADF, "Inking & typing personalization", "Custom dictionary, words in your dictionary", Link("ms-settings:privacy-speechtyping")),
-            r(0xE9D9, "Diagnostics & feedback", "Diagnostic data, inking and typing data, feedback frequency", Link("ms-settings:privacy-feedback")),
-            r(0xE773, "Search", "Search history, search apps, cloud content search, search indexing", Link("ms-settings:search")),
+            r(0xEADF, "Inking & typing personalization", "Custom dictionary, words in your dictionary", Sub("Inking & typing personalization")),
+            r(0xE9D9, "Diagnostics & feedback", "Diagnostic data, inking and typing data, feedback frequency", Sub("Diagnostics & feedback")),
+            r(0xE773, "Search", "Search history, search apps, cloud content search, search indexing", Sub("Search permissions")),
+            r(0xEC7A, "For developers", "These settings are intended for development use only", Sub("For developers")),
             r(0, "App permissions", "", Section),
             r(0xE81D, "Location", "", Sub("Location")),
             r(0xE722, "Camera", "", Sub("Camera")),
             r(0xE720, "Microphone", "", Sub("Microphone")),
-            r(0xEA8F, "Notifications", "", Link("ms-settings:privacy-notifications")),
+            r(0xEA8F, "Notifications", "", Sub("Notifications permission")),
+            r(0xE72E, "Account info", "", Sub("Account info")),
+            r(0xE72E, "Contacts", "", Sub("Contacts")),
+            r(0xE72E, "Calendar", "", Sub("Calendar")),
+            r(0xE72E, "Phone calls", "", Sub("Phone calls")),
+            r(0xE72E, "Call history", "", Sub("Call history")),
+            r(0xE72E, "Email", "", Sub("Email")),
+            r(0xE72E, "Tasks", "", Sub("Tasks")),
+            r(0xE72E, "Messaging", "", Sub("Messaging")),
+            r(0xE72E, "Radios", "", Sub("Radios")),
+            r(0xE72E, "Other devices", "", Sub("Other devices")),
+            r(0xE72E, "App diagnostics", "", Sub("App diagnostics")),
+            r(0xE72E, "Documents", "", Sub("Documents")),
+            r(0xE72E, "Downloads folder", "", Sub("Downloads folder")),
+            r(0xE72E, "Music library", "", Sub("Music library")),
+            r(0xE72E, "Pictures", "", Sub("Pictures")),
+            r(0xE72E, "Videos", "", Sub("Videos")),
+            r(0xE72E, "File system", "", Sub("File system")),
+            r(0xE72E, "Screenshot borders", "", Sub("Screenshot borders")),
+            r(0xE72E, "Screenshots and apps", "", Sub("Screenshots and apps")),
+            r(0xE72E, "Text and image generation", "", Sub("Text and image generation")),
+            r(0xE72E, "Presence sensing", "", Sub("Presence sensing")),
         ]),
         top("Windows Update", 0xE895, vec![
             r(0, "", "", UpdateHero(restart_pending)),
@@ -4033,6 +4455,15 @@ pub unsafe fn snapshot(path: &str, page: &str) -> windows::core::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn privacy_and_time_helpers() {
+        assert_eq!(super::consent_name("Microsoft.WindowsCamera_8wekyb3d8bbwe"), "WindowsCamera");
+        assert_eq!(super::consent_name("C:#Program Files#Zoom#bin#Zoom.exe"), "Zoom.exe");
+        assert_eq!(super::zone_offset("(UTC+05:30) Chennai, Kolkata, Mumbai, New Delhi"), 330);
+        assert_eq!(super::zone_offset("(UTC-08:00) Pacific Time (US & Canada)"), -480);
+        assert_eq!(super::zone_offset("(UTC) Coordinated Universal Time"), 0);
+    }
+
     #[test]
     fn network_lists() {
         assert_eq!(super::wlan_profiles("Profiles on interface Wi-Fi:
