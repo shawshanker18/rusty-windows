@@ -2307,6 +2307,283 @@ reg_switch!(tk_capslock, set_tk_capslock, TIP, "EnableShiftLock", on = 1, off = 
 // S172 voice activation
 reg_switch!(voice_apps, set_voice_apps, r"Software\Microsoft\Speech_OneCore\Settings\VoiceActivation\UserPreferenceForAllApps", "AgentActivationEnabled", on = 1, off = 0, missing = false);
 
+
+// ======================= more System pages + ms-settings links (PLAN-600 S2, S4, S9, S12-S15, S24, S26, S28, S34, S46, S193) =======================
+
+/// The Rust page for a Windows Settings address, when there is one.
+pub fn page_for_uri(uri: &str) -> Option<&'static str> {
+    let page = uri.strip_prefix("ms-settings:")?.split(['?', '#']).next()?;
+    Some(match page {
+        "display" => "Display", "nightlight" => "Display", "display-advanced" => "Advanced display", "display-advancedgraphics" => "Graphics",
+        "sound" => "Sound", "notifications" => "Notifications", "quiethours" | "quietmomentshome" => "Focus",
+        "powersleep" | "batterysaver" | "batterysaver-settings" => "Power & battery", "storagesense" => "Storage", "multitasking" => "Multitasking",
+        "clipboard" => "Clipboard", "about" => "About", "recovery" => "Recovery", "remotedesktop" => "Remote Desktop", "activation" => "Activation",
+        "bluetooth" | "devices" => "Bluetooth & devices", "connecteddevices" => "Devices", "printers" => "Printers & scanners", "mousetouchpad" => "Mouse",
+        "devices-touchpad" => "Touchpad", "camera" => "Cameras", "autoplay" => "AutoPlay", "usb" => "USB",
+        "network" | "network-status" => "Network & internet", "network-wifi" => "Wi-Fi", "network-wifisettings" => "Known networks", "network-ethernet" => "Ethernet",
+        "network-vpn" => "VPN", "network-proxy" => "Proxy", "network-advancedsettings" => "Advanced network settings",
+        "personalization" => "Personalization", "personalization-background" => "Background", "colors" | "personalization-colors" => "Colors",
+        "themes" => "Themes", "lockscreen" => "Lock screen", "taskbar" => "Taskbar", "personalization-start" => "Start", "fonts" => "Fonts",
+        "personalization-lighting" => "Dynamic Lighting", "appsfeatures" => "Installed apps", "defaultapps" => "Default apps", "startupapps" => "Startup",
+        "appsfeatures-app" => "Advanced app settings", "yourinfo" => "Your info", "signinoptions" => "Sign-in options", "otherusers" => "Other users",
+        "emailandaccounts" => "Email & accounts", "workplace" => "Access work or school", "dateandtime" => "Date & time", "regionlanguage" => "Language & region",
+        "typing" => "Typing", "speech" => "Speech", "gaming-gamemode" => "Game Mode", "gaming-gamebar" => "Game Bar", "gaming-gamedvr" => "Captures",
+        "easeofaccess-display" => "Text size", "easeofaccess-visualeffects" => "Visual effects", "easeofaccess-mousepointer" => "Mouse pointer and touch",
+        "easeofaccess-cursor" => "Text cursor", "easeofaccess-magnifier" => "Magnifier", "easeofaccess-colorfilter" => "Color filters",
+        "easeofaccess-highcontrast" => "Contrast themes", "easeofaccess-narrator" => "Narrator", "easeofaccess-audio" => "Audio",
+        "easeofaccess-closedcaptioning" => "Captions", "easeofaccess-keyboard" => "Keyboard", "easeofaccess-mouse" => "Mouse keys",
+        "privacy" => "Privacy & security", "privacy-webcam" => "Camera", "privacy-microphone" => "Microphone", "privacy-location" => "Location",
+        "privacy-speech" => "Speech privacy", "privacy-feedback" => "Diagnostics & feedback", "privacy-speechtyping" => "Inking & typing personalization",
+        "developers" => "For developers", "windowsupdate" => "Windows Update", "windowsupdate-history" => "Update history",
+        "windowsupdate-options" => "Advanced options", "windowsinsider" => "Windows Insider Program", "troubleshoot" => "Troubleshoot",
+        _ => return None,
+    })
+}
+fn request_file() -> std::path::PathBuf {
+    std::env::temp_dir().join("shellbits-settings-page.txt")
+}
+/// Leave a page name for the Settings window (another process opens it).
+pub fn request(page: &str) {
+    let _ = std::fs::write(request_file(), page);
+}
+fn take_request() -> Option<String> {
+    let s = std::fs::read_to_string(request_file()).ok()?;
+    let _ = std::fs::remove_file(request_file());
+    Some(s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+// S2 night light on / off (the state blob Windows keeps; the flip follows Windows' own format:
+// on = byte 18 is 0x15 and two bytes 10 00 sit at 23; the timestamp at 10.. is bumped so it applies)
+const NIGHT: &str = r"Software\Microsoft\Windows\CurrentVersion\CloudStore\Store\DefaultAccount\Current\default$windows.data.bluelightreduction.bluelightreductionstate\windows.data.bluelightreduction.bluelightreductionstate";
+pub fn night_blob(data: &[u8], on: bool) -> Option<Vec<u8>> {
+    if data.len() < 25 { return None; }
+    let now_on = data[18] == 0x15;
+    if now_on == on { return Some(data.to_vec()); }
+    let mut v: Vec<u8> = if on {
+        let mut x = data[..23].to_vec();
+        x.extend_from_slice(&[0x10, 0x00]);
+        x.extend_from_slice(&data[23..]);
+        x
+    } else {
+        let mut x = data[..23].to_vec();
+        x.extend_from_slice(&data[25..]);
+        x
+    };
+    v[18] = if on { 0x15 } else { 0x13 };
+    for b in v.iter_mut().take(15).skip(10) {
+        if *b != 0xFF { *b += 1; break; }
+    }
+    Some(v)
+}
+fn set_night_light(on: bool) {
+    unsafe {
+        let key = HSTRING::from(NIGHT);
+        let mut buf = [0u8; 256];
+        let mut n = buf.len() as u32;
+        if RegGetValueW(HKEY_CURRENT_USER, &key, w!("Data"), RRF_RT_REG_BINARY, None, Some(buf.as_mut_ptr() as *mut c_void), Some(&mut n)).is_err() { return; }
+        if let Some(v) = night_blob(&buf[..n as usize], on) {
+            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, &key, w!("Data"), REG_BINARY.0, Some(v.as_ptr() as *const c_void), v.len() as u32);
+        }
+    }
+}
+
+// S4 HDR (advanced colour) of the main display
+unsafe fn main_target() -> Option<(windows::Win32::Foundation::LUID, u32)> {
+    use windows::Win32::Devices::Display::*;
+    let (mut np, mut nm) = (0u32, 0u32);
+    if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm).is_err() { return None; }
+    let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
+    let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
+    if QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None).is_err() { return None; }
+    paths.first().map(|p| (p.targetInfo.adapterId, p.targetInfo.id))
+}
+fn hdr_state() -> (bool, bool) {
+    use windows::Win32::Devices::Display::*;
+    unsafe {
+        let Some((adapter, id)) = main_target() else { return (false, false) };
+        let mut info = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO::default();
+        info.header = DISPLAYCONFIG_DEVICE_INFO_HEADER { r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, size: std::mem::size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32, adapterId: adapter, id };
+        if DisplayConfigGetDeviceInfo(&mut info.header) != 0 { return (false, false); }
+        let bits = info.Anonymous.value;
+        (bits & 1 != 0, bits & 2 != 0) // supported, enabled
+    }
+}
+fn hdr_on() -> bool { hdr_state().1 }
+fn set_hdr(on: bool) {
+    use windows::Win32::Devices::Display::*;
+    unsafe {
+        let Some((adapter, id)) = main_target() else { return };
+        let mut st = DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE::default();
+        st.header = DISPLAYCONFIG_DEVICE_INFO_HEADER { r#type: DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE, size: std::mem::size_of::<DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE>() as u32, adapterId: adapter, id };
+        st.Anonymous.value = on as u32;
+        let _ = DisplayConfigSetDeviceInfo(&st.header);
+    }
+}
+fn hdr_text() -> String {
+    match hdr_state() { (false, _) => "Not supported by this display".into(), (true, true) => "On".into(), (true, false) => "Off".into() }
+}
+
+// S9 identify: a big number on each screen for two seconds
+fn identify_items() -> Vec<crate::qsx::Item> {
+    vec![crate::qsx::Item { key: "identify".into(), name: "Identify displays".into(), sub: "Show each screen's number".into(), ..Default::default() }]
+}
+fn identify(_: &str, _: &str) {
+    std::thread::spawn(|| unsafe {
+        unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, lp: LPARAM) -> windows::core::BOOL {
+            (*(lp.0 as *mut Vec<HMONITOR>)).push(m);
+            true.into()
+        }
+        unsafe extern "system" fn wproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            if msg == WM_PAINT {
+                let mut ps = PAINTSTRUCT::default();
+                let dc = BeginPaint(h, &mut ps);
+                let mut rc = RECT::default();
+                let _ = GetClientRect(h, &mut rc);
+                let br = CreateSolidBrush(COLORREF(0x202020));
+                FillRect(dc, &rc, br);
+                let _ = DeleteObject(br.into());
+                let font = CreateFontW(-160, 0, 0, 0, 600, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI Variable Display"));
+                let old = SelectObject(dc, font.into());
+                SetTextColor(dc, COLORREF(0xFFFFFF));
+                SetBkMode(dc, TRANSPARENT);
+                let mut t: Vec<u16> = (GetWindowLongPtrW(h, GWLP_USERDATA) as usize).to_string().encode_utf16().collect();
+                DrawTextW(dc, &mut t, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                SelectObject(dc, old);
+                let _ = DeleteObject(font.into());
+                let _ = EndPaint(h, &ps);
+                return LRESULT(0);
+            }
+            DefWindowProcW(h, msg, wp, lp)
+        }
+        let mut mons: Vec<HMONITOR> = Vec::new();
+        let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut mons as *mut _ as isize));
+        let inst: HINSTANCE = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap_or_default().into();
+        let wc = WNDCLASSW { lpfnWndProc: Some(wproc), hInstance: inst, lpszClassName: w!("shellbits_identify"), ..Default::default() };
+        RegisterClassW(&wc);
+        let mut wins = Vec::new();
+        for (k, m) in mons.iter().enumerate() {
+            let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetMonitorInfoW(*m, &mut mi);
+            let r = mi.rcMonitor;
+            if let Ok(h) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("shellbits_identify"), w!(""), WS_POPUP, r.left + 40, r.bottom - 300, 200, 240, None, None, Some(inst), None) {
+                SetWindowLongPtrW(h, GWLP_USERDATA, (k + 1) as isize);
+                let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                wins.push(h);
+            }
+        }
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut msg = MSG::default();
+        while std::time::Instant::now() < until {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() { let _ = TranslateMessage(&msg); DispatchMessageW(&msg); }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        for h in wins { let _ = DestroyWindow(h); }
+    });
+}
+
+// S12 / S13 the default output and input devices' format; S14 communications ducking
+fn device_format(render: bool) -> Vec<Line> {
+    use windows::Win32::Media::Audio::*;
+    use windows::Win32::System::Com::*;
+    unsafe {
+        let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return Vec::new() };
+        let Ok(dev) = en.GetDefaultAudioEndpoint(if render { eRender } else { eCapture }, eConsole) else { return vec![("Device".into(), "None".into(), false, String::new())] };
+        let Ok(client) = dev.Activate::<IAudioClient>(CLSCTX_ALL, None) else { return Vec::new() };
+        let Ok(fmt) = client.GetMixFormat() else { return Vec::new() };
+        let f = std::ptr::read_unaligned(fmt);
+        let (ch, bits, rate) = (f.nChannels, f.wBitsPerSample, f.nSamplesPerSec);
+        let v = vec![
+            ("Format".into(), format!("{} channel{}, {} bit, {} Hz", ch, if ch == 1 { "" } else { "s" }, bits, rate), false, String::new()),
+            ("Quality".into(), if rate >= 48000 { "Studio quality".into() } else { "CD quality".into() }, false, String::new()),
+        ];
+        CoTaskMemFree(Some(fmt as *const c_void));
+        v
+    }
+}
+fn output_format() -> Vec<Line> { device_format(true) }
+fn input_format() -> Vec<Line> { device_format(false) }
+reg_choice!(ducking, duckings, set_ducking, r"Software\Microsoft\Multimedia\Audio", "UserDuckingPreference",
+    [("Mute all other sounds", 0), ("Reduce the volume of other sounds by 80%", 1), ("Reduce the volume of other sounds by 50%", 2), ("Do nothing", 3)], missing = 1);
+
+// S15 / S34 troubleshooters: Windows' Get Help pages
+fn troubleshooters() -> Vec<crate::qsx::Item> {
+    [("Audio", "ms-contact-support://?ActivationType=NormalLaunch&invoker=Settings&AppId=AudioTroubleshooter"), ("Network and Internet", "ms-contact-support://?ActivationType=NormalLaunch&invoker=Settings&AppId=NetworkTroubleshooter"), ("Printer", "ms-contact-support://?ActivationType=NormalLaunch&invoker=Settings&AppId=PrinterTroubleshooter"), ("Windows Update", "ms-contact-support://?ActivationType=NormalLaunch&invoker=Settings&AppId=WindowsUpdateTroubleshooter"), ("Camera", "ms-contact-support://?ActivationType=NormalLaunch&invoker=Settings&AppId=CameraTroubleshooter"), ("Bluetooth", "ms-contact-support://?ActivationType=NormalLaunch&invoker=Settings&AppId=BluetoothTroubleshooter")]
+        .iter().map(|(n, u)| crate::qsx::Item { key: format!("ts\t{u}"), name: n.to_string(), sub: "Get Help troubleshooter".into(), ..Default::default() }).collect()
+}
+fn run_troubleshooter(id: &str, _: &str) {
+    if let Some(u) = id.strip_prefix("ts\t") {
+        unsafe { windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &HSTRING::from(u), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL); }
+    }
+}
+
+// S24 energy recommendations: what Windows suggests, and whether this PC already follows it
+fn energy_facts() -> Vec<Line> {
+    let ok = |b: bool| if b { "Applied".to_string() } else { "Not applied".into() };
+    let screen = power_value(SUB_VIDEO, VIDEOIDLE, false).unwrap_or(0);
+    let sleep = power_value(SUB_SLEEP, STANDBYIDLE, false).unwrap_or(0);
+    vec![
+        ("Turn off my screen after 10 minutes or less".into(), ok(screen != 0 && screen <= 600), false, String::new()),
+        ("Put my device to sleep after 30 minutes or less".into(), ok(sleep != 0 && sleep <= 1800), false, String::new()),
+        ("Use dark mode".into(), ok(hkcu_u32(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme") == Some(0)), false, String::new()),
+        ("Turn off my screen saver".into(), ok(reg_str(HKEY_CURRENT_USER, w!("Control Panel\\Desktop"), w!("SCRNSAVE.EXE")).is_empty()), false, String::new()),
+    ]
+}
+
+// S26 storage used by each of your folders (counted in the background, then cached)
+static FOLDER_SIZES: std::sync::Mutex<Option<Vec<Line>>> = std::sync::Mutex::new(None);
+static SIZING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn folder_sizes() -> Vec<Line> {
+    if let Some(v) = FOLDER_SIZES.lock().unwrap().clone() {
+        return v;
+    }
+    if !SIZING.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        std::thread::spawn(|| {
+            fn size(dir: &std::path::Path, left: &mut u32) -> u64 {
+                let mut sum = 0;
+                for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                    if *left == 0 { break; }
+                    *left -= 1;
+                    let Ok(m) = e.metadata() else { continue };
+                    if m.is_dir() { sum += size(&e.path(), left); } else { sum += m.len(); }
+                }
+                sum
+            }
+            let home = std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
+            let v: Vec<Line> = ["Documents", "Pictures", "Videos", "Music", "Downloads", "Desktop"].iter().map(|f| {
+                let mut left = 200_000u32; // ponytail: stops counting after 200,000 items in one folder
+                let n = size(&home.join(f), &mut left);
+                (f.to_string(), format!("{}{}", size_label(n), if left == 0 { "+" } else { "" }), false, String::new())
+            }).collect();
+            *FOLDER_SIZES.lock().unwrap() = Some(v);
+            SIZING.store(false, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+    vec![("Counting".into(), "Open this page again in a moment".into(), false, String::new())]
+}
+
+// S28 large files in Downloads (100 MB and up), biggest first
+fn big_downloads() -> Vec<crate::qsx::Item> {
+    let dir = std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join("Downloads");
+    let mut v: Vec<(u64, String)> = std::fs::read_dir(&dir).into_iter().flatten().flatten()
+        .filter_map(|e| { let m = e.metadata().ok()?; (m.is_file() && m.len() >= 100 << 20).then(|| (m.len(), e.file_name().to_string_lossy().to_string())) }).collect();
+    v.sort_by(|a, b| b.0.cmp(&a.0));
+    v.into_iter().take(20).map(|(n, f)| crate::qsx::Item { key: format!("dl\t{f}"), name: f, sub: size_label(n), ..Default::default() }).collect()
+}
+fn open_downloads(_: &str, _: &str) {
+    let dir = std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join("Downloads");
+    crate::files::request(&dir.to_string_lossy());
+    unsafe {
+        if let Ok(h) = FindWindowW(w!("shellbits_apps"), None) {
+            let _ = PostMessageW(Some(h), WM_HOTKEY, WPARAM(crate::FILES_ID as usize), LPARAM(0));
+        }
+    }
+}
+
+// S46 a printer's queue (Windows' own queue window)
+fn open_queue(_: &str, name: &str) {
+    unsafe { windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), w!("rundll32.exe"), &HSTRING::from(format!("printui.dll,PrintUIEntry /o /n \"{name}\"")), PCWSTR::null(), SW_SHOWNORMAL); }
+}
+
 fn mono() -> bool {
     access(3)
 }
@@ -2600,6 +2877,7 @@ fn pages() -> Vec<Page> {
             r(0xE72D, "Share", "Share files, photos, links and more", Sub("Share")),
             r(0xE7C4, "Multitasking", "Snap windows, desktops, task switching", Sub("Multitasking")),
             r(0xE77F, "Clipboard", "Cut and copy history, sync, clear", Sub("Clipboard")),
+            r(0xE90F, "Troubleshoot", "Recommended troubleshooters, preferences, history", Sub("Troubleshoot")),
             r(0xE777, "Recovery", "Reset, advanced startup, go back", Sub("Recovery")),
             r(0xE8AF, "Remote Desktop", "Remote Desktop users, connection permissions", Sub("Remote Desktop")),
             r(0xE946, "About", "Device specifications, rename PC, Windows specifications", Sub("About")),
@@ -2612,9 +2890,9 @@ fn pages() -> Vec<Page> {
                 v.push(r(0xE706, "Brightness", "Adjust the brightness of the built-in display", Slider(brightness_get, brightness_set)));
             }
             v.extend([
-                r(0xF08C, "Night light", "Use warmer colors to help block blue light", State(night_light, "ms-settings:nightlight")),
+                r(0xF08C, "Night light", "Use warmer colors to help block blue light", Toggle(night_light, set_night_light)),
                 r(0xEF3C, "Color profile", "Determine how colors appear on your screen", Sub("Color profile")),
-                r(SET | 0xEA7F, "HDR", "More about HDR", Link("ms-settings:display")),
+                r(SET | 0xEA7F, "HDR", "Brighter, more vivid picture on displays that support it", if hdr_state().0 { Toggle(hdr_on, set_hdr) } else { Info(hdr_text) }),
                 r(0, "Scale & layout", "", Header),
                 r(SET | 0xE58E, "Scale", "Change the size of text, apps, and other items", Choice(scale, scales, set_scale)),
                 r(0xE799, "Display resolution", "Adjust the resolution to fit your connected display", Choice(resolution, resolutions, set_resolution)),
@@ -2623,6 +2901,7 @@ fn pages() -> Vec<Page> {
                 r(0, "Related settings", "", Header),
                 r(0xE7F4, "Advanced display", "Display information, refresh rate", Sub("Advanced display")),
                 r(0xE7FC, "Graphics", "", Sub("Graphics")),
+                r(0, "", "", Actions(identify_items, "Identify", identify)),
             ]);
             v
         }),
@@ -2636,6 +2915,11 @@ fn pages() -> Vec<Page> {
             r(0, "Advanced", "", Header),
             r(0xE74F, "Mute", "", Toggle(muted, set_muted)),
             r(0xE9E9, "Volume mixer", "App volume mix, app input & output devices", Link("ms-settings:apps-volume")),
+            r(0xE767, "Output format", "", Facts(output_format)),
+            r(0xE720, "Input format", "", Facts(input_format)),
+            r(0xE717, "When Windows detects communications activity", "", Choice(ducking, duckings, set_ducking)),
+            r(0, "Troubleshoot common sound problems", "", Header),
+            r(0, "", "", Actions(troubleshooters, "Run", run_troubleshooter)),
             r(0, "More sound settings", "", Link("ms-settings:sound")),
         ]),
         sub("Notifications", "System", vec![
@@ -2651,7 +2935,7 @@ fn pages() -> Vec<Page> {
         sub("Power & battery", "System", vec![
             r(0, "", "", Big(battery)),
             r(0xE946, "", "", Note(power_managed, "Some of these settings are managed by your organization.")),
-            r(0xE8BE, "Energy recommendations", "Lower your carbon footprint by applying these recommendations", Link("ms-settings:energyrecommendations")),
+            r(0xE8BE, "Energy recommendations", "Lower your carbon footprint by applying these recommendations", Sub("Energy recommendations")),
             r(0xEC48, "Power Mode", "Optimize your device based on power use and performance", Flat(power_mode, power_modes, set_power_mode)),
             r(0xEE3F, "Screen, sleep, & hibernate timeouts", "Choose what happens when your device is idle for a specified time", Sub("Screen and sleep")),
             r(0xEBB2, "Battery percentage", "Display battery percentage on taskbar", Toggle(battery_percent_shown, set_battery_percent)),
@@ -2759,6 +3043,8 @@ fn pages() -> Vec<Page> {
         ]),
         sub("Printers & scanners", "Bluetooth & devices", vec![
             r(0, "", "", Actions(printers, "Set as default", make_default_printer)),
+            r(0, "Print queues", "", Header),
+            r(0, "", "", Actions(printers, "Open queue", open_queue)),
             r(0, "Printer preferences", "", Header),
             r(0xE749, "Let Windows manage my default printer", "The default is the printer you used most recently at your current location", Toggle(printer_auto_default, set_printer_auto_default)),
             r(0xE710, "Add a printer or scanner", "In Windows' own page", Link("ms-settings:printers")),
@@ -2838,6 +3124,10 @@ fn pages() -> Vec<Page> {
             r(0, "", "", Actions(temp_item, "Remove files", clean_temp)),
             r(0xE9F5, "Cleanup recommendations", "Windows' own list of what can be removed", Link("ms-settings:storagerecommendations")),
             r(0xEDA2, "Storage Sense schedule", "When it runs and what it deletes", Sub("Storage Sense")),
+            r(0, "Your folders", "", Header),
+            r(0xEDA2, "Space used", "", Facts(folder_sizes)),
+            r(0, "Large files in Downloads", "", Header),
+            r(0, "", "", Actions(big_downloads, "Open folder", open_downloads)),
         ]),
         sub("Color profile", "Display", vec![
             r(0, "", "", Actions(color_profiles, "Open folder", open_profiles)),
@@ -3112,6 +3402,13 @@ fn pages() -> Vec<Page> {
             r(0xE765, "Capitalize the first letter of each sentence", "", Toggle(tk_caps, set_tk_caps)),
             r(0xE765, "Use all uppercase letters when I double-tap Shift", "", Toggle(tk_capslock, set_tk_capslock)),
             r(0xE765, "Add a period after I double-tap the Spacebar", "", Toggle(tk_space, set_tk_space)),
+        ]),
+        sub("Energy recommendations", "Power & battery", vec![
+            r(0xE8BE, "Recommendations", "", Facts(energy_facts)),
+            r(0xE713, "Apply all", "In Windows' own page", Link("ms-settings:energyrecommendations")),
+        ]),
+        sub("Troubleshoot", "System", vec![
+            r(0, "", "", Actions(troubleshooters, "Run", run_troubleshooter)),
         ]),
         sub("Multitasking", "System", vec![
             r(0xE7C4, "Snap windows", "Automatically resize and arrange windows on your screen", Toggle(snap_on, set_snap)),
@@ -4610,6 +4907,10 @@ pub unsafe fn show(inst: HINSTANCE) {
         let _ = DwmExtendFrameIntoClientArea(h, &MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 1, cyBottomHeight: 0 });
         let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
     }
+    // opened for a particular page (an ms-settings: link): go there
+    if let Some(i) = take_request().and_then(|n| page_index(&n)) {
+        UI.with(|u| { let mut u = u.borrow_mut(); u.page = i; u.query.clear(); });
+    }
     load(UI.with(|u| u.borrow().page));
     let _ = ShowWindow(h, SW_SHOW);
     crate::flyout::force_foreground(h);
@@ -4678,6 +4979,20 @@ pub unsafe fn snapshot(path: &str, page: &str) -> windows::core::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn settings_links_and_night_light() {
+        assert_eq!(super::page_for_uri("ms-settings:display"), Some("Display"));
+        assert_eq!(super::page_for_uri("ms-settings:privacy-webcam"), Some("Camera"));
+        assert_eq!(super::page_for_uri("ms-settings:unknownpage"), None);
+        assert_eq!(super::page_for_uri("calc.exe"), None);
+        let mut off = vec![0u8; 40];
+        off[18] = 0x13;
+        let on = super::night_blob(&off, true).unwrap();
+        assert_eq!((on.len(), on[18], on[23], on[24], on[10]), (42, 0x15, 0x10, 0x00, 1));
+        let back = super::night_blob(&on, false).unwrap();
+        assert_eq!((back.len(), back[18]), (40, 0x13));
+    }
+
     #[test]
     fn store_package_names() {
         assert_eq!(super::package_parts("Microsoft.WindowsCalculator_11.2410.0.0_x64__8wekyb3d8bbwe"), Some(("WindowsCalculator".into(), "11.2410.0.0".into())));

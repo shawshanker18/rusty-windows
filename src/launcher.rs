@@ -900,7 +900,7 @@ pub(crate) fn rust_app(target: &str) -> Option<i32> {
     let t = t.strip_prefix("shell:appsfolder\\").unwrap_or(&t);
     if t.starts_with("microsoft.windowscalculator_") || matches!(t, "calc" | "calc.exe") {
         Some(crate::CALC_ID)
-    } else if t.starts_with("windows.immersivecontrolpanel_") || t == "ms-settings:" {
+    } else if t.starts_with("windows.immersivecontrolpanel_") || t == "ms-settings:" || crate::settings::page_for_uri(t).is_some() {
         Some(crate::SETTINGS_ID)
     } else if matches!(t, "taskmgr" | "taskmgr.exe") || t.ends_with(r"\system32\taskmgr.exe") {
         Some(crate::TASKMGR_ID)
@@ -914,6 +914,10 @@ pub(crate) fn rust_app(target: &str) -> Option<i32> {
 /// Open `target` in its Rust replacement if it has one. Returns false when Windows should open it as usual.
 pub(crate) unsafe fn open_rust(target: &str) -> bool {
     let (Some(id), Ok(f)) = (rust_app(target), FindWindowW(w!("shellbits_flyout"), None)) else { return false };
+    // a page of Settings ("ms-settings:display"): leave its name for the Settings window to open at
+    if let Some(page) = crate::settings::page_for_uri(&target.trim().to_lowercase()) {
+        crate::settings::request(page);
+    }
     PostMessageW(Some(f), WM_HOTKEY, WPARAM(id as usize), LPARAM(0)).is_ok()
 }
 
@@ -2252,7 +2256,8 @@ mod tests {
         assert_eq!(rust_app("windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel"), Some(crate::SETTINGS_ID));
         assert_eq!(rust_app("Microsoft.Windows.Explorer"), Some(crate::FILES_ID));
         assert_eq!(rust_app(r"C:\Windows\explorer.exe"), None); // a full path is left to Windows
-        assert_eq!(rust_app("ms-settings:display"), None); // a specific Settings page too
+        assert_eq!(rust_app("ms-settings:display"), Some(crate::SETTINGS_ID)); // a page we have opens ours
+        assert_eq!(rust_app("ms-settings:windowsdefender"), None); // one we don't goes to Windows
         assert_eq!(rust_app("chrome"), None);
     }
 }
