@@ -108,6 +108,8 @@ static PROC: Mutex<Option<Proc>> = Mutex::new(None);
 static SET: Mutex<Option<Settings>> = Mutex::new(None);
 static SESSIONS: Mutex<Vec<SessionInfo>> = Mutex::new(Vec::new());
 static MODEL_SHOWN: Mutex<String> = Mutex::new(String::new());
+/// The model id that wrote the session's latest reply (for the context report's window).
+static MODEL_RAW: Mutex<String> = Mutex::new(String::new());
 static CONTEXT: Mutex<Option<f32>> = Mutex::new(None);
 static CONTEXT_TOKENS: Mutex<Option<(f64, f64)>> = Mutex::new(None); // tokens in use, window size
 static WINDOW: Mutex<Option<f64>> = Mutex::new(None); // the model's context window, once the CLI has reported it
@@ -179,6 +181,192 @@ pub fn task_card_h(todos: &[(String, String)]) -> f32 {
 /// Tokens left before Claude Code compacts on its own (it keeps a buffer of ~3.3% of the window).
 pub fn until_compact(used: f64, window: f64) -> f64 {
     (window * (1.0 - 0.033) - used).max(0.0)
+}
+
+/// Remote Control for the helper this window runs (the switch in the right panel).
+static REMOTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The CLI's own /context report: (session id, rows (category, tokens), in use, window).
+static REPORT: Mutex<Option<(String, Vec<(String, f64)>, f64, f64)>> = Mutex::new(None);
+/// The session whose report was last asked for ("" after a turn ends, so it is asked again).
+static REPORT_ASKED: Mutex<String> = Mutex::new(String::new());
+/// "Max", "Pro", ... from `claude auth status`, when the tool is signed in.
+static PLAN_LABEL: Mutex<Option<String>> = Mutex::new(None);
+
+/// A token count as the CLI writes it: "382", "10.6k", "1.2M", "< 20" (read as 20).
+pub fn parse_tokens(t: &str) -> Option<f64> {
+    let t = t.trim().trim_start_matches(['<', '~', ' ']).trim();
+    let (num, mul) = match t.chars().last()? {
+        'k' | 'K' => (&t[..t.len() - 1], 1e3),
+        'm' | 'M' => (&t[..t.len() - 1], 1e6),
+        _ => (t, 1.0),
+    };
+    num.trim().replace(',', "").parse::<f64>().ok().map(|n| n * mul)
+}
+
+/// The CLI's /context markdown -> (rows, tokens in use, window).
+pub fn context_report(md: &str) -> Option<(Vec<(String, f64)>, f64, f64)> {
+    let tl = md.lines().find(|l| l.contains("**Tokens:**"))?;
+    let tl = tl.split("**Tokens:**").nth(1)?;
+    let mut it = tl.split('/');
+    let used = parse_tokens(it.next()?)?;
+    let window = parse_tokens(it.next()?.split('(').next()?)?;
+    let mut rows = Vec::new();
+    let mut inside = false;
+    for l in md.lines() {
+        if l.starts_with("###") {
+            inside = l.contains("by category");
+            continue;
+        }
+        if !inside || !l.starts_with('|') {
+            continue;
+        }
+        let f: Vec<&str> = l.split('|').map(str::trim).collect();
+        if f.len() < 3 || f[1] == "Category" || f[1].starts_with("--") {
+            continue;
+        }
+        if let Some(n) = parse_tokens(f[2]) {
+            rows.push((f[1].to_string(), n));
+        }
+    }
+    (!rows.is_empty()).then_some((rows, used, window))
+}
+
+/// A row's colour in the panel and the bar, after the app's.
+pub fn report_colour(name: &str) -> u32 {
+    match name {
+        "Messages" => C_BLUE,
+        "System prompt" => 0xB0B0B0,
+        "System tools" => 0x9A9A9A,
+        "MCP tools" => 0x8C8CC8,
+        "Skills" => 0x8A8A8A,
+        "Memory files" => 0x7A7A7A,
+        "Autocompact buffer" => 0x5A5A5A,
+        _ => 0x3A3A3A,
+    }
+}
+
+/// Ask the CLI for its own context report of a session, in the background. `/context` is a local
+/// command: no model call; --no-session-persistence keeps the session file untouched.
+fn fetch_report(id: &str, folder: &str) {
+    {
+        let mut asked = REPORT_ASKED.lock().unwrap();
+        if *asked == id {
+            return;
+        }
+        *asked = id.to_string();
+    }
+    let (id, folder) = (id.to_string(), folder.to_string());
+    std::thread::spawn(move || {
+        use std::os::windows::process::CommandExt;
+        let mut args: Vec<String> = ["-p", "/context", "--resume", &id, "--no-session-persistence", "--output-format", "json"].iter().map(|x| x.to_string()).collect();
+        // the session's own model, so the report uses its window (not the CLI's default model's)
+        let model = Some(settings().model).filter(|m| !m.is_empty()).unwrap_or_else(|| MODEL_RAW.lock().unwrap().clone());
+        if !model.is_empty() {
+            args.extend(["--model".into(), model]);
+        }
+        let mut cmd = cli(&mut args);
+        let Ok(out) = cmd.args(&args).current_dir(&folder).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).creation_flags(0x0800_0000).output() else { return };
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        if let Some((rows, used, window)) = context_report(v["result"].as_str().unwrap_or("")) {
+            *REPORT.lock().unwrap() = Some((id, rows, used, window));
+            notify();
+        }
+    });
+}
+
+/// "Max" / "Pro" / ... from `claude auth status` when the tool is signed in, read once in the background.
+fn fetch_plan() {
+    std::thread::spawn(|| {
+        use std::os::windows::process::CommandExt;
+        let mut args = vec!["auth".to_string(), "status".into(), "--json".into()];
+        let mut cmd = cli(&mut args);
+        let Ok(out) = cmd.args(&args).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).creation_flags(0x0800_0000).output() else { return };
+        if let Some(p) = plan_label(&String::from_utf8_lossy(&out.stdout)) {
+            *PLAN_LABEL.lock().unwrap() = Some(p);
+            notify();
+        }
+    });
+}
+
+/// The plan word for the footer from `claude auth status --json`: None when not signed in.
+pub fn plan_label(json: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    if v["loggedIn"] != true {
+        return None;
+    }
+    let sub = ["subscriptionType", "subscription", "plan"].iter().find_map(|k| v[*k].as_str()).unwrap_or("");
+    let mut c = sub.chars();
+    Some(match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => "Signed in".into(),
+    })
+}
+
+/// `claude mcp list` for a folder: (folder, [(name, status)]), read in the background.
+static MCP_LIVE: Mutex<Option<(String, Vec<(String, String)>)>> = Mutex::new(None);
+static MCP_ASKED: Mutex<String> = Mutex::new(String::new());
+
+/// Lines of `claude mcp list` ("name: target - ✓ Connected") -> (name, short status).
+pub fn mcp_status(text: &str) -> Vec<(String, String)> {
+    text.lines().filter_map(|l| {
+        let (name, rest) = l.split_once(": ")?;
+        let status = rest.rsplit(" - ").next()?;
+        let st = if status.contains("Connected") { "Connected" } else if status.contains("auth") { "Needs sign-in" } else if status.contains("Failed") { "Failed" } else { return None };
+        Some((name.trim().to_string(), st.to_string()))
+    }).collect()
+}
+
+/// How many connectors need you to reconnect (sign in again, or failed).
+pub fn to_reconnect(list: &[(String, String)]) -> usize {
+    list.iter().filter(|x| x.1 != "Connected").count()
+}
+
+fn fetch_mcp(folder: &str) {
+    {
+        let mut a = MCP_ASKED.lock().unwrap();
+        if *a == folder { return; }
+        *a = folder.to_string();
+    }
+    let folder = folder.to_string();
+    std::thread::spawn(move || {
+        use std::os::windows::process::CommandExt;
+        let mut args = vec!["mcp".to_string(), "list".into()];
+        let mut cmd = cli(&mut args);
+        let Ok(out) = cmd.args(&args).current_dir(&folder).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).creation_flags(0x0800_0000).output() else { return };
+        *MCP_LIVE.lock().unwrap() = Some((folder, mcp_status(&String::from_utf8_lossy(&out.stdout))));
+        notify();
+    });
+}
+
+/// Open pull request number per session folder (0 = none / not a repository), filled in the background.
+static PRS: Mutex<Option<std::collections::HashMap<String, u32>>> = Mutex::new(None);
+
+/// `gh pr view --json number,state` output -> the number when the PR is open.
+pub fn open_pr(json: &str) -> Option<u32> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    (v["state"] == "OPEN").then(|| v["number"].as_u64()).flatten().map(|n| n as u32)
+}
+
+/// Look up each folder once. ponytail: one `gh` call per git folder, once per window run.
+fn fetch_prs(folders: Vec<String>) {
+    {
+        let mut m = PRS.lock().unwrap();
+        if m.is_some() { return; }
+        *m = Some(Default::default());
+    }
+    std::thread::spawn(move || {
+        use std::os::windows::process::CommandExt;
+        let run = |f: &str, exe: &str, a: &[&str]| std::process::Command::new(exe).args(a).current_dir(f).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).creation_flags(0x0800_0000).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+        for f in folders {
+            let n = run(&f, "git", &["branch", "--show-current"]).filter(|b| !b.is_empty() && b != "main" && b != "master")
+                .and_then(|b| run(&f, "gh", &["pr", "view", &b, "--json", "number,state"]))
+                .and_then(|j| open_pr(&j)).unwrap_or(0);
+            if n > 0 {
+                PRS.lock().unwrap().get_or_insert_with(Default::default).insert(f, n);
+                notify();
+            }
+        }
+    });
 }
 
 fn settings() -> Settings {
@@ -264,15 +452,38 @@ fn term_send(keys: &str) {
 
 /// When the window is not in front, flash its taskbar button until it is (a reply finished, or a
 /// question / permission waits), as the app's notification does.
-/// ponytail: taskbar flash, not a Windows toast - an unpackaged app needs its own AppUserModelID for those.
-fn attention() {
+/// Also a Windows notification: a tray-icon balloon, which Windows shows as a toast (no AppUserModelID
+/// needed); the icon is removed again after 10 s. Quiet hours / do not disturb are respected.
+/// ponytail: in shell mode our own tray host does not draw balloons, so there it is the flash only.
+fn attention(what: &str) {
     unsafe {
         let h = HWND(WIN.load(Relaxed) as *mut c_void);
         if !h.is_invalid() && GetForegroundWindow() != h {
             let fi = FLASHWINFO { cbSize: std::mem::size_of::<FLASHWINFO>() as u32, hwnd: h, dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG, uCount: 0, dwTimeout: 0 };
             let _ = FlashWindowEx(&fi);
+            if std::env::var_os("SHELLBITS_SNAPSHOT").is_none() {
+                balloon(h, what);
+            }
         }
     }
+}
+
+unsafe fn balloon(h: HWND, what: &str) {
+    use windows::Win32::UI::Shell::*;
+    let put = |dst: &mut [u16], t: &str| { let n = dst.len() - 1; for (d, c) in dst.iter_mut().zip(t.encode_utf16().take(n).chain([0])) { *d = c; } };
+    let mut nid = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: h, uID: 0xC1A, uFlags: NIF_ICON | NIF_TIP | NIF_INFO, dwInfoFlags: NIIF_INFO | NIIF_RESPECT_QUIET_TIME, ..Default::default() };
+    nid.hIcon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+    put(&mut nid.szTip, "Claude Code");
+    put(&mut nid.szInfoTitle, "Claude Code");
+    put(&mut nid.szInfo, what);
+    let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+    let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+    let hv = h.0 as isize;
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        let nid = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: HWND(hv as *mut c_void), uID: 0xC1A, ..Default::default() };
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+    });
 }
 
 fn term_runs() -> Vec<Vec<(String, u8)>> {
@@ -649,6 +860,7 @@ pub fn apply(v: &serde_json::Value, log: &mut Vec<Entry>, live: &mut Option<usiz
             // the model that wrote this reply (so a session opened from history shows its model too)
             if let Some(m) = v["message"]["model"].as_str().and_then(model_name) {
                 *MODEL_SHOWN.lock().unwrap() = m;
+                *MODEL_RAW.lock().unwrap() = v["message"]["model"].as_str().unwrap_or("").to_string();
             }
             let mut changed = false;
             for b in v["message"]["content"].as_array().into_iter().flatten() {
@@ -1108,30 +1320,8 @@ fn stop_proc() {
     BUSY.store(false, Relaxed);
 }
 
-fn ensure_proc() -> bool {
-    let mut g = PROC.lock().unwrap();
-    if let Some(p) = g.as_mut() {
-        if p.child.try_wait().ok().flatten().is_none() {
-            return true;
-        }
-    }
-    use std::os::windows::process::CommandExt;
-    let s = settings();
-    let mut args: Vec<String> = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-prompts", "host"]
-        .iter()
-        .map(|x| x.to_string())
-        .collect();
-    args.extend(["--permission-mode".into(), s.mode.clone(), "--effort".into(), s.effort.clone()]);
-    if !s.model.is_empty() {
-        args.extend(["--model".into(), s.model.clone()]);
-    }
-    // resume the session - unless its history has been deleted meanwhile: then start a new one
-    // (the CLI would just exit, and the message would vanish without a word)
-    match s.session.as_ref().filter(|id| session_file(id).is_some()) {
-        Some(id) => args.extend(["--resume".into(), id.clone()]),
-        None if s.session.is_some() => set_settings(|s| s.session = None),
-        None => {}
-    }
+/// A `claude` command with this window's rules applied to `args` and the environment.
+fn cli(args: &mut Vec<String>) -> std::process::Command {
     // Use the Claude plan when the tool is signed in to one: leave out the user settings file (on this
     // PC it redirects the tool to another provider with an API key) and any ANTHROPIC_* variables, so
     // the tool falls back to its own Claude sign-in. No key or token is read or copied by this window.
@@ -1156,6 +1346,39 @@ fn ensure_proc() -> bool {
     for k in inherited_session_vars(&names) {
         cmd.env_remove(k);
     }
+    cmd
+}
+
+fn ensure_proc() -> bool {
+    let mut g = PROC.lock().unwrap();
+    if let Some(p) = g.as_mut() {
+        if p.child.try_wait().ok().flatten().is_none() {
+            return true;
+        }
+    }
+    use std::os::windows::process::CommandExt;
+    let s = settings();
+    let mut args: Vec<String> = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-prompts", "host"]
+        .iter()
+        .map(|x| x.to_string())
+        .collect();
+    args.extend(["--permission-mode".into(), s.mode.clone(), "--effort".into(), s.effort.clone()]);
+    if !s.model.is_empty() {
+        args.extend(["--model".into(), s.model.clone()]);
+    }
+    // resume the session - unless its history has been deleted meanwhile: then start a new one
+    // (the CLI would just exit, and the message would vanish without a word)
+    match s.session.as_ref().filter(|id| session_file(id).is_some()) {
+        Some(id) => args.extend(["--resume".into(), id.clone()]),
+        None if s.session.is_some() => set_settings(|s| s.session = None),
+        None => {}
+    }
+    if REMOTE.load(Relaxed) {
+        // the session joins Remote Control (claude.ai/code, the mobile app) under its title
+        args.push("--remote-control".into());
+        args.push(SESSIONS.lock().unwrap().iter().find(|x| Some(&x.id) == s.session.as_ref()).map(|x| x.title.clone()).unwrap_or_else(|| "Rust UI".into()));
+    }
+    let mut cmd = cli(&mut args);
     let child = cmd
         .args(&args)
         .current_dir(&s.folder)
@@ -1176,12 +1399,13 @@ fn ensure_proc() -> bool {
                 let is_result = v["type"] == "result";
                 let changed = apply(&v, &mut LOG.lock().unwrap(), &mut LIVE.lock().unwrap(), false);
                 if v["type"] == "control_request" {
-                    attention(); // a question or permission waits for you
+                    attention("Claude is waiting for your answer."); // a question or permission waits for you
                 }
                 if is_result {
                     BUSY.store(false, Relaxed);
+                    REPORT_ASKED.lock().unwrap().clear(); // the context changed: read the report again
                     if QUEUE.lock().unwrap().is_empty() {
-                        attention();
+                        attention("Claude finished replying.");
                     }
                     // the next queued message (Ctrl+Enter) goes now
                     let next = { let mut q = QUEUE.lock().unwrap(); (!q.is_empty()).then(|| q.remove(0)) };
@@ -1406,6 +1630,7 @@ enum Act {
     Attach,
     Mic,
     Compact,
+    Remote,
     CopyMsg(usize),
     CopyCode(usize),
     ToBottom,
@@ -1979,7 +2204,18 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             } else {
                 18.0
             };
-            txt(&sessions[i].title, &g.side, rect(tx, y, SIDE - if dot.is_some() { 34.0 } else { 20.0 }, y + 32.0), &white);
+            let pr = PRS.lock().unwrap().as_ref().and_then(|m| m.get(&sessions[i].cwd).copied());
+            let mut right = SIDE - if dot.is_some() || status == "blocked" { 34.0 } else { 20.0 };
+            if let Some(n) = pr {
+                // the app's PR badge: a small pill with the number
+                let t = format!("#{n}");
+                let w = measure(g, &t) + 10.0;
+                let r = rect(right - w, y + 8.0, right, y + 24.0);
+                rt.FillRoundedRectangle(&rrect(r, 8.0), &b(0x2D3B2D)?);
+                txt(&t, &g.small, rect(r.left + 5.0, r.top - 3.0, r.right, r.bottom + 3.0), &b(0x7FC77F)?);
+                right = r.left - 6.0;
+            }
+            txt(&sessions[i].title, &g.side, rect(tx, y, right, y + 32.0), &white);
             if status == "blocked" {
                 warn_triangle(rt, SIDE - 22.0, y + 16.0, &soft)?;
             } else if let Some(c) = dot {
@@ -2002,7 +2238,8 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     let name = crate::launcher::display_name();
     let initial = name.chars().next().unwrap_or('?').to_uppercase().to_string();
     txt(&initial, &g.small, rect(23.0, ch - 41.0, 40.0, ch - 19.0), &white);
-    txt(&name, &g.side, rect(48.0, ch - 44.0, 220.0, ch - 16.0), &white);
+    let shown = match PLAN_LABEL.lock().unwrap().as_ref() { Some(p) => format!("{name} \u{00B7} {p}"), None => name.clone() };
+    txt(&shown, &g.side, rect(48.0, ch - 44.0, 220.0, ch - 16.0), &white);
     let gear = rect(222.0, ch - 46.0, 258.0, ch - 14.0);
     if ui.hover == Some(Act::Gear) {
         rt.FillRoundedRectangle(&rrect(gear, 4.0), &b(0x2A2A2A)?);
@@ -2192,16 +2429,33 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         hits.push((row(1), Act::Folder));
         lucide(rt, "monitor", icon(row(2)), 18.0, &soft);
         txt("Remote Control", &g.side, label(row(2)), &white);
-        // the switch is drawn off: this window has no Remote Control
+        // on: the helper is restarted with --remote-control, so claude.ai/code and the app can drive it
+        let on = REMOTE.load(Relaxed);
         let sw = rect(cw - 45.0, TOP + 112.0, cw - 17.0, TOP + 128.0);
-        rt.FillRoundedRectangle(&rrect(sw, 8.0), &b(0x4A4A4A)?);
-        rt.FillEllipse(&D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: sw.left + 8.0, Y: sw.top + 8.0 }, radiusX: 5.0, radiusY: 5.0 }, &white);
+        rt.FillRoundedRectangle(&rrect(sw, 8.0), &b(if on { C_BLUE } else { 0x4A4A4A })?);
+        rt.FillEllipse(&D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: if on { sw.right - 8.0 } else { sw.left + 8.0 }, Y: sw.top + 8.0 }, radiusX: 5.0, radiusY: 5.0 }, &white);
+        hits.push((row(2), Act::Remote));
 
         rt.FillRectangle(&rect(x + 16.0, TOP + 144.0, cw - 16.0, TOP + 145.0), &b(C_LINE)?);
         // Context: how full, tokens in use against the window, a bar, then what it is made of
         txt("Context", &g.small, rect(x + 17.0, TOP + 157.0, cw - 16.0, TOP + 179.0), &white);
-        let use_ = *CONTEXT_TOKENS.lock().unwrap();
-        let pct = *CONTEXT.lock().unwrap();
+        if let Some(id) = set.session.as_ref() {
+            if std::env::var_os("SHELLBITS_SNAPSHOT").is_none() {
+                if REPORT_ASKED.lock().unwrap().as_str() != id.as_str() {
+                    fetch_report(id, &set.folder);
+                }
+            }
+        }
+        let report = REPORT.lock().unwrap().clone().filter(|r| Some(&r.0) == set.session.as_ref());
+        let rows: Option<Vec<(u32, String, f64)>> = report.as_ref().map(|r| r.1.iter().map(|(n, t)| (report_colour(n), n.clone(), *t)).collect());
+        let use_ = report.as_ref().map(|r| (r.2, r.3)).or(*CONTEXT_TOKENS.lock().unwrap());
+        let pct = report.as_ref().map(|r| (r.2 / r.3 * 100.0) as f32).or(*CONTEXT.lock().unwrap());
+        // the CLI's own rows when its report is in, else this window's estimate
+        let rows: Vec<(u32, String, f64)> = match (rows, use_) {
+            (Some(r), _) => r,
+            (None, Some((used, window))) => { let (m, k) = context_parts(&set.folder); breakdown(used, window, m, k).into_iter().map(|(c, n, t)| (c, n.to_string(), t)).collect() }
+            _ => Vec::new(),
+        };
         txt(&pct.map(|p| format!("{p:.0}% used")).unwrap_or_else(|| "\u{2013}".into()), &g.small, rect(x + 17.0, TOP + 187.0, cw - 130.0, TOP + 209.0), &white);
         if let Some((used, window)) = use_ {
             let t = format!("{} / {}", tokens(used), tokens(window));
@@ -2211,10 +2465,10 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         rt.FillRoundedRectangle(&rrect(bar, 1.5), &b(0x3A3A3A)?);
         if let Some((used, window)) = use_ {
             // one segment per row, in the row's colour, like the app's bar
-            let (memory, skills) = context_parts(&set.folder);
+            let _ = used;
             let mut bx = bar.left;
-            for (colour, name, n) in breakdown(used, window, memory, skills) {
-                if name == "Free space" { break; }
+            for (colour, name, n) in rows.iter().map(|r| (r.0, r.1.as_str(), r.2)) {
+                if name == "Free space" || name == "Autocompact buffer" || name.contains("deferred") { continue; }
                 let w = (bar.right - bar.left) * (n / window) as f32;
                 if w > 0.0 {
                     rt.FillRectangle(&rect(bx, bar.top, (bx + w).min(bar.right), bar.bottom), &b(colour)?);
@@ -2226,10 +2480,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         }
         let mut py = TOP + 223.0;
         if let Some((used, window)) = use_ {
-            // ponytail: memory and skills are estimated from their text; tools / system prompt / MCP
-            // stay inside "Messages and system" until the CLI's own context report is read
-            let (memory, skills) = context_parts(&set.folder);
-            for (colour, name, n) in breakdown(used, window, memory, skills) {
+            for (colour, name, n) in rows.iter().map(|r| (r.0, r.1.as_str(), r.2)) {
                 rt.FillRoundedRectangle(&rrect(rect(x + 18.0, py + 7.0, x + 27.0, py + 16.0), 2.0), &b(colour)?);
                 txt(name, &g.small, rect(x + 41.0, py, cw - 130.0, py + 24.0), &soft);
                 let (t, share) = (tokens(n), format!("{:.1}%", n / window * 100.0));
@@ -2237,7 +2488,8 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                 txt(&share, &g.small, rect(cw - 16.0 - measure(g, &share) - 2.0, py, cw - 8.0, py + 24.0), &white);
                 py += 24.0;
             }
-            let left = until_compact(used, window);
+            // the CLI's report already keeps its buffer apart: what is left before compacting is its free space
+            let left = if report.is_some() { rows.iter().find(|r| r.1 == "Free space").map_or(0.0, |r| r.2) } else { until_compact(used, window) };
             txt(&format!("{} until auto-compact", tokens(left)), &g.small, rect(x + 17.0, py + 6.0, cw - 130.0, py + 30.0), &soft);
             let br = rect(cw - 124.0, py + 4.0, cw - 16.0, py + 30.0);
             rt.FillRoundedRectangle(&rrect(br, 6.0), &b(if hov(Act::Compact) { 0x3A3A3A } else { 0x2C2C2C })?);
@@ -2255,10 +2507,23 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             if c.as_ref().map(|x| &x.0) != Some(&set.folder) {
                 *c = Some((set.folder.clone(), folder_connectors(&set.folder)));
             }
-            let list = c.as_ref().map(|x| x.1.clone()).unwrap_or_default();
+            let mut list = c.as_ref().map(|x| x.1.clone()).unwrap_or_default();
             drop(c);
+            // live status from `claude mcp list` (also has claude.ai connectors when signed in)
+            if std::env::var_os("SHELLBITS_SNAPSHOT").is_none() {
+                fetch_mcp(&set.folder);
+            }
+            let live = MCP_LIVE.lock().unwrap().clone().filter(|x| x.0 == set.folder).map(|x| x.1);
+            if let Some(l) = live.as_ref().filter(|l| !l.is_empty()) {
+                list = l.clone();
+            }
+            let redo = live.as_ref().map_or(0, |l| to_reconnect(l));
             rt.FillRectangle(&rect(x + 16.0, py, cw - 16.0, py + 1.0), &b(C_LINE)?);
             txt("Connectors", &g.small, rect(x + 17.0, py + 12.0, cw - 16.0, py + 34.0), &white);
+            if redo > 0 {
+                let t = format!("{redo} to reconnect \u{203A}");
+                txt(&t, &g.small, rect(cw - 16.0 - measure(g, &t) - 2.0, py + 12.0, cw - 8.0, py + 34.0), &soft);
+            }
             py += 40.0;
             if list.is_empty() {
                 txt("None set up for this folder", &g.small, rect(x + 17.0, py, cw - 16.0, py + 24.0), &soft);
@@ -3030,6 +3295,10 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             return LRESULT(0);
         }
     }
+    if msg == WM_KEYDOWN && wp.0 == 'N' as usize && GetKeyState(VK_CONTROL.0 as i32) < 0 && GetKeyState(VK_SHIFT.0 as i32) < 0 {
+        new_window();
+        return LRESULT(0);
+    }
     if (msg == WM_PASTE || (msg == WM_KEYDOWN && wp.0 == 'V' as usize && GetKeyState(VK_CONTROL.0 as i32) < 0)) && paste_picture(hwnd) {
         return LRESULT(0);
     }
@@ -3089,10 +3358,20 @@ unsafe fn submit(edit: HWND) {
 }
 
 /// The account row's settings menu: what the real app offers there that this window can do.
+/// Another Claude window: its own process (own session, own helper), like the app's File > New window.
+pub fn new_window() {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Ok(c) = std::process::Command::new(exe).args(["--apps", "97", "--new"]).spawn() {
+            unsafe { let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(c.id()); }
+        }
+    }
+}
+
 unsafe fn gear_menu(hwnd: HWND) {
     let creds = std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join(".claude").join(".credentials.json");
     let signed_in = plan_signed_in(&std::fs::read_to_string(&creds).unwrap_or_default());
-    let items: [(&str, &str); 7] = [
+    let items: [(&str, &str); 8] = [
+        ("New window\tCtrl+Shift+N", "new"),
         ("Settings", "settings"),
         (if signed_in { "Signed in to your Claude plan" } else { "Sign in with your Claude plan..." }, "login"),
         ("Open Claude Code settings file", "file"),
@@ -3109,6 +3388,7 @@ unsafe fn gear_menu(hwnd: HWND) {
         MessageBoxW(Some(hwnd), &windows::core::HSTRING::from(text), &windows::core::HSTRING::from(title), MB_OK | MB_ICONINFORMATION);
     };
     match pick.as_str() {
+        "new" => new_window(),
         "settings" => {
             // a docked Settings pane, like the app's settings page
             UI.with(|u| u.borrow_mut().pane = Some(Pane::Settings));
@@ -3228,6 +3508,14 @@ unsafe fn click(hwnd: HWND, act: Act) {
             SendInput(&[k(VK_LWIN, false), k(VK_H, false), k(VK_H, true), k(VK_LWIN, true)], size_of::<INPUT>() as i32);
         }
         Act::Compact => send("/compact".into()),
+        Act::Remote => {
+            // takes effect on the helper's next start: stop it now when idle (the session resumes by id)
+            REMOTE.fetch_xor(true, Relaxed);
+            if !BUSY.load(Relaxed) {
+                stop_proc();
+            }
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
         Act::SettingsAct(k) => {
             let open = |what: &str, args: &str| {
                 windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &windows::core::HSTRING::from(what), &windows::core::HSTRING::from(args), PCWSTR::null(), SW_SHOWNORMAL);
@@ -3460,6 +3748,15 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             TERM_PROC.store(SetWindowLongPtrW(t, GWLP_WNDPROC, term_proc as *const () as usize as isize), Relaxed);
             TEDIT.store(t.0 as isize, Relaxed);
             SetTimer(Some(hwnd), T_ANIM, 380, None);
+            fetch_plan();
+            // PR badges: the folders of listed sessions that are git checkouts
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                let mut f: Vec<String> = SESSIONS.lock().unwrap().iter().map(|s| s.cwd.clone()).filter(|c| std::path::Path::new(c).join(".git").exists()).collect();
+                f.sort();
+                f.dedup();
+                fetch_prs(f);
+            });
             std::thread::spawn(|| {
                 *SESSIONS.lock().unwrap() = scan_sessions();
                 notify();
@@ -3682,6 +3979,14 @@ pub unsafe fn snapshot(path: &str) -> windows::core::Result<()> {
             s.session = Some(first.id.clone());
         });
         UI.with(|u| u.borrow_mut().selected = Some(pick));
+        // SHELLBITS_CONTEXT_REPORT=1: wait for the CLI's own context report (a local command, no model call)
+        if std::env::var_os("SHELLBITS_CONTEXT_REPORT").is_some() {
+            fetch_report(&first.id, &first.cwd);
+            for _ in 0..150 {
+                if REPORT.lock().unwrap().is_some() { break; }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
         // SHELLBITS_PANE=files|diff: show that docked pane in the snapshot
         // SHELLBITS_TODOS="text|status;...": a task list to show in the snapshot
         if let Ok(t) = std::env::var("SHELLBITS_TODOS") {
@@ -3882,6 +4187,39 @@ mod tests {
         assert_eq!(super::single_step("Read", r"Read  C:\x\b2cb20eie.output"), Some(("Read", "b2cb20eie.output".to_string())));
         assert_eq!(super::single_step("Edit", "Edit  src/main.rs"), Some(("Edited", "main.rs".to_string())));
         assert_eq!(super::single_step("Bash", "Bash  ls"), None);
+    }
+
+    #[test]
+    fn reads_context_report() {
+        let md = "## Context Usage\n\n**Model:** x  \n**Tokens:** 159.7k / 200k (80%)\n\n### Estimated usage by category\n\n| Category | Tokens | Percentage |\n|----------|--------|------------|\n| System prompt | 10.6k | 5.3% |\n| Memory files | 382 | 0.2% |\n| Free space | 7.3k | 3.7% |\n\n### Skills\n\n| Skill | Source | Tokens |\n|---|---|---|\n| a | User | < 20 |\n";
+        let (rows, used, window) = super::context_report(md).unwrap();
+        assert_eq!((used, window), (159_700.0, 200_000.0));
+        assert_eq!(rows, vec![("System prompt".to_string(), 10_600.0), ("Memory files".to_string(), 382.0), ("Free space".to_string(), 7_300.0)]);
+        assert_eq!(super::parse_tokens("< 20"), Some(20.0));
+        assert_eq!(super::parse_tokens("1.2M"), Some(1_200_000.0));
+        assert!(super::context_report("nothing").is_none());
+    }
+
+    #[test]
+    fn plan_word() {
+        assert_eq!(super::plan_label(r#"{"loggedIn":false,"authMethod":"none"}"#), None);
+        assert_eq!(super::plan_label(r#"{"loggedIn":true,"subscriptionType":"max"}"#), Some("Max".into()));
+        assert_eq!(super::plan_label(r#"{"loggedIn":true}"#), Some("Signed in".into()));
+    }
+
+    #[test]
+    fn reads_mcp_list() {
+        let l = super::mcp_status("Checking MCP server health...\n\ngithub: npx gh - \u{2713} Connected\nclaude.ai Gmail: https://x - ! Needs authentication\nbad: foo - \u{2717} Failed to connect\n");
+        assert_eq!(l.len(), 3);
+        assert_eq!(l[1], ("claude.ai Gmail".to_string(), "Needs sign-in".to_string()));
+        assert_eq!(super::to_reconnect(&l), 2);
+    }
+
+    #[test]
+    fn pr_badge_only_when_open() {
+        assert_eq!(super::open_pr(r#"{"number":12,"state":"OPEN"}"#), Some(12));
+        assert_eq!(super::open_pr(r#"{"number":12,"state":"MERGED"}"#), None);
+        assert_eq!(super::open_pr("not json"), None);
     }
 
     #[test]

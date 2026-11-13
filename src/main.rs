@@ -160,7 +160,20 @@ unsafe extern "system" fn apps_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         // nothing open any more: leave, so closed apps cost no memory
         WM_TIMER => {
-            if !APP_CLASSES.iter().any(|c| FindWindowW(*c, None).is_ok()) {
+            // only this process's own app windows count (a New window process has its own)
+            unsafe extern "system" fn mine(h: HWND, found: LPARAM) -> windows::core::BOOL {
+                let mut buf = [0u16; 64];
+                let n = GetClassNameW(h, &mut buf) as usize;
+                let c = String::from_utf16_lossy(&buf[..n]);
+                if APP_CLASSES.iter().any(|k| k.to_string().ok().as_deref() == Some(c.as_str())) {
+                    *(found.0 as *mut bool) = true;
+                    return false.into();
+                }
+                true.into()
+            }
+            let mut found = false;
+            let _ = EnumThreadWindows(windows::Win32::System::Threading::GetCurrentThreadId(), Some(mine), LPARAM(&mut found as *mut bool as isize));
+            if !found {
                 PostQuitMessage(0);
             }
             LRESULT(0)
@@ -173,7 +186,10 @@ unsafe extern "system" fn apps_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 // ponytail: two requests in the same instant can start two of these (each then owns its own windows);
 // add a named mutex if that is ever seen
 unsafe fn apps_host(first: Option<i32>) -> windows::core::Result<()> {
-    if let (Ok(h), Some(id)) = (FindWindowW(w!("shellbits_apps"), None), first) {
+    // --new: an extra window in its own process (Claude's New window); it does not take over the host role
+    let new = std::env::args().any(|a| a == "--new");
+    let class = if new { w!("shellbits_apps_extra") } else { w!("shellbits_apps") };
+    if let (false, Ok(h), Some(id)) = (new, FindWindowW(w!("shellbits_apps"), None), first) {
         let _ = PostMessageW(Some(h), WM_HOTKEY, WPARAM(id as usize), LPARAM(0));
         return Ok(());
     }
@@ -181,8 +197,8 @@ unsafe fn apps_host(first: Option<i32>) -> windows::core::Result<()> {
     let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     BufferedPaintInit()?;
     let inst: HINSTANCE = GetModuleHandleW(None)?.into();
-    RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(apps_proc), hInstance: inst, lpszClassName: w!("shellbits_apps"), ..Default::default() });
-    let h = CreateWindowExW(WS_EX_TOOLWINDOW, w!("shellbits_apps"), w!(""), WS_POPUP, 0, 0, 0, 0, None, None, Some(inst), None)?;
+    RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(apps_proc), hInstance: inst, lpszClassName: class, ..Default::default() });
+    let h = CreateWindowExW(WS_EX_TOOLWINDOW, class, w!(""), WS_POPUP, 0, 0, 0, 0, None, None, Some(inst), None)?;
     if let Some(id) = first {
         let _ = PostMessageW(Some(h), WM_HOTKEY, WPARAM(id as usize), LPARAM(0));
     }
