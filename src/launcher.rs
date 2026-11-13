@@ -1040,7 +1040,16 @@ unsafe fn entry_menu(hwnd: HWND, i: usize, at_button: bool) {
         }),
         4 => {
             hide(hwnd);
-            ShellExecuteW(None, w!("open"), w!("explorer.exe"), &HSTRING::from(format!("/select,\"{target}\"")), PCWSTR::null(), SW_SHOWNORMAL);
+            // the folder it lives in, in the Rust File Explorer (no Explorer in shell mode)
+            match std::path::Path::new(&target).parent().filter(|p| !p.as_os_str().is_empty() && p.exists()) {
+                Some(dir) => {
+                    crate::files::request(&dir.to_string_lossy());
+                    if let Ok(f) = FindWindowW(w!("shellbits_flyout"), None) {
+                        let _ = PostMessageW(Some(f), WM_HOTKEY, WPARAM(crate::FILES_ID as usize), LPARAM(0));
+                    }
+                }
+                None => { ShellExecuteW(None, w!("open"), w!("explorer.exe"), &HSTRING::from(format!("/select,\"{target}\"")), PCWSTR::null(), SW_SHOWNORMAL); }
+            }
         }
         _ => {}
     }

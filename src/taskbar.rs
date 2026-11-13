@@ -96,6 +96,7 @@ struct State {
     active: Option<String>,
     hover: Option<Hit>,
     pins: Option<Vec<(String, String)>>, // (key, launch target), read once from the pins file
+    flashing: Vec<isize>,                // windows asking for attention (FlashWindow): their button turns orange
     gfx: Option<(ID2D1DCRenderTarget, IDWriteTextFormat, IDWriteTextFormat, IDWriteTextFormat, IDWriteTextFormat)>,
 }
 
@@ -485,6 +486,12 @@ unsafe fn draw(st: &mut State, mem: HDC, rc: &RECT, dpi: f32) -> windows::core::
         let l = ax + i as f32 * APP_W;
         let active = st.active.as_deref() == Some(a.key.as_str());
         let hover = st.hover == Some(Hit::App(i));
+        let flashing = a.windows.iter().any(|h| st.flashing.contains(&(h.0 as isize)));
+        if flashing && !active {
+            // an app asking for attention: Windows' orange button
+            let r = rect(l + 2.0, 4.0, l + APP_W - 2.0, 44.0);
+            rt.FillRoundedRectangle(&rrect(r, 4.0), &brush(rgb(0x8A4A12))?);
+        }
         if active || hover {
             let r = rect(l + 2.0, 4.0, l + APP_W - 2.0, 44.0);
             rt.FillRoundedRectangle(&rrect(r, 4.0), &brush(if hover && !active { C_HOVER } else { C_ACTIVE })?);
@@ -654,6 +661,22 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_CREATE => {
             ST.with(|s| refresh(&mut s.borrow_mut()));
             SetTimer(Some(hwnd), T_TICK, 1000, None);
+            // Windows tells the shell when a window flashes for attention (what makes Explorer's button orange)
+            let _ = RegisterShellHookWindow(hwnd);
+        }
+        m if m == shell_hook_msg() && m != 0 => {
+            let win = lp.0;
+            ST.with(|s| {
+                if let Ok(mut st) = s.try_borrow_mut() {
+                    match wp.0 as u32 {
+                        0x8006 => { if !st.flashing.contains(&win) { st.flashing.push(win); } } // HSHELL_FLASH
+                        4 | 0x8004 => st.flashing.retain(|w| *w != win), // activated: it got the attention it asked for
+                        _ => {}
+                    }
+                }
+            });
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            return LRESULT(0);
         }
         m if m == WM_APP + 90 => {
             // Win+1..9 from the keyboard hook: the app in that place on the bar
@@ -765,7 +788,27 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 crate::tray::click(i, 1, pt.x, pt.y);
                 return LRESULT(0);
             }
-            if let Some(Hit::App(i)) = ST.with(|s| hit_test(&s.borrow(), w, x, y)) {
+            let on = ST.with(|s| hit_test(&s.borrow(), w, x, y));
+            if on.is_none() {
+                // an empty part of the bar: Windows' own short menu
+                if let Ok(m) = CreatePopupMenu() {
+                    let _ = AppendMenuW(m, MF_STRING, 1, w!("Task Manager"));
+                    let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+                    let _ = AppendMenuW(m, MF_STRING, 2, w!("Taskbar settings"));
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    crate::flyout::force_foreground(hwnd);
+                    let pick = TrackPopupMenu(m, TPM_RETURNCMD | TPM_BOTTOMALIGN, pt.x, pt.y, None, hwnd, None).0;
+                    let _ = DestroyMenu(m);
+                    match pick {
+                        1 => { crate::launcher::open_rust("taskmgr"); }
+                        2 => { crate::launcher::open_rust("ms-settings:taskbar"); }
+                        _ => {}
+                    }
+                }
+                return LRESULT(0);
+            }
+            if let Some(Hit::App(i)) = on {
                 let (wins, launch, key, pinned) = ST.with(|s| {
                     let st = s.borrow();
                     st.apps.get(i).map(|a| (a.windows.clone(), a.icon.clone(), a.key.clone(), st.pins.iter().flatten().any(|p| p.0 == a.key))).unwrap_or_default()
@@ -902,6 +945,12 @@ unsafe fn tray_screen_rect(hwnd: HWND, t: Tray) -> RECT {
 /// Shell mode: keep maximized windows off the taskbar (Explorer does this as an app bar).
 /// The screen changed (another monitor, resolution, orientation or scale): put the bar along the
 /// bottom of the main screen at its scale's height, reserve its space again, reload its icons.
+/// The message Windows sends shell hook windows (RegisterShellHookWindow).
+fn shell_hook_msg() -> u32 {
+    static M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *M.get_or_init(|| unsafe { RegisterWindowMessageW(w!("SHELLHOOK")) })
+}
+
 pub unsafe fn relayout() {
     let h = HWND(TASKBAR.load(Relaxed) as *mut c_void);
     if h.is_invalid() {
