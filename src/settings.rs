@@ -4112,7 +4112,10 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             let l = dw.CreateTextLayout(&utf16(page.parent), &title, 600.0, 48.0)?;
             let mut m = DWRITE_TEXT_METRICS::default();
             l.GetMetrics(&mut m)?;
-            txt(page.parent, &title, rect(CARD_X, 49.0, cw - 40.0, 97.0), &dim);
+            // the parent's name goes back to it, as in Windows (lighter under the mouse)
+            let pr = rect(CARD_X, 55.0, CARD_X + m.width, 93.0);
+            txt(page.parent, &title, rect(CARD_X, 49.0, cw - 40.0, 97.0), if hover == Some(Hit::Back) { &white } else { &dim });
+            hits.push((pr, Hit::Back));
             ico(0xE76C, &icons, rect(CARD_X + m.width + 6.0, 53.0, CARD_X + m.width + 34.0, 97.0), &dim);
             txt(page.name, &title, rect(CARD_X + m.width + 40.0, 49.0, cw - 40.0, 97.0), &white);
         }
@@ -4987,7 +4990,9 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), w!("ms-settings-connectabledevices:devicediscovery"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
                 }
                 Some(Hit::Rename) => {
-                    windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), w!("ms-settings:about"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+                    // renaming the PC needs an administrator: Windows' own small rename dialog asks for that
+                    // (and for the restart), rather than all of Windows' Settings app
+                    windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), w!("SystemPropertiesComputerName.exe"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
                 }
                 Some(Hit::Row(i)) => {
                     let (page, kind, on) = UI.with(|u| {
