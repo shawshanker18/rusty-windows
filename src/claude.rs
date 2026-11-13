@@ -172,6 +172,10 @@ fn idle_limit() -> u64 {
 static TODOS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 /// Messages typed with Ctrl+Enter while a reply was being written: sent, in order, once it ends.
 static QUEUE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// What this window's turns in the open session would cost at API rates (the CLI reports it per turn).
+static COST: Mutex<f64> = Mutex::new(0.0);
+/// A session list read in the background, waiting to be shown.
+static SCANNED: Mutex<Option<Vec<SessionInfo>>> = Mutex::new(None);
 /// Unsent text per session, kept while you look at other sessions.
 static DRAFTS: Mutex<std::collections::BTreeMap<String, String>> = Mutex::new(std::collections::BTreeMap::new());
 
@@ -493,6 +497,11 @@ fn term_runs() -> Vec<Vec<(String, u8)>> {
 }
 
 unsafe extern "system" fn term_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // Up / Down in an empty box: the console's own command history
+    if msg == WM_KEYDOWN && (wp.0 == VK_UP.0 as usize || wp.0 == VK_DOWN.0 as usize) && GetWindowTextLengthW(hwnd) == 0 {
+        term_send(if wp.0 == VK_UP.0 as usize { "\x1b[A" } else { "\x1b[B" });
+        return LRESULT(0);
+    }
     if msg == WM_KEYDOWN && wp.0 == VK_RETURN.0 as usize {
         let cmd = edit_text(hwnd);
         let _ = SetWindowTextW(hwnd, w!(""));
@@ -1026,6 +1035,9 @@ pub fn apply(v: &serde_json::Value, log: &mut Vec<Entry>, live: &mut Option<usiz
             }
             if v["is_error"] == true {
                 log.push(Entry::new(Kind::Info, v["result"].as_str().unwrap_or("Something went wrong.")));
+            }
+            if let Some(c) = v["total_cost_usd"].as_f64() {
+                *COST.lock().unwrap() += c;
             }
             true
         }
@@ -1660,6 +1672,7 @@ fn pick_option(i: usize, k: usize) {
 }
 
 fn interrupt() {
+    LOG.lock().unwrap().push(Entry::new(Kind::Info, "Interrupted. Tell Claude what to do instead."));
     write_line(serde_json::json!({ "type": "control_request", "request_id": format!("stop-{}", std::process::id()), "request": { "subtype": "interrupt" } }));
 }
 
@@ -2652,6 +2665,11 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             txt(label, &g.small, rect(br.left + (br.right - br.left - measure(g, label)) / 2.0, br.top, br.right, br.bottom), &white);
             hits.push((br, Act::Compact));
             py += 34.0;
+            let cost = *COST.lock().unwrap();
+            if cost > 0.0 {
+                txt(&format!("This window's turns: ${cost:.2} at API rates"), &g.small, rect(x + 17.0, py, cw - 16.0, py + 22.0), &soft);
+                py += 24.0;
+            }
         }
         py += 14.0;
 
@@ -3592,11 +3610,45 @@ pub fn new_window() {
     }
 }
 
+/// The open conversation as Markdown: your messages, Claude's replies, and the steps as quotes.
+pub fn conversation_markdown(log: &[Entry]) -> String {
+    let mut out = String::new();
+    for e in log {
+        match e.kind {
+            Kind::User if !e.text.is_empty() => out.push_str(&format!("## You\n\n{}\n\n", e.text.trim())),
+            Kind::Assistant if !e.text.is_empty() => out.push_str(&format!("## Claude\n\n{}\n\n", e.text.trim())),
+            Kind::Tool => out.push_str(&format!("> {}\n\n", e.text.lines().next().unwrap_or(""))),
+            Kind::Info => out.push_str(&format!("*{}*\n\n", e.text.trim())),
+            _ => {}
+        }
+    }
+    out
+}
+
+unsafe fn export_markdown(hwnd: HWND) {
+    use windows::Win32::System::Com::*;
+    use windows::Win32::UI::Shell::*;
+    let Ok(d) = CoCreateInstance::<_, IFileSaveDialog>(&FileSaveDialog, None, CLSCTX_ALL) else { return };
+    let title = UI.with(|u| u.borrow().selected).and_then(|i| SESSIONS.lock().unwrap().get(i).map(|s| s.title.clone())).unwrap_or_else(|| "Conversation".into());
+    let safe: String = title.chars().map(|c| if r#"\/:*?"<>|"#.contains(c) { '_' } else { c }).collect();
+    let _ = d.SetFileName(&windows::core::HSTRING::from(format!("{safe}.md")));
+    let spec = [windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC { pszName: w!("Markdown"), pszSpec: w!("*.md") }];
+    let _ = d.SetFileTypes(&spec);
+    let _ = d.SetDefaultExtension(w!("md"));
+    if d.Show(Some(hwnd)).is_err() { return; }
+    let Ok(p) = d.GetResult().and_then(|i| i.GetDisplayName(SIGDN_FILESYSPATH)) else { return };
+    let path = p.to_string().unwrap_or_default();
+    CoTaskMemFree(Some(p.0 as *const c_void));
+    let text = conversation_markdown(&LOG.lock().unwrap());
+    let _ = std::fs::write(path, text);
+}
+
 unsafe fn gear_menu(hwnd: HWND) {
     let creds = std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join(".claude").join(".credentials.json");
     let signed_in = plan_signed_in(&std::fs::read_to_string(&creds).unwrap_or_default());
-    let items: [(&str, &str); 8] = [
+    let items: [(&str, &str); 9] = [
         ("New window\tCtrl+Shift+N", "new"),
+        ("Export conversation to Markdown...", "export"),
         ("Settings", "settings"),
         (if signed_in { "Signed in to your Claude plan" } else { "Sign in with your Claude plan..." }, "login"),
         ("Open Claude Code settings file", "file"),
@@ -3614,6 +3666,7 @@ unsafe fn gear_menu(hwnd: HWND) {
     };
     match pick.as_str() {
         "new" => new_window(),
+        "export" => export_markdown(hwnd),
         "settings" => {
             // a docked Settings pane, like the app's settings page
             UI.with(|u| u.borrow_mut().pane = Some(Pane::Settings));
@@ -3666,6 +3719,7 @@ unsafe fn pick(hwnd: HWND, folder: bool) -> Option<String> {
 
 fn new_session(folder: Option<String>) {
     stop_proc();
+    *COST.lock().unwrap() = 0.0;
     LOG.lock().unwrap().clear();
     *LIVE.lock().unwrap() = None;
     *CONTEXT.lock().unwrap() = None;
@@ -3710,6 +3764,7 @@ unsafe fn click(hwnd: HWND, act: Act) {
                 DRAFTS.lock().unwrap().insert(old, edit_text(e));
             }
             let draft = DRAFTS.lock().unwrap().remove(&info.id).unwrap_or_default();
+            *COST.lock().unwrap() = 0.0;
             let _ = SetWindowTextW(e, &windows::core::HSTRING::from(draft));
             stop_proc();
             *LOG.lock().unwrap() = load_history(&info);
@@ -3995,6 +4050,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             SendMessageW(e, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
             EDIT_PROC.store(SetWindowLongPtrW(e, GWLP_WNDPROC, edit_proc as *const () as usize as isize), Relaxed);
             EDIT.store(e.0 as isize, Relaxed);
+            windows::Win32::UI::Shell::DragAcceptFiles(hwnd, true); // files dropped on the window are attached
             let t = CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), w!(""), WS_CHILD | WINDOW_STYLE(ES_AUTOHSCROLL as u32), 0, 0, 10, 10, Some(hwnd), None, inst, None).unwrap_or_default();
             let mono = CreateFontW(-(13.0 * s) as i32, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Cascadia Mono"));
             SendMessageW(t, WM_SETFONT, Some(WPARAM(mono.0 as usize)), Some(LPARAM(1)));
@@ -4060,7 +4116,41 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             place_edit(hwnd);
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
+        WM_DROPFILES => {
+            // each dropped file becomes an @mention in the message box (pictures are sent as images)
+            use windows::Win32::UI::Shell::*;
+            let drop = HDROP(wp.0 as *mut c_void);
+            let n = DragQueryFileW(drop, u32::MAX, None);
+            let mut add = String::new();
+            for i in 0..n {
+                let mut buf = [0u16; 1024];
+                let len = DragQueryFileW(drop, i, Some(&mut buf)) as usize;
+                let p = String::from_utf16_lossy(&buf[..len]);
+                add.push_str(&if p.contains(' ') { format!("@\"{p}\" ") } else { format!("@{p} ") });
+            }
+            DragFinish(drop);
+            let e = HWND(EDIT.load(Relaxed) as *mut c_void);
+            let w: Vec<u16> = add.encode_utf16().chain([0]).collect();
+            SendMessageW(e, EM_REPLACESEL, Some(WPARAM(1)), Some(LPARAM(w.as_ptr() as isize)));
+            let _ = SetFocus(Some(e));
+            return LRESULT(0);
+        }
         WM_TIMER if wp.0 == T_ANIM => {
+            // the session list follows new sessions made elsewhere (the app, the CLI) every 30 s
+            static LAST_SCAN: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+            let due = LAST_SCAN.lock().unwrap().is_none_or(|t| t.elapsed().as_secs() >= 30);
+            if due {
+                *LAST_SCAN.lock().unwrap() = Some(std::time::Instant::now());
+                std::thread::spawn(|| { let list = scan_sessions(); *SCANNED.lock().unwrap() = Some(list); });
+            }
+            // a fresh list replaces the old one here, on the window's thread, keeping the open session selected
+            if let Some(list) = SCANNED.lock().unwrap().take() {
+                let open = settings().session;
+                let sel = open.as_ref().and_then(|id| list.iter().position(|x| &x.id == id));
+                *SESSIONS.lock().unwrap() = list;
+                UI.with(|u| { if let Ok(mut u) = u.try_borrow_mut() { if sel.is_some() { u.selected = sel; } } });
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
             let busy = BUSY.load(Relaxed);
             if busy {
                 UI.with(|u| u.borrow_mut().anim += 1);
@@ -4502,6 +4592,12 @@ mod tests {
         assert_eq!(super::next_mode("acceptEdits"), "plan");
         assert_eq!(super::next_mode("plan"), "default");
         assert_eq!(super::next_mode("bypassPermissions"), "default");
+    }
+
+    #[test]
+    fn markdown_export() {
+        let log = vec![super::Entry::new(super::Kind::User, "hi"), super::Entry::new(super::Kind::Assistant, "hello"), super::Entry::new(super::Kind::Tool, "Bash  ls\n- x")];
+        assert_eq!(super::conversation_markdown(&log), "## You\n\nhi\n\n## Claude\n\nhello\n\n> Bash  ls\n\n");
     }
 
     #[test]
