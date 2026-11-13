@@ -269,7 +269,21 @@ impl Drop for Console {
     }
 }
 
-/// Start cmd.exe in `dir` on a pseudo console of `cols` x `rows`; `changed` runs on new output.
+fn shell_file() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("shellbits").join("terminal-shell.txt")
+}
+
+/// The shell new consoles start: Command Prompt unless PowerShell was chosen (terminal-shell.txt).
+pub fn uses_powershell() -> bool {
+    std::fs::read_to_string(shell_file()).map(|s| s.trim() == "powershell").unwrap_or(false)
+}
+
+pub fn set_powershell(on: bool) {
+    let _ = std::fs::create_dir_all(shell_file().parent().unwrap());
+    let _ = std::fs::write(shell_file(), if on { "powershell" } else { "cmd" });
+}
+
+/// Start cmd.exe (or PowerShell, see `uses_powershell`) in `dir` on a pseudo console of `cols` x `rows`; `changed` runs on new output.
 pub fn start(dir: &str, cols: usize, rows: usize, changed: fn()) -> Result<Console> {
     unsafe {
         let (mut in_r, mut in_w, mut out_r, mut out_w) = (HANDLE::default(), HANDLE::default(), HANDLE::default(), HANDLE::default());
@@ -286,7 +300,7 @@ pub fn start(dir: &str, cols: usize, rows: usize, changed: fn()) -> Result<Conso
         UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize, Some(pc.0 as *const _), std::mem::size_of::<HPCON>(), None, None)?;
         let si = STARTUPINFOEXW { StartupInfo: STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOEXW>() as u32, dwFlags: STARTF_USESTDHANDLES, ..Default::default() } /* no inherited std handles: everything goes through the pseudo console */, lpAttributeList: list };
         let mut pi = PROCESS_INFORMATION::default();
-        let mut cmd: Vec<u16> = "cmd.exe\0".encode_utf16().collect();
+        let mut cmd: Vec<u16> = if uses_powershell() { "powershell.exe -NoLogo\0" } else { "cmd.exe\0" }.encode_utf16().collect();
         CreateProcessW(None, Some(PWSTR(cmd.as_mut_ptr())), None, None, false, EXTENDED_STARTUPINFO_PRESENT, None, &HSTRING::from(dir), &si.StartupInfo, &mut pi)?;
         DeleteProcThreadAttributeList(list);
         let _ = CloseHandle(pi.hThread);

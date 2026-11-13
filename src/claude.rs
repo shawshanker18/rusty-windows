@@ -441,6 +441,29 @@ static TERM_SIZE: Mutex<(usize, usize)> = Mutex::new((62, 30));
 /// Preview pane: local servers that are listening, as (port, program).
 static SERVERS: Mutex<Vec<(u16, String)>> = Mutex::new(Vec::new());
 
+/// The git branch `dir` (or a folder above it) is on; a worktree's `.git` file is followed.
+pub fn git_branch(dir: &str) -> Option<String> {
+    let mut d = std::path::Path::new(dir);
+    loop {
+        let g = d.join(".git");
+        let gitdir = if g.is_dir() {
+            g
+        } else if let Ok(t) = std::fs::read_to_string(&g) {
+            let p = std::path::PathBuf::from(t.trim().strip_prefix("gitdir:")?.trim());
+            if p.is_absolute() { p } else { d.join(p) }
+        } else {
+            d = d.parent()?;
+            continue;
+        };
+        let head = std::fs::read_to_string(gitdir.join("HEAD")).ok()?;
+        let head = head.trim();
+        return Some(match head.strip_prefix("ref: refs/heads/") {
+            Some(b) => b.to_string(),
+            None => head.chars().take(7).collect(), // detached: the commit
+        });
+    }
+}
+
 /// Send keys to the console, starting it first if it is not running.
 fn term_send(keys: &str) {
     let mut c = CONSOLE.lock().unwrap();
@@ -2559,6 +2582,14 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                     }
                     rt.DrawTextLayout(windows_numerics::Vector2 { X: x + 14.0, Y: y }, &l, &b(0xD8D8D8)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
                 }
+                // the console's cursor, as a thin bar where the next character goes
+                if let Some((cy, cx)) = CONSOLE.lock().unwrap().as_ref().map(|c| c.screen.lock().unwrap().cursor()) {
+                    let y = top + cy as f32 * 18.0 - ui.pane_scroll;
+                    if y >= top && y + 18.0 <= top + view {
+                        let cxp = x + 14.0 + cx as f32 * 7.9;
+                        rt.FillRectangle(&rect(cxp, y + 2.0, cxp + 2.0, y + 16.0), &b(0xD8D8D8)?);
+                    }
+                }
                 let boxr = rect(x + 10.0, bot - 38.0, cw - 10.0, bot - 4.0);
                 rt.FillRoundedRectangle(&rrect(boxr, 8.0), &b(0x1A1A1A)?);
                 rt.DrawRoundedRectangle(&rrect(boxr, 8.0), &b(C_SEL)?, 1.0, None);
@@ -2619,6 +2650,10 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         lucide(rt, "folder", icon(row(1)), 18.0, &soft);
         // a session in the app's own scratch area has no folder of its own yet
         let folder = if set.folder.contains("scratch-workspaces") { "Choose folder\u{2026}".to_string() } else { set.folder.rsplit(['\\', '/']).find(|p| !p.is_empty()).unwrap_or(&set.folder).to_string() };
+        let folder = match git_branch(&set.folder) {
+            Some(br) => format!("{folder}  \u{2387} {br}"),
+            None => folder,
+        };
         txt(&folder, &g.side, label(row(1)), &white);
         hits.push((row(1), Act::Folder));
         lucide(rt, "monitor", icon(row(2)), 18.0, &soft);
@@ -3228,11 +3263,15 @@ pub fn grouped(sessions: &[SessionInfo], pins: &[String], filter: &str) -> Vec<(
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     let mut pinned = Vec::new();
     let hidden = archived();
+    let mut arch = Vec::new();
     for (i, s) in sessions.iter().enumerate() {
         if !f.is_empty() && !s.title.to_lowercase().contains(&f) {
             continue;
         }
         if hidden.contains(&s.id) {
+            if SHOW_ARCHIVED.load(Relaxed) {
+                arch.push(i);
+            }
             continue;
         }
         if pins.contains(&s.id) {
@@ -3259,6 +3298,9 @@ pub fn grouped(sessions: &[SessionInfo], pins: &[String], filter: &str) -> Vec<(
     }
     if !pinned.is_empty() {
         groups.insert(0, ("Pinned".into(), pinned));
+    }
+    if !arch.is_empty() {
+        groups.push(("Archived".into(), arch));
     }
     groups
 }
@@ -3299,9 +3341,15 @@ fn archived_file() -> std::path::PathBuf {
 fn archived() -> Vec<String> {
     ARCHIVED.lock().unwrap().get_or_insert_with(|| std::fs::read_to_string(archived_file()).unwrap_or_default().lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()).clone()
 }
+/// Archived sessions listed in their own group at the end (gear menu > Show archived sessions).
+static SHOW_ARCHIVED: AtomicBool = AtomicBool::new(false);
+
+/// Archive, or bring back an archived one.
 fn archive(id: &str) {
     let mut list = archived();
-    if !list.iter().any(|x| x == id) {
+    if let Some(k) = list.iter().position(|x| x == id) {
+        list.remove(k);
+    } else {
         list.push(id.to_string());
     }
     let _ = std::fs::create_dir_all(archived_file().parent().unwrap());
@@ -3714,8 +3762,10 @@ unsafe fn export_markdown(hwnd: HWND) {
 unsafe fn gear_menu(hwnd: HWND) {
     let creds = std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join(".claude").join(".credentials.json");
     let signed_in = plan_signed_in(&std::fs::read_to_string(&creds).unwrap_or_default());
-    let items: [(&str, &str); 9] = [
+    let items: [(&str, &str); 11] = [
+        (if SHOW_ARCHIVED.load(Relaxed) { "Hide archived sessions" } else { "Show archived sessions" }, "arch"),
         ("New window\tCtrl+Shift+N", "new"),
+        (if crate::term::uses_powershell() { "Terminal pane: use Command Prompt" } else { "Terminal pane: use PowerShell" }, "shell"),
         ("Export conversation to Markdown...", "export"),
         ("Settings", "settings"),
         (if signed_in { "Signed in to your Claude plan" } else { "Sign in with your Claude plan..." }, "login"),
@@ -3734,6 +3784,15 @@ unsafe fn gear_menu(hwnd: HWND) {
     };
     match pick.as_str() {
         "new" => new_window(),
+        "arch" => {
+            SHOW_ARCHIVED.fetch_xor(true, Relaxed);
+            UI.with(|u| u.borrow_mut().items_key = None);
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        "shell" => {
+            crate::term::set_powershell(!crate::term::uses_powershell());
+            *CONSOLE.lock().unwrap() = None; // the next keystroke in the pane starts the chosen shell
+        }
         "export" => export_markdown(hwnd),
         "settings" => {
             // a docked Settings pane, like the app's settings page
@@ -4306,7 +4365,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 // "Rename" takes the new name from what is typed in the message box (as Search does)
                 let typed = edit_text(HWND(EDIT.load(Relaxed) as *mut c_void)).trim().to_string();
                 let rename = format!("Rename to \u{201c}{}\u{201d}", typed.chars().take(40).collect::<String>());
-                let mut items = vec![(if pinned { "Unpin" } else { "Pin" }, "pin"), ("Open folder", "folder"), ("Copy session ID", "id"), ("Archive", "archive")];
+                let mut items = vec![(if pinned { "Unpin" } else { "Pin" }, "pin"), ("Open folder", "folder"), ("Copy session ID", "id"), (if archived().contains(&s.id) { "Unarchive" } else { "Archive" }, "archive")];
                 if !typed.is_empty() && !typed.contains('\n') {
                     items.push((rename.as_str(), "rename"));
                 }
@@ -4961,5 +5020,24 @@ not json \"cwd\"
         apply(&json!({"type":"user","isMeta":true,"message":{"content":"meta"}}), &mut log, &mut live, true);
         assert_eq!(log.len(), 1);
         assert_eq!(log[0].kind, Kind::User);
+    }
+}
+
+#[cfg(test)]
+mod branch_tests {
+    #[test]
+    fn reads_branch_and_worktree() {
+        let root = std::env::temp_dir().join(format!("sb-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("repo/.git")).unwrap();
+        std::fs::create_dir_all(root.join("repo/src/deep")).unwrap();
+        std::fs::write(root.join("repo/.git/HEAD"), "ref: refs/heads/feature/x\n").unwrap();
+        assert_eq!(super::git_branch(root.join("repo/src/deep").to_str().unwrap()).as_deref(), Some("feature/x"));
+        std::fs::create_dir_all(root.join("wt")).unwrap();
+        std::fs::create_dir_all(root.join("gd")).unwrap();
+        std::fs::write(root.join("gd/HEAD"), "0123456789abcdef\n").unwrap();
+        std::fs::write(root.join("wt/.git"), format!("gitdir: {}\n", root.join("gd").display())).unwrap();
+        assert_eq!(super::git_branch(root.join("wt").to_str().unwrap()).as_deref(), Some("0123456"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

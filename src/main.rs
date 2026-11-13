@@ -19,6 +19,7 @@ mod notepad;
 mod photos;
 mod taskmgr;
 mod terminal;
+mod clock;
 mod notify;
 mod peek;
 mod snap;
@@ -93,6 +94,7 @@ pub(crate) const FILES_ID: i32 = 95;
 pub(crate) const PHOTOS_ID: i32 = 90;
 pub(crate) const TASKMGR_ID: i32 = 89;
 pub(crate) const TERMINAL_ID: i32 = 88;
+pub(crate) const CLOCK_ID: i32 = 86;
 
 /// How a process ended: crashes (access violation, the abort a Rust panic ends in, ...) have exit codes
 /// that start with 0xC; a clean exit, a kill from Task Manager or Stop-Process do not.
@@ -148,7 +150,7 @@ unsafe fn open_app(id: i32) {
     }
 }
 
-const APP_CLASSES: [windows::core::PCWSTR; 8] = [w!("shellbits_terminal"), w!("shellbits_taskmgr"), w!("shellbits_photos"), w!("shellbits_files"), w!("shellbits_settings"), w!("shellbits_calc"), w!("shellbits_notepad"), w!("shellbits_claude")];
+const APP_CLASSES: [windows::core::PCWSTR; 9] = [w!("shellbits_clock"), w!("shellbits_terminal"), w!("shellbits_taskmgr"), w!("shellbits_photos"), w!("shellbits_files"), w!("shellbits_settings"), w!("shellbits_calc"), w!("shellbits_notepad"), w!("shellbits_claude")];
 
 unsafe extern "system" fn apps_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
@@ -164,6 +166,7 @@ unsafe extern "system" fn apps_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     PHOTOS_ID => photos::show(inst, photos::take_request()),
                     TASKMGR_ID => taskmgr::show(inst),
                     TERMINAL_ID => terminal::show(inst),
+                    CLOCK_ID => clock::show(inst),
                     _ => {}
                 }
             }
@@ -690,7 +693,7 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 }
                 // the app windows live in a process of their own: a fault in File Explorer, Settings,
                 // Calculator, Notepad or the Claude window can then never take the taskbar down
-                FILES_ID | NOTEPAD_ID | CALC_ID | SETTINGS_ID | CLAUDE_ID | PHOTOS_ID | TASKMGR_ID | TERMINAL_ID => {
+                FILES_ID | NOTEPAD_ID | CALC_ID | SETTINGS_ID | CLAUDE_ID | PHOTOS_ID | TASKMGR_ID | TERMINAL_ID | CLOCK_ID => {
                     open_app(id);
                     return LRESULT(0);
                 }

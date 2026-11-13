@@ -277,7 +277,7 @@ pub unsafe fn show(inst: HINSTANCE) {
             let (cols, rows) = grid_size(rc.right as f32 / s, rc.bottom as f32 / s, st.cell);
             st.console = crate::term::start(&home, cols.max(20), rows.max(5), changed).ok();
         });
-        let _ = SetWindowTextW(h, &HSTRING::from("Terminal - Command Prompt"));
+        let _ = SetWindowTextW(h, &HSTRING::from(if crate::term::uses_powershell() { "Terminal - Windows PowerShell" } else { "Terminal - Command Prompt" }));
     }
     let _ = ShowWindow(h, if IsIconic(h).as_bool() { SW_RESTORE } else { SW_SHOW });
     crate::flyout::force_foreground(h);
