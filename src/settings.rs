@@ -2138,6 +2138,116 @@ fn open_osk(_: &str, _: &str) {
     unsafe { windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), w!("osk.exe"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL); }
 }
 
+
+// ======================= Apps and Windows Update (PLAN-600 S87-S100, S176-S185) =======================
+
+/// S89 Store (packaged) apps installed for this user, from the AppModel repository; frameworks and
+/// language packs are left out, as Settings does.
+pub fn package_parts(full: &str) -> Option<(String, String)> {
+    // Name_Version_Arch_Resource_Publisher
+    let p: Vec<&str> = full.split('_').collect();
+    if p.len() < 5 || p[3] != "" && p[3] != "~" { return None; } // resource packs carry a language here
+    let name = p[0];
+    if ["Framework", "VCLibs", ".NET.", "UI.Xaml", "WindowsAppRuntime", "Native.", "Services.Store", "LanguageExperiencePack"].iter().any(|f| name.contains(f)) {
+        return None;
+    }
+    Some((name.rsplit('.').next().unwrap_or(name).to_string(), p[1].to_string()))
+}
+fn store_apps() -> Vec<crate::qsx::Item> {
+    let base = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
+    let mut v: Vec<crate::qsx::Item> = Vec::new();
+    for full in unsafe { reg_subkeys(HKEY_CURRENT_USER, base) } {
+        if let Some((name, ver)) = package_parts(&full) {
+            if !v.iter().any(|x| x.name == name) {
+                v.push(crate::qsx::Item { key: format!("pkg\t{full}"), name, sub: format!("{ver}  |  Microsoft Store app"), ..Default::default() });
+            }
+        }
+    }
+    v.sort_by_key(|i| i.name.to_lowercase());
+    v
+}
+fn uninstall_package(id: &str, name: &str) {
+    let Some(full) = id.strip_prefix("pkg\t") else { return };
+    unsafe {
+        if MessageBoxW(None, &HSTRING::from(format!("This app and its related info will be uninstalled.\n\n{name}")), w!("Uninstall"), MB_OKCANCEL | MB_ICONQUESTION | MB_SETFOREGROUND) != IDOK {
+            return;
+        }
+    }
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("powershell.exe").args(["-NoProfile", "-Command", &format!("Remove-AppxPackage -Package '{}'", full.replace('\'', ""))]).creation_flags(0x0800_0000).spawn();
+}
+
+/// S92 / S93 the app each common file and link type opens with (changing it stays in Windows' page:
+/// Windows protects these choices with a hash only it can write).
+fn default_apps() -> Vec<Line> {
+    use windows::Win32::UI::Shell::*;
+    let kinds = [".txt", ".pdf", ".jpg", ".png", ".gif", ".mp4", ".mkv", ".mp3", ".zip", ".html", "http", "https", "mailto"];
+    kinds.iter().map(|k| {
+        let mut buf = [0u16; 260];
+        let mut n = buf.len() as u32;
+        let ok = unsafe { AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_FRIENDLYAPPNAME, &HSTRING::from(*k), PCWSTR::null(), Some(windows::core::PWSTR(buf.as_mut_ptr())), &mut n) }.is_ok();
+        (k.to_string(), if ok { String::from_utf16_lossy(&buf[..(n as usize).saturating_sub(1)]) } else { "Not set".into() }, false, String::new())
+    }).collect()
+}
+
+/// S98 app execution aliases: the small .exe stubs Store apps put in WindowsApps.
+fn app_aliases() -> Vec<Line> {
+    let dir = format!(r"{}\Microsoft\WindowsApps", std::env::var("LOCALAPPDATA").unwrap_or_default());
+    let mut v: Vec<Line> = std::fs::read_dir(dir).into_iter().flatten().flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")))
+        .map(|e| (e.file_name().to_string_lossy().to_string(), "On".into(), false, String::new())).collect();
+    v.sort_by_key(|l| l.0.to_lowercase());
+    v
+}
+
+/// S176-S180 Windows Update: updates waiting, searched in the background (a search takes seconds).
+static WU_FOUND: std::sync::Mutex<Option<Vec<crate::qsx::Item>>> = std::sync::Mutex::new(None);
+static WU_SEARCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn wu_search() {
+    if WU_SEARCHING.swap(true, std::sync::atomic::Ordering::Relaxed) { return; }
+    std::thread::spawn(|| unsafe {
+        use windows::Win32::System::UpdateAgent::*;
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        let mut out = Vec::new();
+        if let Ok(session) = windows::Win32::System::Com::CoCreateInstance::<_, IUpdateSession>(&UpdateSession, None, windows::Win32::System::Com::CLSCTX_INPROC_SERVER) {
+            if let Ok(searcher) = session.CreateUpdateSearcher() {
+                if let Ok(res) = searcher.Search(&windows::core::BSTR::from("IsInstalled=0 and IsHidden=0")) {
+                    if let Ok(list) = res.Updates() {
+                        for i in 0..list.Count().unwrap_or(0) {
+                            let Ok(u) = list.get_Item(i) else { continue };
+                            let title = u.Title().map(|t| t.to_string()).unwrap_or_default();
+                            let optional = windows::core::Interface::cast::<IUpdate3>(&u).and_then(|u3| u3.BrowseOnly()).map(|b| b.as_bool()).unwrap_or(false);
+                            let downloaded = u.IsDownloaded().map(|b| b.as_bool()).unwrap_or(false);
+                            out.push(crate::qsx::Item { key: format!("wu\t{i}"), name: title, sub: format!("{}{}", if optional { "Optional" } else { "Ready to install" }, if downloaded { ", downloaded" } else { "" }), ..Default::default() });
+                        }
+                    }
+                }
+            }
+        }
+        *WU_FOUND.lock().unwrap() = Some(out);
+        WU_SEARCHING.store(false, std::sync::atomic::Ordering::Relaxed);
+    });
+}
+fn wu_available() -> Vec<crate::qsx::Item> {
+    match WU_FOUND.lock().unwrap().clone() {
+        Some(v) if v.is_empty() => vec![crate::qsx::Item { key: "wu\tnone".into(), name: "You're up to date".into(), sub: "Checked just now".into(), ..Default::default() }],
+        Some(v) => v,
+        None => {
+            wu_search();
+            vec![crate::qsx::Item { key: "wu\twait".into(), name: "Checking for updates...".into(), sub: "Open this page again in a moment for the result".into(), ..Default::default() }]
+        }
+    }
+}
+fn wu_check(_: &str, _: &str) {
+    *WU_FOUND.lock().unwrap() = None;
+    wu_search();
+}
+/// S184 Insider channel, if this PC is in one.
+fn insider() -> String {
+    let b = reg_str(HKEY_LOCAL_MACHINE, w!("SOFTWARE\\Microsoft\\WindowsSelfHost\\Applicability"), w!("BranchName"));
+    if b.is_empty() { "Not joined".into() } else { b }
+}
+
 fn mono() -> bool {
     access(3)
 }
@@ -3039,7 +3149,27 @@ fn pages() -> Vec<Page> {
             r(0xE8B7, "Folders", "These folders appear on Start next to the Power button", Link("ms-settings:personalization-start-places")),
         ]),
         sub("Installed apps", "Apps", vec![
+            r(0, "Desktop apps", "", Header),
             r(0, "", "", Actions(installed_apps, "Uninstall", uninstall_app)),
+            r(0, "Microsoft Store apps", "", Header),
+            r(0, "", "", Actions(store_apps, "Uninstall", uninstall_package)),
+        ]),
+        sub("Default apps", "Apps", vec![
+            r(0, "Defaults by file and link type", "", Header),
+            r(0xE7AC, "Opens with", "", Facts(default_apps)),
+            r(0xE713, "Change a default", "In Windows' own page (Windows protects these choices)", Link("ms-settings:defaultapps")),
+        ]),
+        sub("Advanced app settings", "Apps", vec![
+            r(0xE756, "App execution aliases", "Names you can type to start Store apps", Facts(app_aliases)),
+            r(0xE713, "Choose where to get apps, archive apps", "In Windows' own page", Link("ms-settings:appsfeatures-app")),
+        ]),
+        sub("Check for updates", "Windows Update", vec![
+            r(0, "", "", Actions(wu_available, "Check again", wu_check)),
+            r(0xE895, "Download and install", "In Windows' own page (installing needs an administrator)", Link("ms-settings:windowsupdate-action")),
+        ]),
+        sub("Windows Insider Program", "Windows Update", vec![
+            r(0xF1AD, "Insider channel", "", Info(insider)),
+            r(0xE713, "Join or leave", "In Windows' own page", Link("ms-settings:windowsinsider")),
         ]),
         sub("Startup", "Apps", vec![
             r(0, "Startup apps", "", Header),
@@ -3047,8 +3177,8 @@ fn pages() -> Vec<Page> {
         ]),
         top("Apps", 0xE71D, vec![
             r(0xE71D, "Installed apps", "Uninstall and manage apps on your PC", Sub("Installed apps")),
-            r(SET | 0xEFDD, "Advanced app settings", "Choose where to get apps, archive apps, uninstall updates", Link("ms-settings:appsfeatures-app")),
-            r(SET | 0xE42A, "Default apps", "Defaults for file and link types, other defaults", Link("ms-settings:defaultapps")),
+            r(SET | 0xEFDD, "Advanced app settings", "Choose where to get apps, archive apps, uninstall updates", Sub("Advanced app settings")),
+            r(SET | 0xE42A, "Default apps", "Defaults for file and link types, other defaults", Sub("Default apps")),
             r(0xF277, "Actions", "Windows can recommend actions from these apps.", Link("ms-settings:appactions")),
             r(0xE826, "Offline maps", "Downloads, storage location, map updates", Link("ms-settings:maps")),
             r(SET | 0xF6AB, "Apps for websites", "Websites that can open in an app instead of a browser", Link("ms-settings:appsforwebsites")),
@@ -3143,13 +3273,14 @@ fn pages() -> Vec<Page> {
         top("Windows Update", 0xE895, vec![
             r(0, "", "", UpdateHero(restart_pending)),
             r(0, "Available updates", "These updates will complete automatically.", When(restart_pending, "ms-settings:windowsupdate")),
+            r(0xE895, "Check for updates", "Search for updates now and see what is waiting", Sub("Check for updates")),
             r(0, "More options", "", Header),
             // ponytail: read-only; this switch is a machine-wide setting that needs administrator rights to change
             r(0xE789, "Get the latest updates as soon as they're available", "Be among the first to get the latest non-security updates, fixes, and improvements as they roll out.", State(early_updates, "ms-settings:windowsupdate")),
             r(0xE769, "Pause updates", "", Info(pause_state)),
             r(0xE81C, "Update history", "", Sub("Update history")),
             r(0xE9F5, "Advanced options", "Delivery optimization, optional updates, active hours, other update settings", Sub("Advanced options")),
-            r(0xF1AD, "Windows Insider Program", "Get preview builds of Windows to share feedback on new features and updates", Link("ms-settings:windowsinsider")),
+            r(0xF1AD, "Windows Insider Program", "Get preview builds of Windows to share feedback on new features and updates", Sub("Windows Insider Program")),
         ]),
     ]
 }
@@ -4455,6 +4586,14 @@ pub unsafe fn snapshot(path: &str, page: &str) -> windows::core::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn store_package_names() {
+        assert_eq!(super::package_parts("Microsoft.WindowsCalculator_11.2410.0.0_x64__8wekyb3d8bbwe"), Some(("WindowsCalculator".into(), "11.2410.0.0".into())));
+        assert_eq!(super::package_parts("Microsoft.VCLibs.140.00_14.0.33519.0_x64__8wekyb3d8bbwe"), None);
+        assert_eq!(super::package_parts("Microsoft.LanguageExperiencePackfr-FR_1.0_neutral__8wekyb3d8bbwe"), None);
+        assert_eq!(super::package_parts("Microsoft.Photos_1.0_neutral_split.scale-125_8wekyb3d8bbwe"), None);
+    }
+
     #[test]
     fn privacy_and_time_helpers() {
         assert_eq!(super::consent_name("Microsoft.WindowsCamera_8wekyb3d8bbwe"), "WindowsCamera");
