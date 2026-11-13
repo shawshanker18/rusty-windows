@@ -2020,6 +2020,19 @@ pub fn inline_links(s: &str) -> (String, Vec<(u32, u32, Style)>, Vec<String>) {
     let u16len = |x: &str| x.encode_utf16().count() as u32;
     while !rest.is_empty() {
         let c = rest.chars().next().unwrap();
+        // ![alt](url): a picture by address - shown as a link to it
+        if c == '!' && rest[1..].starts_with('[') {
+            if let Some((alt, after)) = rest[2..].split_once("](") {
+                if let (false, Some(close)) = (alt.contains('\n'), after.find(')')) {
+                    let label = format!("[image: {}]", if alt.is_empty() { "picture" } else { alt });
+                    runs.push((u16len(&out), u16len(&label), Style::Link));
+                    urls.push(after[..close].trim().to_string());
+                    out.push_str(&label);
+                    rest = &after[close + 1..];
+                    continue;
+                }
+            }
+        }
         // [text](url): show the text
         if c == '[' {
             if let Some((text, after)) = rest[1..].split_once("](") {
@@ -2383,8 +2396,21 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                 txt(&t, &g.small, rect(r.left + 5.0, r.top - 3.0, r.right, r.bottom + 3.0), &b(0x7FC77F)?);
                 right = r.left - 6.0;
             }
+            if hov(Act::Session(i)) && dot.is_none() && status != "blocked" {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                let t = time_ago(now, sessions[i].modified);
+                let w = measure(g, &t) + 2.0;
+                txt(&t, &g.small, rect(SIDE - 18.0 - w, y + 6.0, SIDE - 14.0, y + 28.0), &soft);
+                right = right.min(SIDE - 24.0 - w);
+            }
             txt(&sessions[i].title, &g.side, rect(tx, y, right, y + 32.0), &white);
-            if status == "blocked" {
+            let working = BUSY.load(Relaxed) && settings().session.as_deref() == Some(sessions[i].id.as_str());
+            if working && dot.is_none() && status != "blocked" {
+                // the session Claude is working in right now: a softly pulsing dot
+                let a = 0.45 + 0.4 * ((ui.anim as f32) * 0.35).sin().abs();
+                let br = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.8, g: 0.8, b: 0.8, a }, None)?;
+                rt.FillEllipse(&D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: SIDE - 22.0, Y: y + 16.0 }, radiusX: 3.0, radiusY: 3.0 }, &br);
+            } else if status == "blocked" {
                 warn_triangle(rt, SIDE - 22.0, y + 16.0, &soft)?;
             } else if let Some(c) = dot {
                 rt.FillEllipse(&D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: SIDE - 22.0, Y: y + 16.0 }, radiusX: 3.0, radiusY: 3.0 }, &b(c)?);
@@ -3351,6 +3377,34 @@ unsafe fn place_edit(hwnd: HWND) {
 static EDIT_PROC: AtomicIsize = AtomicIsize::new(0);
 
 /// The commands the slash menu offers: Claude Code's own, then the user's skills and commands.
+/// How long ago, as the app's sidebar writes it: "now", "5m", "3h", "2d", "4w".
+pub fn time_ago(now: u64, then: u64) -> String {
+    let d = now.saturating_sub(then);
+    match d {
+        0..=59 => "now".into(),
+        60..=3599 => format!("{}m", d / 60),
+        3600..=86_399 => format!("{}h", d / 3600),
+        86_400..=604_799 => format!("{}d", d / 86_400),
+        _ => format!("{}w", d / 604_800),
+    }
+}
+
+/// What a built-in slash command does, for the menu's right column.
+pub fn slash_help(name: &str) -> &'static str {
+    match name {
+        "compact" => "Summarise the conversation to free up context",
+        "clear" => "Start a new conversation",
+        "context" => "Show what fills the context window",
+        "cost" => "Show this session's usage",
+        "init" => "Write a CLAUDE.md for this project",
+        "review" => "Review a pull request",
+        "security-review" => "Look for security problems in the changes",
+        "memory" => "Edit Claude's memory files",
+        "model" => "Choose the model",
+        _ => "",
+    }
+}
+
 pub fn slash_commands(skills: &[String], commands: &[String]) -> Vec<String> {
     let mut v: Vec<String> = ["compact", "clear", "context", "cost", "init", "review", "security-review", "memory", "model"].iter().map(|s| s.to_string()).collect();
     for n in skills.iter().chain(commands) {
@@ -3385,7 +3439,9 @@ unsafe fn slash_menu(edit: HWND) -> bool {
     let list = slash_commands(&skills, &cmds);
     let Ok(m) = CreatePopupMenu() else { return false };
     for (k, n) in list.iter().enumerate() {
-        let _ = AppendMenuW(m, MF_STRING, k + 1, &windows::core::HSTRING::from(format!("/{n}")));
+        let help = slash_help(n);
+        let label = if help.is_empty() { format!("/{n}") } else { format!("/{n}\t{help}") };
+        let _ = AppendMenuW(m, MF_STRING, k + 1, &windows::core::HSTRING::from(label));
     }
     let mut r = RECT::default();
     let _ = GetWindowRect(edit, &mut r);
@@ -3485,6 +3541,18 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
     }
     let ctrl_only = GetKeyState(VK_CONTROL.0 as i32) < 0 && GetKeyState(VK_SHIFT.0 as i32) >= 0 && GetKeyState(VK_MENU.0 as i32) >= 0;
+    if msg == WM_KEYDOWN && ctrl_only && (wp.0 == VK_UP.0 as usize || wp.0 == VK_DOWN.0 as usize) {
+        // Ctrl+Up / Ctrl+Down: the session above / below in the list
+        let main = GetParent(hwnd).unwrap_or_default();
+        let n = SESSIONS.lock().unwrap().len();
+        let cur = UI.with(|u| u.borrow().selected);
+        let next = match (cur, wp.0 == VK_DOWN.0 as usize) { (None, _) => 0, (Some(c), true) => (c + 1).min(n.saturating_sub(1)), (Some(c), false) => c.saturating_sub(1) };
+        if n > 0 && Some(next) != cur {
+            click(main, Act::Session(next));
+            let _ = InvalidateRect(Some(main), None, false);
+        }
+        return LRESULT(0);
+    }
     if msg == WM_KEYDOWN && ctrl_only && matches!(wp.0, 0x4B | 0x4E | 0xBC) {
         // Ctrl+K: search sessions for what is typed; Ctrl+N: new session; Ctrl+,: the Settings pane
         let main = GetParent(hwnd).unwrap_or_default();
@@ -3686,7 +3754,11 @@ unsafe fn gear_menu(hwnd: HWND) {
         "keys" => say("Keyboard shortcuts", "Enter  send\nShift+Enter  new line\nCtrl+Enter  queue while Claude is working\nEsc  stop the reply\nUp (empty box)  edit your last message\nShift+Tab  switch permission mode\nCtrl+K  search sessions\nCtrl+N  new session\nCtrl+Shift+N  new window\nCtrl+,  settings\nCtrl+Alt+C  open this window\nRight-click a session  pin, rename, archive\nRight-click a message  copy"),
         "help" => open("https://support.claude.com", ""),
         "learn" => open("https://docs.claude.com/en/docs/claude-code/overview", ""),
-        _ => say("About", "Claude Code window from Rusty Windows.\nIt runs the official claude tool; your sessions are shared with the Claude app."),
+        _ => {
+            use std::os::windows::process::CommandExt;
+            let v = std::process::Command::new(claude_exe()).arg("--version").creation_flags(0x0800_0000).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+            say("About", &format!("Claude Code window from Rusty Windows {}\nclaude tool: {}\n{}\n\nIt runs the official claude tool; your sessions are shared with the Claude app.", env!("CARGO_PKG_VERSION"), if v.is_empty() { "not found".into() } else { v }, claude_exe()));
+        }
     }
 }
 
@@ -3858,21 +3930,21 @@ unsafe fn click(hwnd: HWND, act: Act) {
         }
         Act::Model => {
             let cur = settings().model;
-            if let Some(v) = menu(hwnd, &[("Default", ""), ("Opus", "opus"), ("Sonnet", "sonnet"), ("Haiku", "haiku")], &cur) {
+            if let Some(v) = menu(hwnd, &[("Default\tYour Claude Code setting", ""), ("Opus\tMost capable, for complex work", "opus"), ("Sonnet\tFast and capable, for everyday tasks", "sonnet"), ("Haiku\tFastest, for quick answers", "haiku")], &cur) {
                 set_settings(|s| s.model = v);
                 stop_proc(); // the next message resumes this session with the new model
             }
         }
         Act::Effort => {
             let cur = settings().effort;
-            if let Some(v) = menu(hwnd, &[("Low", "low"), ("Medium", "medium"), ("High", "high"), ("Max", "max")], &cur) {
+            if let Some(v) = menu(hwnd, &[("Low\tQuickest replies", "low"), ("Medium\tBalanced", "medium"), ("High\tThinks longer", "high"), ("Max\tThinks the longest", "max")], &cur) {
                 set_settings(|s| s.effort = v);
                 stop_proc();
             }
         }
         Act::Mode => {
             let cur = settings().mode;
-            if let Some(v) = menu(hwnd, &[("Ask permissions", "default"), ("Accept edits", "acceptEdits"), ("Plan mode", "plan"), ("Bypass permissions", "bypassPermissions")], &cur) {
+            if let Some(v) = menu(hwnd, &[("Ask permissions\tAsks before edits and commands", "default"), ("Accept edits\tEdits files without asking", "acceptEdits"), ("Plan mode\tPlans first, changes nothing", "plan"), ("Bypass permissions\tNever asks - use with care", "bypassPermissions")], &cur) {
                 set_settings(|s| s.mode = v);
                 stop_proc();
             }
@@ -4254,15 +4326,33 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         UI.with(|u| u.borrow_mut().items_key = None);
                     }
                     Some("folder") => {
-                        windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &windows::core::HSTRING::from(s.cwd.as_str()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+                        // in the Rust File Explorer (same apps process), not Explorer
+                        crate::files::request(&s.cwd);
+                        if let Ok(a) = FindWindowW(w!("shellbits_apps"), None) {
+                            let _ = PostMessageW(Some(a), WM_HOTKEY, WPARAM(crate::FILES_ID as usize), LPARAM(0));
+                        }
                     }
                     _ => {}
                 }
                 let _ = InvalidateRect(Some(hwnd), None, false);
             } else if let Some(text) = UI.with(|u| u.borrow().msgs.iter().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).map(|(_, t)| t.clone())) {
-                // right-click on a message: copy its text
-                if menu(hwnd, &[("Copy", "copy")], "").is_some() {
-                    crate::settings::copy_text(&text);
+                // right-click on a message: copy it, put it back in the box to change and send, or ask again
+                match menu(hwnd, &[("Copy", "copy"), ("Edit in message box", "edit"), ("Ask again", "again")], "").as_deref() {
+                    Some("copy") => crate::settings::copy_text(&text),
+                    Some("edit") => {
+                        let e = HWND(EDIT.load(Relaxed) as *mut c_void);
+                        let _ = SetWindowTextW(e, &windows::core::HSTRING::from(text.replace('\n', "\r\n")));
+                        let _ = SetFocus(Some(e));
+                    }
+                    Some("again") => {
+                        // the last thing you asked, sent once more
+                        let last = LOG.lock().unwrap().iter().rev().find(|e| e.kind == Kind::User && !e.text.is_empty()).map(|e| e.text.clone());
+                        if let Some(t) = last {
+                            UI.with(|u| u.borrow_mut().stick = true);
+                            send(t);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -4272,6 +4362,11 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_ERASEBKGND => return LRESULT(1),
         WM_PAINT => paint(hwnd),
         WM_CLOSE => {
+            let mut wpl = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            if GetWindowPlacement(hwnd, &mut wpl).is_ok() {
+                let r = wpl.rcNormalPosition;
+                let _ = std::fs::write(place_file(), format!("{} {} {} {} {}", r.left, r.top, r.right - r.left, r.bottom - r.top, (wpl.showCmd == SW_SHOWMAXIMIZED.0 as u32) as i32));
+            }
             let _ = ShowWindow(hwnd, SW_HIDE);
             // an idle session's CLI process is let go with the window (it is hundreds of MB); the session
             // is resumed by id on the next message. A reply still being written keeps running.
@@ -4284,6 +4379,10 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     LRESULT(0)
 }
 
+fn place_file() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("shellbits").join("claude-place.txt")
+}
+
 pub unsafe fn show(inst: HINSTANCE) {
     let mut h = HWND(WIN.load(Relaxed) as *mut c_void);
     if h.is_invalid() {
@@ -4292,6 +4391,11 @@ pub unsafe fn show(inst: HINSTANCE) {
         let Ok(w_) = CreateWindowExW(WINDOW_EX_STYLE(0), w!("shellbits_claude"), w!("Claude Code"), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1400, 900, None, None, Some(inst), None) else { return };
         h = w_;
         WIN.store(h.0 as isize, Relaxed);
+        // where you left it last time
+        if let Some((x, y, cw, ch, max)) = crate::photos::parse_place(&std::fs::read_to_string(place_file()).unwrap_or_default()) {
+            let wpl = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, showCmd: if max { SW_SHOWMAXIMIZED.0 as u32 } else { SW_HIDE.0 as u32 }, rcNormalPosition: RECT { left: x, top: y, right: x + cw, bottom: y + ch }, ..Default::default() };
+            let _ = SetWindowPlacement(h, &wpl);
+        }
         let dark = 1u32;
         let _ = DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const c_void, 4);
         let _ = DwmExtendFrameIntoClientArea(h, &MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 1, cyBottomHeight: 0 });
@@ -4598,6 +4702,17 @@ mod tests {
     fn markdown_export() {
         let log = vec![super::Entry::new(super::Kind::User, "hi"), super::Entry::new(super::Kind::Assistant, "hello"), super::Entry::new(super::Kind::Tool, "Bash  ls\n- x")];
         assert_eq!(super::conversation_markdown(&log), "## You\n\nhi\n\n## Claude\n\nhello\n\n> Bash  ls\n\n");
+    }
+
+    #[test]
+    fn sidebar_time_and_images() {
+        assert_eq!(super::time_ago(1000, 990), "now");
+        assert_eq!(super::time_ago(10_000, 10_000 - 300), "5m");
+        assert_eq!(super::time_ago(200_000, 200_000 - 7200), "2h");
+        assert_eq!(super::time_ago(10_000_000, 10_000_000 - 3 * 86_400), "3d");
+        let (t, runs) = super::inline("see ![chart](https://x/y.png) here");
+        assert_eq!((t.as_str(), runs[0].2), ("see [image: chart] here", super::Style::Link));
+        assert_eq!(super::slash_help("compact"), "Summarise the conversation to free up context");
     }
 
     #[test]
