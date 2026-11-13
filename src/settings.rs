@@ -2248,6 +2248,65 @@ fn insider() -> String {
     if b.is_empty() { "Not joined".into() } else { b }
 }
 
+
+// ======================= more pages (PLAN-600: S27, S33, S50-S51, S85, S115, S118, S172) =======================
+
+// S27 Storage Sense schedule and clean-up ages (its own policy values)
+const SENSE: &str = r"Software\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy";
+reg_choice!(sense_run, sense_runs, set_sense_run, SENSE, "2048", [("During low free disk space (default)", 0), ("Every day", 1), ("Every week", 7), ("Every month", 30)], missing = 0);
+reg_choice!(sense_bin, sense_bins, set_sense_bin, SENSE, "256", [("Never", 0), ("1 day", 1), ("14 days", 14), ("30 days (default)", 30), ("60 days", 60)], missing = 3);
+reg_choice!(sense_downloads, sense_downloadss, set_sense_downloads, SENSE, "512", [("Never (default)", 0), ("1 day", 1), ("14 days", 14), ("30 days", 30), ("60 days", 60)], missing = 0);
+reg_switch!(sense_temp, set_sense_temp, SENSE, "04", on = 1, off = 0, missing = true);
+
+// S33 edition and product id (the activation state itself stays in Windows' page)
+fn activation_facts() -> Vec<Line> {
+    let nt = w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
+    let line = |k: &str, v: String| (k.to_string(), v, false, String::new());
+    vec![
+        line("Edition", reg_str(HKEY_LOCAL_MACHINE, nt, w!("ProductName")).replace("Windows 10", "Windows 11")),
+        line("Edition ID", reg_str(HKEY_LOCAL_MACHINE, nt, w!("EditionID"))),
+        line("Product ID", reg_str(HKEY_LOCAL_MACHINE, nt, w!("ProductId"))),
+    ]
+}
+
+// S50 / S51 touchpad scrolling direction and gestures (the values Windows' page writes)
+reg_choice!(tp_scroll_dir, tp_scroll_dirs, set_tp_scroll_dir, PTP, "ScrollDirection", [("Down motion scrolls up", 0), ("Down motion scrolls down", 4294967295)], missing = 0);
+reg_choice!(tp_three_swipe, tp_three_swipes, set_tp_three_swipe, PTP, "ThreeFingerSlideEnabled", [("Nothing", 0), ("Switch apps and show desktop", 1), ("Switch desktops and show desktop", 2), ("Change audio and volume", 3)], missing = 1);
+reg_choice!(tp_three_tap, tp_three_taps, set_tp_three_tap, PTP, "ThreeFingerTapEnabled", [("Nothing", 0), ("Open search", 1), ("Notification center", 2), ("Play/pause", 3), ("Middle mouse button", 4)], missing = 1);
+reg_choice!(tp_four_swipe, tp_four_swipes, set_tp_four_swipe, PTP, "FourFingerSlideEnabled", [("Nothing", 0), ("Switch apps and show desktop", 1), ("Switch desktops and show desktop", 2), ("Change audio and volume", 3)], missing = 2);
+reg_choice!(tp_four_tap, tp_four_taps, set_tp_four_tap, PTP, "FourFingerTapEnabled", [("Nothing", 0), ("Open search", 1), ("Notification center", 2), ("Play/pause", 3), ("Middle mouse button", 4)], missing = 2);
+
+// S85 Dynamic Lighting
+reg_switch!(dyn_light, set_dyn_light, r"Software\Microsoft\Lighting", "AmbientLightingEnabled", on = 1, off = 0, missing = true);
+reg_switch!(dyn_light_apps, set_dyn_light_apps, r"Software\Microsoft\Lighting", "ControlledByForegroundApp", on = 1, off = 0, missing = true);
+
+// S115 your languages, in your order
+fn languages() -> Vec<Line> {
+    unsafe {
+        let mut buf = vec![0u16; 2048];
+        let mut sz = (buf.len() * 2) as u32;
+        if RegGetValueW(HKEY_CURRENT_USER, w!("Control Panel\\International\\User Profile"), w!("Languages"), RRF_RT_REG_MULTI_SZ, None, Some(buf.as_mut_ptr() as *mut c_void), Some(&mut sz)).is_err() {
+            return Vec::new();
+        }
+        let n = (sz / 2) as usize;
+        String::from_utf16_lossy(&buf[..n]).split('\0').filter(|t| !t.is_empty()).enumerate().map(|(i, tag)| {
+            let mut name = [0u16; 128];
+            let k = windows::Win32::Globalization::GetLocaleInfoEx(&HSTRING::from(tag), windows::Win32::Globalization::LOCALE_SLOCALIZEDDISPLAYNAME, Some(&mut name));
+            let shown = if k > 1 { String::from_utf16_lossy(&name[..k as usize - 1]) } else { tag.to_string() };
+            (shown, if i == 0 { "Windows display language and first in the list".into() } else { tag.to_string() }, false, String::new())
+        }).collect()
+    }
+}
+
+// S118 touch keyboard
+reg_switch!(tk_sound, set_tk_sound, TIP, "EnableKeyAudioFeedback", on = 1, off = 0, missing = true);
+reg_switch!(tk_caps, set_tk_caps, TIP, "EnableAutoShiftEngage", on = 1, off = 0, missing = true);
+reg_switch!(tk_space, set_tk_space, TIP, "EnableDoubleTapSpace", on = 1, off = 0, missing = true);
+reg_switch!(tk_capslock, set_tk_capslock, TIP, "EnableShiftLock", on = 1, off = 0, missing = true);
+
+// S172 voice activation
+reg_switch!(voice_apps, set_voice_apps, r"Software\Microsoft\Speech_OneCore\Settings\VoiceActivation\UserPreferenceForAllApps", "AgentActivationEnabled", on = 1, off = 0, missing = false);
+
 fn mono() -> bool {
     access(3)
 }
@@ -2605,7 +2664,7 @@ fn pages() -> Vec<Page> {
             r(0, "", "", RenamePc),
             r(0xE946, "Device info", "", Facts(device_info)),
             r(0xE770, "Windows specifications", "", Facts(windows_specs)),
-            r(0, "Product key and activation", "Change product key or upgrade your edition of Windows", Link("ms-settings:activation")),
+            r(0, "Product key and activation", "Change product key or upgrade your edition of Windows", Sub("Activation")),
         ]),
         top("Bluetooth & devices", 0xE702, vec![
             r(0, "", "", BtTiles(crate::qsx::bt_devices)),
@@ -2638,7 +2697,7 @@ fn pages() -> Vec<Page> {
             r(0xEB9F, "Background", "Background image, color, slideshow", Sub("Background")),
             r(0xE790, "Colors", "Accent color, transparency effects, color theme", Sub("Colors")),
             r(0xE771, "Themes", "Install, create, manage", Sub("Themes")),
-            r(SET | 0xF431, "Dynamic Lighting", "Connected devices, effects, app settings", Link("ms-settings:personalization-lighting")),
+            r(SET | 0xF431, "Dynamic Lighting", "Connected devices, effects, app settings", Sub("Dynamic Lighting")),
             r(0xEE3F, "Lock screen", "Lock screen images, apps, animations", Sub("Lock screen")),
             r(0xE144, "Text input", "Touch keyboard, voice typing, emoji and more, input method editor", Link("ms-settings:personalization-textinput")),
             r(0xE8FC, "Start", "Recent apps and items, folders", Sub("Start")),
@@ -2667,12 +2726,14 @@ fn pages() -> Vec<Page> {
             r(0xE144, "Multilingual text suggestions", "", Toggle(multilingual, set_multilingual)),
             r(0xE144, "Autocorrect misspelled words", "", Toggle(autocorrect, set_autocorrect)),
             r(0xE144, "Highlight misspelled words", "", Toggle(spellcheck, set_spellcheck)),
-            r(0xE765, "Touch keyboard and advanced keyboard settings", "In Windows' own page", Link("ms-settings:typing")),
+            r(0xE765, "Touch keyboard", "Sounds, capitals, double-tap space", Sub("Touch keyboard")),
+            r(0xE765, "Advanced keyboard settings", "In Windows' own page", Link("ms-settings:typing")),
         ]),
         sub("Language & region", "Time & language", vec![
             r(0, "Language", "", Header),
             r(0xF2B7, "Windows display language", "Windows features like Settings and File Explorer appear in this language", Info(display_language)),
-            r(0xF2B7, "Add or change preferred languages", "In Windows' own page", Link("ms-settings:regionlanguage")),
+            r(0xF2B7, "Preferred languages", "", Facts(languages)),
+            r(0xF2B7, "Add a language or change the order", "In Windows' own page", Link("ms-settings:regionlanguage")),
             r(0, "Region", "", Header),
             r(0xE909, "Country or region", "Windows and apps might use your country or region to give you local content", Info(country)),
             r(0xE8EF, "Regional format", "Windows and some apps format dates and times based on your regional format", Info(regional_format)),
@@ -2713,7 +2774,14 @@ fn pages() -> Vec<Page> {
             r(0, "Scroll & zoom", "", Header),
             r(0xEC8F, "Drag two fingers to scroll", "", Toggle(tp_scroll, set_tp_scroll)),
             r(0xE8A3, "Pinch to zoom", "", Toggle(tp_zoom, set_tp_zoom)),
-            r(0xEFA5, "Gestures, scroll direction and more", "Windows applies touchpad changes made here the next time the touchpad driver reads them; Windows' own page applies them at once", Link("ms-settings:devices-touchpad")),
+            r(0xEC8F, "Scrolling direction", "", Choice(tp_scroll_dir, tp_scroll_dirs, set_tp_scroll_dir)),
+            r(0, "Three-finger gestures", "", Header),
+            r(0xEFA5, "Swipes", "", Choice(tp_three_swipe, tp_three_swipes, set_tp_three_swipe)),
+            r(0xEFA5, "Taps", "", Choice(tp_three_tap, tp_three_taps, set_tp_three_tap)),
+            r(0, "Four-finger gestures", "", Header),
+            r(0xEFA5, "Swipes", "", Choice(tp_four_swipe, tp_four_swipes, set_tp_four_swipe)),
+            r(0xEFA5, "Taps", "", Choice(tp_four_tap, tp_four_taps, set_tp_four_tap)),
+            r(0xEFA5, "Touchpad changes", "Windows applies changes made here the next time the touchpad driver reads them; Windows' own page applies them at once", Link("ms-settings:devices-touchpad")),
         ]),
         sub("Background", "Personalization", vec![
             r(0xEB9F, "Current picture", "", Info(wallpaper_text)),
@@ -2769,6 +2837,7 @@ fn pages() -> Vec<Page> {
             r(0xEDA2, "Storage Sense", "Automatically free up space, delete temporary files, and manage locally available cloud content", Toggle(storage_sense, set_storage_sense)),
             r(0, "", "", Actions(temp_item, "Remove files", clean_temp)),
             r(0xE9F5, "Cleanup recommendations", "Windows' own list of what can be removed", Link("ms-settings:storagerecommendations")),
+            r(0xEDA2, "Storage Sense schedule", "When it runs and what it deletes", Sub("Storage Sense")),
         ]),
         sub("Color profile", "Display", vec![
             r(0, "", "", Actions(color_profiles, "Open folder", open_profiles)),
@@ -3024,6 +3093,26 @@ fn pages() -> Vec<Page> {
         sub("Text cursor", "Accessibility", vec![
             r(0xE330, "Text cursor thickness", "", Choice(caret_width, caret_widths, set_caret_width)),
         ]),
+        sub("Storage Sense", "Storage", vec![
+            r(0xEDA2, "Run Storage Sense", "", Choice(sense_run, sense_runs, set_sense_run)),
+            r(0xE74D, "Delete temporary files that my apps aren't using", "", Toggle(sense_temp, set_sense_temp)),
+            r(0xE74D, "Delete files in my recycle bin if they have been there for over", "", Choice(sense_bin, sense_bins, set_sense_bin)),
+            r(0xE896, "Delete files in my Downloads folder if they haven't been opened for more than", "", Choice(sense_downloads, sense_downloadss, set_sense_downloads)),
+        ]),
+        sub("Activation", "About", vec![
+            r(0xE946, "Windows", "", Facts(activation_facts)),
+            r(0xE713, "Activation state, change product key", "In Windows' own page", Link("ms-settings:activation")),
+        ]),
+        sub("Dynamic Lighting", "Personalization", vec![
+            r(0xF431, "Use Dynamic Lighting on my devices", "", Toggle(dyn_light, set_dyn_light)),
+            r(0xF431, "Compatible apps in the foreground always control lighting", "", Toggle(dyn_light_apps, set_dyn_light_apps)),
+        ]),
+        sub("Touch keyboard", "Typing", vec![
+            r(0xE767, "Play key sounds as I type", "", Toggle(tk_sound, set_tk_sound)),
+            r(0xE765, "Capitalize the first letter of each sentence", "", Toggle(tk_caps, set_tk_caps)),
+            r(0xE765, "Use all uppercase letters when I double-tap Shift", "", Toggle(tk_capslock, set_tk_capslock)),
+            r(0xE765, "Add a period after I double-tap the Spacebar", "", Toggle(tk_space, set_tk_space)),
+        ]),
         sub("Multitasking", "System", vec![
             r(0xE7C4, "Snap windows", "Automatically resize and arrange windows on your screen", Toggle(snap_on, set_snap)),
             r(0, "Show snap layouts when I hover over a window's maximize button", "", Toggle(snap_flyout, set_snap_flyout)),
@@ -3099,6 +3188,7 @@ fn pages() -> Vec<Page> {
         ]),
         sub("Speech privacy", "Privacy & security", vec![
             r(0xEFA9, "Online speech recognition", "Use your voice for apps that use Microsoft's online speech recognition technology", Toggle(online_speech, set_online_speech)),
+            r(0xE720, "Voice activation", "Let apps access voice activation services", Toggle(voice_apps, set_voice_apps)),
         ]),
         sub("Update history", "Windows Update", vec![
             r(0, "", "", Actions(update_history, "Copy name", copy_update)),
