@@ -3716,6 +3716,8 @@ struct Ui {
 
 thread_local! {
     static SCROLL: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+    /// Where a wheel turn is gliding to (None when still).
+    static GOAL: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
     static UI: RefCell<Ui> = RefCell::new(Ui { page: 1, ..Default::default() });
     static PAGES: Vec<Page> = pages();
 }
@@ -4573,6 +4575,8 @@ fn apply_slider(i: usize, f: f32, commit: bool) {
     });
 }
 
+const T_GLIDE: usize = 0x6C2;
+
 fn go(page: usize) {
     UI.with(|u| {
         let mut ui = u.borrow_mut();
@@ -4581,6 +4585,7 @@ fn go(page: usize) {
         ui.query.clear();
     });
     SCROLL.with(|sc| sc.set(0.0));
+    GOAL.with(|g| g.set(None));
     COUNTS.with(|c| c.borrow_mut().clear());
     load(page);
 }
@@ -4893,7 +4898,20 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let _ = GetClientRect(hwnd, &mut rc);
             let need = UI.with(|u| PAGES.with(|p| { let pg = &p[u.borrow().page]; row_tops(&pg.rows.iter().map(|r| r.kind).collect::<Vec<_>>(), &COUNTS.with(|c| c.borrow().clone()), first_row_y(pg)).1 + 24.0 }));
             let max = (need - rc.bottom as f32 / s).max(0.0);
-            SCROLL.with(|sc| sc.set((sc.get() - d * 60.0).clamp(0.0, max)));
+            // glide there (~100 ms) instead of jumping 60 px a notch
+            let goal = (GOAL.with(|g| g.get()).unwrap_or(SCROLL.with(|sc| sc.get())) - d * 60.0).clamp(0.0, max);
+            GOAL.with(|g| g.set(Some(goal)));
+            SetTimer(Some(hwnd), T_GLIDE, 8, None);
+        }
+        WM_TIMER if wp.0 == T_GLIDE => {
+            match GOAL.with(|g| g.get()) {
+                Some(goal) => {
+                    let (next, done) = crate::files::glide(SCROLL.with(|sc| sc.get()), goal);
+                    SCROLL.with(|sc| sc.set(next));
+                    if done { GOAL.with(|g| g.set(None)); }
+                }
+                None => { let _ = KillTimer(Some(hwnd), T_GLIDE); }
+            }
             redraw();
         }
         WM_SIZE => redraw(),

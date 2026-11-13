@@ -430,6 +430,7 @@ pub enum Pane {
     Settings,
 }
 const PANE_W: f32 = 520.0;
+const T_GLIDE: usize = 0x6C3;
 
 /// Terminal pane: a real cmd.exe on a pseudo console (crate::term), started in the session folder
 /// the first time the pane is used, and the folder it was started in.
@@ -1744,6 +1745,7 @@ enum Act {
 struct Ui {
     scroll: f32,
     stick: bool,
+    glide: Option<(f32, f32)>, // wheel glide: (goal, the value set last tick - draw clamping it ends the glide)
     hits: Vec<(D2D_RECT_F, Act)>,
     links: Vec<String>, // addresses of the links on screen, for Act::Link
     hover_msg: Option<usize>, // the message under the mouse: it shows a copy button
@@ -4272,6 +4274,23 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let _ = SetFocus(Some(e));
             return LRESULT(0);
         }
+        WM_TIMER if wp.0 == T_GLIDE => {
+            let more = UI.with(|u| {
+                let mut u = u.borrow_mut();
+                let Some((goal, last)) = u.glide else { return false };
+                if (u.scroll - last).abs() > 0.5 {
+                    u.glide = None; // the conversation's end stopped it
+                    return false;
+                }
+                let (next, done) = crate::files::glide(u.scroll, goal);
+                u.scroll = next;
+                u.glide = if done { None } else { Some((goal, next)) };
+                !done
+            });
+            if !more { let _ = KillTimer(Some(hwnd), T_GLIDE); }
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            return LRESULT(0);
+        }
         WM_TIMER if wp.0 == T_ANIM => {
             // the session list follows new sessions made elsewhere (the app, the CLI) every 30 s
             static LAST_SCAN: Mutex<Option<std::time::Instant>> = Mutex::new(None);
@@ -4330,10 +4349,14 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 } else if over_list {
                     u.side_scroll -= d * 68.0; // two rows a notch; clamped when drawn
                 } else {
-                    u.scroll -= d * 72.0;
+                    // glide there (~100 ms) instead of jumping 72 px a notch
+                    let goal = u.glide.map_or(u.scroll, |g| g.0) - d * 72.0;
+                    let at = u.scroll;
+                    u.glide = Some((goal, at));
                     u.stick = d < 0.0 && u.stick;
                 }
             });
+            SetTimer(Some(hwnd), T_GLIDE, 8, None);
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
         WM_MOUSEMOVE => {
