@@ -71,11 +71,12 @@ pub struct Entry {
     pub request_id: String, // Permission
     pub input: String,      // Permission: original tool input (JSON)
     pub images: Vec<String>, // User: pictures sent with the message (base64), shown as thumbnails
+    pub picks: Vec<String>,  // Permission for AskUserQuestion: answers chosen so far, one per question
 }
 
 impl Entry {
     fn new(kind: Kind, text: impl Into<String>) -> Self {
-        Entry { kind, text: text.into(), tool: String::new(), request_id: String::new(), input: String::new(), images: Vec::new() }
+        Entry { kind, text: text.into(), tool: String::new(), request_id: String::new(), input: String::new(), images: Vec::new(), picks: Vec::new() }
     }
 }
 
@@ -533,6 +534,30 @@ pub fn summary(tools: &[&str]) -> String {
 }
 
 /// One-line detail of a tool call ("Bash  git status").
+/// The question still to answer on an AskUserQuestion card: (text, option labels, option descriptions).
+/// None once every question has a pick.
+pub fn question_card(input: &serde_json::Value, picks: &[String]) -> Option<(String, Vec<String>)> {
+    let qs = input["questions"].as_array()?;
+    let q = qs.get(picks.len())?;
+    let mut text = q["question"].as_str().unwrap_or("").to_string();
+    if qs.len() > 1 {
+        text = format!("Question {} of {}\n{}", picks.len() + 1, qs.len(), text);
+    }
+    let opts = q["options"].as_array().into_iter().flatten()
+        .map(|o| match o["description"].as_str() { Some(d) if !d.is_empty() => format!("{} \u{2014} {}", o["label"].as_str().unwrap_or(""), d), _ => o["label"].as_str().unwrap_or("").to_string() })
+        .collect();
+    Some((text, opts))
+}
+
+/// The tool input to send back once every question is answered: the questions plus an answers map.
+pub fn question_answer(input: &serde_json::Value, picks: &[String]) -> serde_json::Value {
+    let mut out = input.clone();
+    let answers: serde_json::Map<String, serde_json::Value> = input["questions"].as_array().into_iter().flatten().zip(picks)
+        .map(|(q, a)| (q["question"].as_str().unwrap_or("").to_string(), serde_json::Value::String(a.clone()))).collect();
+    out["answers"] = serde_json::Value::Object(answers);
+    out
+}
+
 pub fn tool_line(name: &str, input: &serde_json::Value) -> String {
     let key = ["command", "file_path", "pattern", "path", "url", "description", "query", "prompt"]
         .iter()
@@ -690,7 +715,12 @@ pub fn apply(v: &serde_json::Value, log: &mut Vec<Entry>, live: &mut Option<usiz
         "control_request" if v["request"]["subtype"] == "can_use_tool" => {
             let tool = v["request"]["tool_name"].as_str().unwrap_or("Tool");
             let input = &v["request"]["input"];
-            let mut e = Entry::new(Kind::Permission, format!("Allow Claude to use {}?\n{}", tool, tool_line(tool, input)));
+            let text = match tool {
+                "ExitPlanMode" => format!("Claude's plan\n\n{}", input["plan"].as_str().unwrap_or("")),
+                "AskUserQuestion" => String::new(), // card text comes from question_card
+                _ => format!("Allow Claude to use {}?\n{}", tool, tool_line(tool, input)),
+            };
+            let mut e = Entry::new(Kind::Permission, text);
             e.tool = tool.to_string();
             e.request_id = v["request_id"].as_str().unwrap_or("").to_string();
             e.input = input.to_string();
@@ -1256,16 +1286,49 @@ fn answer(i: usize, allow: bool) {
         }
         let snapshot = e.clone();
         e.kind = Kind::Info;
-        e.text = format!("{} {}", if allow { "Allowed" } else { "Denied" }, e.tool);
+        e.text = match (e.tool.as_str(), allow) {
+            ("ExitPlanMode", true) => "Plan approved".into(),
+            ("ExitPlanMode", false) => "Kept planning".into(),
+            ("AskUserQuestion", false) => "Question skipped".into(),
+            _ => format!("{} {}", if allow { "Allowed" } else { "Denied" }, e.tool),
+        };
         snapshot
     };
     let input: serde_json::Value = serde_json::from_str(&e.input).unwrap_or(serde_json::json!({}));
     let response = if allow {
         serde_json::json!({ "behavior": "allow", "updatedInput": input })
     } else {
-        serde_json::json!({ "behavior": "deny", "message": "The user denied this." })
+        serde_json::json!({ "behavior": "deny", "message": match e.tool.as_str() {
+            "ExitPlanMode" => "The user wants to keep planning. Do not start yet.",
+            "AskUserQuestion" => "The user skipped the question.",
+            _ => "The user denied this.",
+        } })
     };
     write_line(serde_json::json!({ "type": "control_response", "response": { "subtype": "success", "request_id": e.request_id, "response": response } }));
+    notify();
+}
+
+fn pick_option(i: usize, k: usize) {
+    let done = {
+        let mut log = LOG.lock().unwrap();
+        let Some(e) = log.get_mut(i) else { return };
+        if e.kind != Kind::Permission {
+            return;
+        }
+        let input: serde_json::Value = serde_json::from_str(&e.input).unwrap_or_default();
+        let Some(label) = input["questions"][e.picks.len()]["options"][k]["label"].as_str() else { return };
+        e.picks.push(label.to_string());
+        if question_card(&input, &e.picks).is_some() {
+            None
+        } else {
+            e.kind = Kind::Info;
+            e.text = format!("Answered: {}", e.picks.join(", "));
+            Some((e.request_id.clone(), question_answer(&input, &e.picks)))
+        }
+    };
+    if let Some((id, input)) = done {
+        write_line(serde_json::json!({ "type": "control_response", "response": { "subtype": "success", "request_id": id, "response": { "behavior": "allow", "updatedInput": input } } }));
+    }
     notify();
 }
 
@@ -1282,6 +1345,7 @@ enum Act {
     Session(usize),
     Group(usize, bool), // tool group start index, expanded?
     Allow(usize),
+    Pick(usize, usize),
     Deny(usize),
     Send,
     Stop,
@@ -1627,7 +1691,7 @@ enum Item {
 
     Text(Vec<Part>, String),         // parts, the reply's markdown (for Copy)
     Group { start: usize, label: String, lines: Vec<IDWriteTextLayout>, open: bool },
-    Permission(usize, IDWriteTextLayout),
+    Permission(usize, IDWriteTextLayout, Vec<String>, bool), // log index, text, button labels, question (one option per row)
     Info(IDWriteTextLayout),
 }
 
@@ -1741,9 +1805,18 @@ unsafe fn build(g: &Gfx, log: &[Entry], width: f32, ui: &Ui) -> Vec<(Item, f32)>
                 out.push((Item::Group { start, label: summary(&names), lines: ls, open }, h));
             }
             Kind::Permission => {
-                if let Ok(l) = g.dw.CreateTextLayout(&utf16(&e.text), &g.body, width - 32.0, 1e6) {
-                    let h = metrics(&l).height + 72.0;
-                    out.push((Item::Permission(i, l), h));
+                let input: serde_json::Value = serde_json::from_str(&e.input).unwrap_or_default();
+                let (text, buttons, question) = match e.tool.as_str() {
+                    "AskUserQuestion" => {
+                        let (t, o) = question_card(&input, &e.picks).unwrap_or_default();
+                        (t, o, true)
+                    }
+                    "ExitPlanMode" => (e.text.clone(), vec!["Approve".into(), "Keep planning".into()], false),
+                    _ => (e.text.clone(), vec!["Allow".into(), "Deny".into()], false),
+                };
+                if let Ok(l) = g.dw.CreateTextLayout(&utf16(&text), &g.body, width - 32.0, 1e6) {
+                    let h = metrics(&l).height + if question { 30.0 + 40.0 * (buttons.len() + 1) as f32 } else { 72.0 };
+                    out.push((Item::Permission(i, l, buttons, question), h));
                 }
                 i += 1;
             }
@@ -2270,20 +2343,36 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                         yy += lh + 6.0;
                     }
                 }
-                Item::Permission(i, l) => {
+                Item::Permission(i, l, buttons, question) => {
                     let r = rect(x0, y, x0 + width, y + h);
                     rt.FillRoundedRectangle(&rrect(r, 10.0), &b(0x232323)?);
                     rt.DrawRoundedRectangle(&rrect(rect(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5), 10.0), &b(0x4A4A4A)?, 1.0, None);
                     rt.DrawTextLayout(windows_numerics::Vector2 { X: x0 + 16.0, Y: y + 14.0 }, l, &white, D2D1_DRAW_TEXT_OPTIONS_NONE);
-                    let by = r.bottom - 44.0;
-                    let ar = rect(x0 + 16.0, by, x0 + 106.0, by + 30.0);
-                    let dr = rect(x0 + 114.0, by, x0 + 204.0, by + 30.0);
-                    rt.FillRoundedRectangle(&rrect(ar, 6.0), &b(if hov(Act::Allow(*i)) { 0xF0F0F0 } else { 0xE6E6E6 })?);
-                    txt("Allow", &g.head, rect(ar.left + 26.0, ar.top, ar.right, ar.bottom), &b(0x111111)?);
-                    rt.FillRoundedRectangle(&rrect(dr, 6.0), &b(if hov(Act::Deny(*i)) { 0x3A3A3A } else { 0x2E2E2E })?);
-                    txt("Deny", &g.head, rect(dr.left + 28.0, dr.top, dr.right, dr.bottom), &white);
-                    hits.push((ar, Act::Allow(*i)));
-                    hits.push((dr, Act::Deny(*i)));
+                    if *question {
+                        // one row per option, numbered like the app's question card, then Skip
+                        let mut by = y + 14.0 + metrics(l).height + 14.0;
+                        for (k, label) in buttons.iter().enumerate() {
+                            let br = rect(x0 + 16.0, by, x0 + width - 16.0, by + 34.0);
+                            rt.FillRoundedRectangle(&rrect(br, 7.0), &b(if hov(Act::Pick(*i, k)) { 0x3A3A3A } else { 0x2C2C2C })?);
+                            txt(&format!("{}   {}", k + 1, label), &g.side, rect(br.left + 12.0, br.top, br.right - 8.0, br.bottom), &white);
+                            hits.push((br, Act::Pick(*i, k)));
+                            by += 40.0;
+                        }
+                        let sr = rect(x0 + 16.0, by, x0 + 106.0, by + 30.0);
+                        rt.FillRoundedRectangle(&rrect(sr, 6.0), &b(if hov(Act::Deny(*i)) { 0x3A3A3A } else { 0x2E2E2E })?);
+                        txt("Skip", &g.head, rect(sr.left + 30.0, sr.top, sr.right, sr.bottom), &white);
+                        hits.push((sr, Act::Deny(*i)));
+                    } else {
+                        let by = r.bottom - 44.0;
+                        let ar = rect(x0 + 16.0, by, x0 + 136.0, by + 30.0);
+                        let dr = rect(x0 + 144.0, by, x0 + 264.0, by + 30.0);
+                        rt.FillRoundedRectangle(&rrect(ar, 6.0), &b(if hov(Act::Allow(*i)) { 0xF0F0F0 } else { 0xE6E6E6 })?);
+                        txt(&buttons[0], &g.head, rect(ar.left + 14.0, ar.top, ar.right, ar.bottom), &b(0x111111)?);
+                        rt.FillRoundedRectangle(&rrect(dr, 6.0), &b(if hov(Act::Deny(*i)) { 0x3A3A3A } else { 0x2E2E2E })?);
+                        txt(&buttons[1], &g.head, rect(dr.left + 14.0, dr.top, dr.right, dr.bottom), &white);
+                        hits.push((ar, Act::Allow(*i)));
+                        hits.push((dr, Act::Deny(*i)));
+                    }
                 }
                 Item::Info(l) => rt.DrawTextLayout(windows_numerics::Vector2 { X: x0, Y: y }, l, &dim, D2D1_DRAW_TEXT_OPTIONS_NONE),
             }
@@ -2935,6 +3024,7 @@ unsafe fn click(hwnd: HWND, act: Act) {
             u.stick = false;
         }),
         Act::Allow(i) => answer(i, true),
+        Act::Pick(i, k) => pick_option(i, k),
         Act::Deny(i) => answer(i, false),
         Act::Send => submit(HWND(EDIT.load(Relaxed) as *mut c_void)),
         Act::Stop => interrupt(),
@@ -3561,6 +3651,21 @@ mod tests {
         assert_eq!(l[2].1, "Plan mode");
         assert_eq!(l[3].1, "2 / 0");
         assert!(l[0].1.starts_with("Not signed in"));
+    }
+
+    #[test]
+    fn question_cards() {
+        let input = serde_json::json!({"questions":[{"question":"Which?","options":[{"label":"A","description":"first"},{"label":"B"}]},{"question":"Sure?","options":[{"label":"Yes"}]}]});
+        let (t, o) = super::question_card(&input, &[]).unwrap();
+        assert!(t.contains("Question 1 of 2") && t.contains("Which?"));
+        assert_eq!(o, vec!["A \u{2014} first".to_string(), "B".into()]);
+        assert!(super::question_card(&input, &["B".into()]).unwrap().0.contains("Sure?"));
+        let picks = vec!["B".to_string(), "Yes".into()];
+        assert!(super::question_card(&input, &picks).is_none());
+        let a = super::question_answer(&input, &picks);
+        assert_eq!(a["answers"]["Which?"], "B");
+        assert_eq!(a["answers"]["Sure?"], "Yes");
+        assert!(a["questions"].is_array());
     }
 
     #[test]
