@@ -314,7 +314,8 @@ unsafe fn media() -> Option<Media> {
     let thumb = p.Thumbnail().ok().and_then(|t| crate::flyout::decode_thumb(&t).ok());
     Some(Media {
         app,
-        app_icon: format!("shell:AppsFolder\\{aumid}"),
+        // a desktop program (Spotify, Chrome) reports its file name, not a Store app id: use its file's icon
+        app_icon: if !aumid.contains('!') && aumid.to_lowercase().ends_with(".exe") { crate::qsx::exe_path_of(&aumid).unwrap_or_else(|| format!("shell:AppsFolder\\{aumid}")) } else { format!("shell:AppsFolder\\{aumid}") },
         title: p.Title().ok()?.to_string(),
         artist: p.Artist().map(|a| a.to_string()).unwrap_or_default(),
         playing: info.PlaybackStatus().ok()? == windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing,

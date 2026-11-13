@@ -95,6 +95,34 @@ pub fn set_saver(on: bool) -> bool {
 
 pub const ACCESS: [&str; 6] = ["Magnifier", "Color filters", "Narrator", "Mono audio", "Live captions", "Sticky keys"];
 
+/// The full path of a running program with this file name ("Spotify.exe"), for its icon.
+pub fn exe_path_of(exe: &str) -> Option<String> {
+    use windows::Win32::System::Diagnostics::ToolHelp::*;
+    use windows::Win32::System::Threading::*;
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut out = None;
+        let mut ok = Process32FirstW(snap, &mut e).is_ok();
+        while ok && out.is_none() {
+            let name = String::from_utf16_lossy(&e.szExeFile[..e.szExeFile.iter().position(|&c| c == 0).unwrap_or(0)]);
+            if name.eq_ignore_ascii_case(exe) {
+                if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, e.th32ProcessID) {
+                    let mut buf = [0u16; 1024];
+                    let mut n = buf.len() as u32;
+                    if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut n).is_ok() {
+                        out = Some(String::from_utf16_lossy(&buf[..n as usize]));
+                    }
+                    let _ = CloseHandle(h);
+                }
+            }
+            ok = Process32NextW(snap, &mut e).is_ok();
+        }
+        let _ = CloseHandle(snap);
+        out
+    }
+}
+
 fn running(exe: &str) -> bool {
     use windows::Win32::System::Diagnostics::ToolHelp::*;
     unsafe {
