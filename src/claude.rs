@@ -92,11 +92,12 @@ pub struct Entry {
     pub input: String,      // Permission: original tool input (JSON)
     pub images: Vec<String>, // User: pictures sent with the message (base64), shown as thumbnails
     pub picks: Vec<String>,  // Permission for AskUserQuestion: answers chosen so far, one per question
+    pub time: String,        // when it was written (ISO 8601, UTC), from the session file
 }
 
 impl Entry {
     fn new(kind: Kind, text: impl Into<String>) -> Self {
-        Entry { kind, text: text.into(), tool: String::new(), request_id: String::new(), input: String::new(), images: Vec::new(), picks: Vec::new() }
+        Entry { kind, text: text.into(), tool: String::new(), request_id: String::new(), input: String::new(), images: Vec::new(), picks: Vec::new(), time: String::new() }
     }
 }
 
@@ -902,6 +903,32 @@ fn text_of(c: &serde_json::Value) -> String {
 
 /// Apply one stream-json line (live) or one session-file line (history) to the conversation.
 pub fn apply(v: &serde_json::Value, log: &mut Vec<Entry>, live: &mut Option<usize>, history: bool) -> bool {
+    let before = log.len();
+    let changed = apply_inner(v, log, live, history);
+    // every entry this line made carries the line's time (shown when you hover a message)
+    if let Some(t) = v["timestamp"].as_str() {
+        for e in log.iter_mut().skip(before) {
+            e.time = t.to_string();
+        }
+    }
+    changed
+}
+
+/// "2026-11-14T00:35:12.123Z" -> "12:35 AM" in this PC's time zone ("" if it does not read).
+pub fn local_time(iso: &str) -> String {
+    use windows::Win32::Foundation::SYSTEMTIME;
+    let num = |a: usize, b: usize| iso.get(a..b).and_then(|x| x.parse::<u16>().ok());
+    let (Some(y), Some(mo), Some(d), Some(h), Some(mi), Some(sec)) = (num(0, 4), num(5, 7), num(8, 10), num(11, 13), num(14, 16), num(17, 19)) else { return String::new() };
+    let utc = SYSTEMTIME { wYear: y, wMonth: mo, wDay: d, wHour: h, wMinute: mi, wSecond: sec, ..Default::default() };
+    let mut loc = SYSTEMTIME::default();
+    if unsafe { windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime(None, &utc, &mut loc) }.is_err() {
+        return String::new();
+    }
+    let h12 = if loc.wHour % 12 == 0 { 12 } else { loc.wHour % 12 };
+    format!("{}:{:02} {}", h12, loc.wMinute, if loc.wHour < 12 { "AM" } else { "PM" })
+}
+
+fn apply_inner(v: &serde_json::Value, log: &mut Vec<Entry>, live: &mut Option<usize>, history: bool) -> bool {
     match v.get("type").and_then(|t| t.as_str()).unwrap_or("") {
         "system" if v["subtype"] == "init" => {
             if let Some(m) = v["model"].as_str().and_then(model_name) {
@@ -3128,6 +3155,13 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         }
         lucide(rt, "copy", br, 14.0, &dim);
         hits.push((br, Act::CopyMsg(i)));
+        // its time, beside the button (messages on screen are the log's prompts and replies, in order)
+        let t = LOG.lock().unwrap().iter().filter(|e| matches!(e.kind, Kind::User | Kind::Assistant) && !e.text.trim().is_empty()).nth(i).map(|e| local_time(&e.time)).unwrap_or_default();
+        if !t.is_empty() {
+            let tw = 70.0;
+            let tr = if mine { rect(br.left - tw - 4.0, br.top, br.left - 4.0, br.bottom) } else { rect(br.right + 6.0, br.top, br.right + 6.0 + tw, br.bottom) };
+            txt(&t, &g.small, tr, &dim);
+        }
     }
     if ui.scroll < max - 120.0 {
         let c = windows_numerics::Vector2 { X: x0 + width / 2.0, Y: view_bot - 30.0 };
@@ -5196,5 +5230,15 @@ mod zoom_tests {
         assert_eq!(super::zoom_step(200, 0xBB), 200);
         assert_eq!(super::zoom_step(50, 0xBD), 50);
         assert_eq!(super::zoom_step(125, 0x30), 100);
+    }
+}
+
+#[cfg(test)]
+mod time_tests {
+    #[test]
+    fn reads_iso_times() {
+        assert_eq!(super::local_time("garbage"), "");
+        let t = super::local_time("2026-11-14T00:35:12.123Z");
+        assert!(t.ends_with("AM") || t.ends_with("PM"), "{t}");
     }
 }
