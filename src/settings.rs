@@ -3969,6 +3969,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     let Some((rt, dw)) = ui.gfx.clone() else { return Ok(()) };
     let mut hits: Vec<(D2D_RECT_F, Hit)> = Vec::new();
     rt.Clear(Some(&rgb(0x202020)));
+    rt.SetTransform(&windows_numerics::Matrix3x2::identity()); // a page entrance cut short must not leave its offset
     let b = |c: u32| rt.CreateSolidColorBrush(&rgb(c), None);
     let white = b(0xFFFFFF)?;
     let dim = b(0xCFCFCF)?;
@@ -4103,6 +4104,12 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             }
             ui.hits = hits;
             return Ok(());
+        }
+
+        // a new page rises into place and fades in (Windows' page transition, ~250 ms)
+        let enter = page_enter();
+        if enter < 1.0 {
+            rt.SetTransform(&windows_numerics::Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 28.0 * (1.0 - enter) });
         }
 
         // ---- page title (breadcrumb on sub-pages) ----
@@ -4619,6 +4626,11 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             hits.push((r, Hit::Row(i)));
         }
         rt.PopAxisAlignedClip();
+        if enter < 1.0 {
+            rt.SetTransform(&windows_numerics::Matrix3x2::identity());
+            let fade = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0x20 as f32 / 255.0, g: 0x20 as f32 / 255.0, b: 0x20 as f32 / 255.0, a: 1.0 - enter }, None)?;
+            rt.FillRectangle(&rect(CARD_X - 20.0, 46.0, cw, ch), &fade);
+        }
         ui.hits = hits;
         Ok(())
     })
@@ -4710,6 +4722,23 @@ fn apply_slider(i: usize, f: f32, commit: bool) {
 }
 
 const T_GLIDE: usize = 0x6C2;
+const T_PAGE: usize = 0x6C5;
+/// When the page on screen was opened (for its entrance).
+static PAGE_T0: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+/// How far a newly opened page is into its entrance, 0..1 (eased); 1 when it is still.
+fn page_enter() -> f32 {
+    static STILL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *STILL.get_or_init(|| std::env::args().any(|a| a.starts_with("--snapshot"))) {
+        return 1.0; // off-screen pictures show the page at rest
+    }
+    match *PAGE_T0.lock().unwrap() {
+        Some(t0) => {
+            let k = (t0.elapsed().as_millis() as f32 / 250.0).min(1.0);
+            1.0 - (1.0 - k).powi(3)
+        }
+        None => 1.0,
+    }
+}
 const T_SWITCH: usize = 0x6C4;
 /// A switch's knob slides over this long when flipped (Windows' own takes about this).
 const SWITCH_MS: u128 = 160;
@@ -4742,6 +4771,13 @@ fn open_link(uri: &str) {
 }
 
 fn go(page: usize) {
+    *PAGE_T0.lock().unwrap() = Some(std::time::Instant::now());
+    unsafe {
+        let h = HWND(WIN.load(Relaxed) as *mut c_void);
+        if !h.is_invalid() {
+            SetTimer(Some(h), T_PAGE, 10, None);
+        }
+    }
     UI.with(|u| {
         let mut ui = u.borrow_mut();
         ui.page = page;
@@ -5083,6 +5119,13 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let goal = (GOAL.with(|g| g.get()).unwrap_or(SCROLL.with(|sc| sc.get())) - d * 60.0).clamp(0.0, max);
             GOAL.with(|g| g.set(Some(goal)));
             SetTimer(Some(hwnd), T_GLIDE, 8, None);
+        }
+        WM_TIMER if wp.0 == T_PAGE => {
+            if page_enter() >= 1.0 {
+                *PAGE_T0.lock().unwrap() = None;
+                let _ = KillTimer(Some(hwnd), T_PAGE);
+            }
+            redraw();
         }
         WM_TIMER if wp.0 == T_SWITCH => {
             let done = SWITCH_ANIM.lock().unwrap().is_none_or(|a| a.2.elapsed().as_millis() >= SWITCH_MS);
