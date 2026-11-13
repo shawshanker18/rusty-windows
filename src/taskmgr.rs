@@ -655,6 +655,19 @@ unsafe fn draw_perf(st: &State, rt: &ID2D1DCRenderTarget, dw: &IDWriteFactory, x
 
 // ======================= input =======================
 
+/// Efficiency mode for one process: idle priority plus execution-speed throttling, as Task Manager does.
+unsafe fn efficiency(pid: u32) {
+    if pid == GetCurrentProcessId() {
+        return;
+    }
+    if let Ok(h) = OpenProcess(PROCESS_SET_INFORMATION, false, pid) {
+        let _ = SetPriorityClass(h, IDLE_PRIORITY_CLASS);
+        let st = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED, StateMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED };
+        let _ = SetProcessInformation(h, ProcessPowerThrottling, &st as *const _ as *const c_void, std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32);
+        let _ = CloseHandle(h);
+    }
+}
+
 /// Ask, then end the processes. Called with no state borrowed.
 unsafe fn confirm_and_end(hwnd: HWND, what: String, pids: Vec<u32>) {
     let text = format!("End {what}?\n\nAny unsaved work in it will be lost.");
@@ -753,6 +766,8 @@ unsafe fn row_menu(hwnd: HWND, x: i32, y: i32) {
     let has = if path.is_empty() { MF_GRAYED } else { MF_ENABLED };
     let _ = AppendMenuW(m, MF_STRING | has, 2, w!("Open file location"));
     let _ = AppendMenuW(m, MF_STRING | has, 3, w!("Properties"));
+    let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
+    let _ = AppendMenuW(m, MF_STRING, 4, w!("Efficiency mode"));
     let mut pt = POINT { x, y };
     let _ = ClientToScreen(hwnd, &mut pt);
     let pick = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, None, hwnd, None).0;
@@ -768,6 +783,14 @@ unsafe fn row_menu(hwnd: HWND, x: i32, y: i32) {
                 crate::files::request(&dir.to_string_lossy());
                 if let Ok(h) = FindWindowW(w!("shellbits_apps"), None) {
                     let _ = PostMessageW(Some(h), WM_HOTKEY, WPARAM(crate::FILES_ID as usize), LPARAM(0));
+                }
+            }
+        }
+        4 => {
+            // Windows' efficiency mode: lowest priority and power throttling (EcoQoS) for these processes
+            if MessageBoxW(Some(hwnd), &HSTRING::from(format!("Turn on efficiency mode for {what}?\n\nIt may run slower; it saves power and keeps other apps responsive.")), w!("Task Manager"), MB_OKCANCEL | MB_ICONQUESTION) == IDOK {
+                for p in &pids {
+                    efficiency(*p);
                 }
             }
         }
