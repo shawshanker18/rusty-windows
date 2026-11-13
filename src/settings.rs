@@ -3781,6 +3781,8 @@ enum Hit {
     Tile(usize),        // a device tile's Connect button
     Theme(usize),       // a theme thumbnail
     Vol(usize, usize),  // row, app: a volume mixer card's slider
+    Drop(usize),        // an option in an open drop-down list
+    DropOff,            // anywhere else while a drop-down is open: closes it
 }
 
 #[derive(Default)]
@@ -3789,6 +3791,7 @@ struct Ui {
     hover: Option<Hit>,
     drag: Option<usize>,
     drag_vol: Option<(usize, usize)>, // a mixer slider being dragged: row, app
+    drop: Option<(usize, Vec<String>, usize)>, // an open drop-down: its row, the options, the chosen one
     vals: Vec<Val>,
     query: String,
     hits: Vec<(D2D_RECT_F, Hit)>,
@@ -4631,6 +4634,30 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             let fade = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0x20 as f32 / 255.0, g: 0x20 as f32 / 255.0, b: 0x20 as f32 / 255.0, a: 1.0 - enter }, None)?;
             rt.FillRectangle(&rect(CARD_X - 20.0, 46.0, cw, ch), &fade);
         }
+        // an open drop-down: Windows' list, laid over the control with the chosen option where the box was
+        if let Some((i, opts, cur)) = ui.drop.clone() {
+            hits.push((rect(0.0, 0.0, cw, ch), Hit::DropOff));
+            let r = row_rect(page, i, cw);
+            let widest = opts.iter().map(|o| { let l = dw.CreateTextLayout(&utf16(o), &body, 900.0, 32.0); l.map(|l| { let mut m = DWRITE_TEXT_METRICS::default(); let _ = l.GetMetrics(&mut m); m.width }).unwrap_or(100.0) }).fold(0f32, f32::max);
+            let lw = (widest + 56.0).max(160.0);
+            let lh = opts.len() as f32 * 36.0 + 8.0;
+            let top = (r.top + 18.0 - 4.0 - cur as f32 * 36.0).clamp(48.0, (ch - lh - 8.0).max(48.0));
+            let lr = rect(r.right - 16.0 - lw, top, r.right - 16.0, top + lh);
+            rt.FillRoundedRectangle(&rrect(rect(lr.left - 1.0, lr.top + 2.0, lr.right + 1.0, lr.bottom + 4.0), 8.0), &rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.35 }, None)?);
+            rt.FillRoundedRectangle(&rrect(lr, 8.0), &b(0x2C2C2C)?);
+            rt.DrawRoundedRectangle(&rrect(rect(lr.left + 0.5, lr.top + 0.5, lr.right - 0.5, lr.bottom - 0.5), 8.0), &b(0x3B3B3B)?, 1.0, None);
+            for (k, o) in opts.iter().enumerate() {
+                let ir = rect(lr.left + 4.0, lr.top + 4.0 + k as f32 * 36.0, lr.right - 4.0, lr.top + 4.0 + k as f32 * 36.0 + 36.0);
+                if k == cur || hover == Some(Hit::Drop(k)) {
+                    rt.FillRoundedRectangle(&rrect(ir, 4.0), &b(if k == cur { 0x383838 } else { 0x333333 })?);
+                }
+                if k == cur {
+                    rt.FillRoundedRectangle(&rrect(rect(ir.left, ir.top + 10.0, ir.left + 3.0, ir.bottom - 10.0), 1.5), &accent);
+                }
+                txt(o, &body, rect(ir.left + 12.0, ir.top, ir.right - 8.0, ir.bottom), &white);
+                hits.push((ir, Hit::Drop(k)));
+            }
+        }
         ui.hits = hits;
         Ok(())
     })
@@ -4783,6 +4810,7 @@ fn go(page: usize) {
         ui.page = page;
         ui.vals.clear();
         ui.query.clear();
+        ui.drop = None;
     });
     SCROLL.with(|sc| sc.set(0.0));
     GOAL.with(|g| g.set(None));
@@ -4989,6 +5017,28 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), w!("ms-settings:bluetooth"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
                 }
                 Some(Hit::Vol(..)) => {} // handled on the press
+                Some(Hit::DropOff) => UI.with(|u| u.borrow_mut().drop = None),
+                Some(Hit::Drop(k)) => {
+                    let (page, picked) = UI.with(|u| {
+                        let mut ui = u.borrow_mut();
+                        let page = ui.page;
+                        let picked = ui.drop.take().map(|(i, opts, _)| {
+                            if let Some(v) = ui.vals.get_mut(i) {
+                                v.s = opts.get(k).cloned().unwrap_or_default(); // shown at once
+                            }
+                            i
+                        });
+                        (page, picked)
+                    });
+                    if let Some(i) = picked {
+                        if let Some(Kind::Choice(_, _, set)) = pages().get(page).and_then(|p| p.rows.get(i)).map(|r| r.kind) {
+                            std::thread::spawn(move || {
+                                set(k);
+                                load(page); // show what Windows actually did
+                            });
+                        }
+                    }
+                }
                 Some(Hit::Theme(k)) => {
                     // opening a .theme file is how Windows applies it
                     let file = UI.with(|u| u.borrow().vals.iter().find_map(|v| v.list.get(k).filter(|l| l.0.to_lowercase().ends_with(".theme")).map(|l| l.0.clone())));
@@ -5084,7 +5134,13 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         Kind::State(_, uri) => {
                             windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &HSTRING::from(uri), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
                         }
-                        Kind::Choice(_, options, set) | Kind::Flat(_, options, set) => {
+                        Kind::Choice(_, options, _) => {
+                            let now = UI.with(|u| u.borrow().vals.get(i).map(|v| v.s.clone()).unwrap_or_default());
+                            let opts = options();
+                            let cur = opts.iter().position(|o| *o == now).unwrap_or(0);
+                            UI.with(|u| u.borrow_mut().drop = Some((i, opts, cur)));
+                        }
+                        Kind::Flat(_, options, set) => {
                             if let Ok(m) = CreatePopupMenu() {
                                 let now = UI.with(|u| u.borrow().vals.get(i).map(|v| v.s.clone()).unwrap_or_default());
                                 for (k, o) in options().iter().enumerate() {
