@@ -560,16 +560,38 @@ fn default_pins(entries: &[Entry]) -> Vec<String> {
 
 // ---------------- search ----------------
 
-fn score(key: &str, q: &str) -> Option<u8> {
+/// How well a name matches what was typed (lower is better), or None:
+/// 0 starts with it, 1 a word starts with it, 2 every typed word starts a word ("stu code"),
+/// 3 the initials ("vsc" = Visual Studio Code), 4 contains it, 5 its letters in order ("clcltr").
+pub fn score(key: &str, q: &str) -> Option<u8> {
+    let words: Vec<&str> = key.split([' ', '-', '_', '.', '(', '&', ')']).filter(|w| !w.is_empty()).collect();
     if key.starts_with(q) {
         Some(0)
-    } else if key.split([' ', '-', '_', '.', '(', '&']).any(|w| w.starts_with(q)) {
+    } else if words.iter().any(|w| w.starts_with(q)) {
         Some(1)
-    } else if key.contains(q) {
+    } else if q.contains(' ') && q.split_whitespace().all(|t| words.iter().any(|w| w.starts_with(t))) {
         Some(2)
+    } else if q.len() >= 2 && words.len() >= q.len() && words.iter().map(|w| w.chars().next().unwrap_or(' ')).collect::<String>().starts_with(q) {
+        Some(3)
+    } else if key.contains(q) {
+        Some(4)
+    } else if q.len() >= 4 && {
+        let mut it = key.chars();
+        q.chars().filter(|c| *c != ' ').all(|c| it.any(|k| k == c))
+    } {
+        Some(5)
     } else {
         None
     }
+}
+
+/// Text made safe for a web address's query part.
+pub fn url_encode(t: &str) -> String {
+    t.bytes().map(|b| match b {
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+        b' ' => "+".into(),
+        _ => format!("%{b:02X}"),
+    }).collect()
 }
 
 fn chip_allows(chip: usize, c: Cat) -> bool {
@@ -649,7 +671,7 @@ fn layout(st: &mut State) {
             items.push(Item { kind: Kind::Best(b), r: rect(LEFT.left, y, LEFT.right, y + BEST_H) });
             y += BEST_H;
         } else {
-            items.push(Item { kind: Kind::Head("No results", false), r: rect(LEFT.left + 5.0, y, LEFT.right, y + 40.0) });
+            items.push(Item { kind: Kind::Head("No results - press Enter to search the web", false), r: rect(LEFT.left + 5.0, y, LEFT.right, y + 40.0) });
             y += 42.0;
         }
         let groups: [(&'static str, Cat); 5] = [("Apps", Cat::App), ("Settings", Cat::Setting), ("Documents", Cat::File), ("Folders", Cat::Folder), ("Photos", Cat::Photo)];
@@ -1238,8 +1260,14 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     }
                 }
                 VK_RETURN => {
-                    if let Some(i) = ST.with(|s| { let st = s.borrow(); if searching(&st) { st.sel } else { None } }) {
+                    let (pick, web) = ST.with(|s| { let st = s.borrow(); (if searching(&st) { st.sel } else { None }, (searching(&st) && st.hits.is_empty()).then(|| st.query.trim().to_string())) });
+                    if let Some(i) = pick {
                         launch(hwnd, i, w!("open"));
+                    } else if let Some(q) = web {
+                        // nothing on this PC matched: the web, in your default browser (only when you press Enter)
+                        hide(hwnd);
+                        let url = format!("https://www.bing.com/search?q={}", url_encode(&q));
+                        ShellExecuteW(None, w!("open"), &HSTRING::from(url), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
                     }
                     return LRESULT(0);
                 }
@@ -2274,6 +2302,19 @@ pub unsafe fn update_search_rect() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn search_ranking() {
+        use super::score;
+        assert_eq!(score("calculator", "calc"), Some(0));
+        assert_eq!(score("visual studio code", "code"), Some(1));
+        assert_eq!(score("visual studio code", "stu code"), Some(2));
+        assert_eq!(score("visual studio code", "vsc"), Some(3));
+        assert_eq!(score("notepad", "tepa"), Some(4));
+        assert_eq!(score("calculator", "clcltr"), Some(5));
+        assert_eq!(score("calculator", "zzz"), None);
+        assert_eq!(super::url_encode("rust & go?"), "rust+%26+go%3F");
+    }
+
     use super::rust_app;
     #[test]
     fn apps_with_a_rust_replacement() {
