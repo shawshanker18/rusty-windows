@@ -927,6 +927,8 @@ pub(crate) fn rust_app(target: &str) -> Option<i32> {
         Some(crate::CALC_ID)
     } else if t.starts_with("windows.immersivecontrolpanel_") || t == "ms-settings:" || crate::settings::page_for_uri(t).is_some() {
         Some(crate::SETTINGS_ID)
+    } else if matches!(t, "wt" | "wt.exe") || t.starts_with("microsoft.windowsterminal_") {
+        Some(crate::TERMINAL_ID)
     } else if matches!(t, "taskmgr" | "taskmgr.exe") || t.ends_with(r"\system32\taskmgr.exe") {
         Some(crate::TASKMGR_ID)
     } else if crate::photos::is_picture(t) && std::path::Path::new(t).is_file() {

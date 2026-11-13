@@ -246,7 +246,7 @@ pub static DESKTOP_UP: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// Show desktop leaves the shell's own surfaces alone (desktop, wallpaper, taskbar, panels): only
 /// app windows go down, ours included (Settings, File Explorer, Claude).
 pub fn minimisable(class: &str) -> bool {
-    !class.starts_with("shellbits_") || matches!(class, "shellbits_settings" | "shellbits_files" | "shellbits_claude" | "shellbits_photos" | "shellbits_taskmgr" | "shellbits_calc" | "shellbits_notepad")
+    !class.starts_with("shellbits_") || matches!(class, "shellbits_settings" | "shellbits_files" | "shellbits_claude" | "shellbits_photos" | "shellbits_taskmgr" | "shellbits_calc" | "shellbits_notepad" | "shellbits_terminal")
 }
 
 /// Win+D / the taskbar corner: minimize everything, or bring it all back.

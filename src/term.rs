@@ -207,6 +207,11 @@ impl Screen {
         v
     }
 
+    /// Where the cursor is: (line in `runs`, column).
+    pub fn cursor(&self) -> (usize, usize) {
+        (self.history_cells.len() + self.cy, self.cx)
+    }
+
     /// The same lines as `lines`, each as runs of (text, colour).
     pub fn runs(&self) -> Vec<Vec<(String, u8)>> {
         let rows: Vec<Vec<Cell>> = self.grid.iter().map(|r| trimmed(r)).collect();
