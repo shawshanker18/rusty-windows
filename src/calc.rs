@@ -760,13 +760,13 @@ unsafe fn press(hwnd: HWND, h: Hit) {
         // the menus run their own message loop, so nothing of ours is borrowed while they are open
         Hit::Menu => {
             let now = ST.with(|st| { let st = st.borrow(); if st.tool > 0 { st.tool as usize + 1 } else { st.calc.sci as usize } });
-            let items = ["Standard", "Scientific", "Programmer", "Date calculation", "Length", "Temperature"];
+            let items: Vec<&str> = ["Standard", "Scientific"].into_iter().chain(crate::calctools::NAMES).collect();
             if let Some(i) = menu(hwnd, s, MENU.left, MENU.bottom, &items, Some(now)) {
                 let angle = ST.with(|st| {
                     let st = &mut *st.borrow_mut();
                     st.tool = if i >= 2 { i as u8 - 1 } else { 0 };
                     if i >= 4 {
-                        st.tools.units = if i == 4 { [5, 2] } else { [0, 1] }; // feet -> metres, Celsius -> Fahrenheit
+                        st.tools.units = if i == 4 { [5, 2] } else { [0, 1] }; // feet -> metres; the others first -> second unit
                     }
                     if i < 2 {
                         set_mode(st, i == 1);

@@ -338,6 +338,19 @@ pub fn show_desktop(toggle: bool) {
 }
 
 /// Win+<key> while we are the shell. Returns true if we handled it.
+/// Win+Shift+M: every minimised app window comes back.
+unsafe fn restore_minimised() {
+    unsafe extern "system" fn each(h: HWND, _: LPARAM) -> windows::core::BOOL {
+        let mut buf = [0u16; 128];
+        let n = GetClassNameW(h, &mut buf) as usize;
+        if IsWindowVisible(h).as_bool() && IsIconic(h).as_bool() && minimisable(&String::from_utf16_lossy(&buf[..n])) {
+            let _ = ShowWindowAsync(h, SW_RESTORE);
+        }
+        true.into()
+    }
+    let _ = EnumWindows(Some(each), LPARAM(0));
+}
+
 /// Win+Home: every app window but the one in front goes down.
 unsafe fn minimise_others() {
     unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> windows::core::BOOL {
@@ -414,6 +427,13 @@ pub fn hotkey(vk: u32, shift: bool) -> bool {
             (b'D', false) => show_desktop(true),
             (b'M', false) => show_desktop(false),
             (0x24, false) => minimise_others(),
+            (b'M', true) => restore_minimised(),
+            (0x31..=0x39, false) => {
+                // Win+1..9: the taskbar's app in that place (start it, switch to it, or minimise it)
+                if let Ok(tb) = FindWindowW(w!("Shell_TrayWnd"), None) {
+                    let _ = PostMessageW(Some(tb), WM_APP + 90, WPARAM((vk - 0x31) as usize), LPARAM(0));
+                }
+            }
             (0x13, false) => open(w!("ms-settings:about")),
             (0xBC, false) => show_desktop(true), // peek; the release brings the windows back
             (0x25 | 0x27, true) => {

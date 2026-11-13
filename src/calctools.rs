@@ -10,7 +10,7 @@ use windows::Win32::Graphics::DirectWrite::*;
 use crate::flyout::{rect, rrect, utf16};
 use crate::quick::rgb;
 
-pub const NAMES: [&str; 4] = ["Programmer", "Date calculation", "Length", "Temperature"];
+pub const NAMES: [&str; 14] = ["Programmer", "Date calculation", "Length", "Temperature", "Volume", "Weight and mass", "Energy", "Area", "Speed", "Time", "Power", "Data", "Pressure", "Angle"];
 
 // ======================= Programmer =======================
 
@@ -144,6 +144,22 @@ pub fn date_diff(a: (i64, i64, i64), b: (i64, i64, i64)) -> (String, i64) {
 /// Length units with their size in metres.
 pub const LENGTH: [(&str, f64); 9] = [("Millimetres", 0.001), ("Centimetres", 0.01), ("Metres", 1.0), ("Kilometres", 1000.0), ("Inches", 0.0254), ("Feet", 0.3048), ("Yards", 0.9144), ("Miles", 1609.344), ("Nautical miles", 1852.0)];
 pub const TEMPERATURE: [&str; 3] = ["Celsius", "Fahrenheit", "Kelvin"];
+// every other converter: each unit's size in one base unit, in Calculator's order
+pub const VOLUME: [(&str, f64); 10] = [("Millilitres", 0.001), ("Litres", 1.0), ("Cubic metres", 1000.0), ("Teaspoons (US)", 0.00492892), ("Tablespoons (US)", 0.0147868), ("Fluid ounces (US)", 0.0295735), ("Cups (US)", 0.24), ("Pints (US)", 0.473176), ("Quarts (US)", 0.946353), ("Gallons (US)", 3.78541)];
+pub const WEIGHT: [(&str, f64); 8] = [("Milligrams", 0.000001), ("Grams", 0.001), ("Kilograms", 1.0), ("Metric tonnes", 1000.0), ("Ounces", 0.0283495), ("Pounds", 0.453592), ("Stone", 6.35029), ("Short tons (US)", 907.185)];
+pub const ENERGY: [(&str, f64); 7] = [("Joules", 1.0), ("Kilojoules", 1000.0), ("Thermal calories", 4.184), ("Food calories", 4184.0), ("Watt-hours", 3600.0), ("Kilowatt-hours", 3_600_000.0), ("British thermal units", 1055.06)];
+pub const AREA: [(&str, f64); 9] = [("Square millimetres", 0.000001), ("Square centimetres", 0.0001), ("Square metres", 1.0), ("Hectares", 10000.0), ("Square kilometres", 1_000_000.0), ("Square inches", 0.00064516), ("Square feet", 0.092903), ("Acres", 4046.86), ("Square miles", 2_589_988.0)];
+pub const SPEED: [(&str, f64); 6] = [("Metres per second", 1.0), ("Kilometres per hour", 0.277778), ("Miles per hour", 0.44704), ("Feet per second", 0.3048), ("Knots", 0.514444), ("Mach", 340.3)];
+pub const TIME: [(&str, f64); 8] = [("Milliseconds", 0.001), ("Seconds", 1.0), ("Minutes", 60.0), ("Hours", 3600.0), ("Days", 86400.0), ("Weeks", 604800.0), ("Years", 31_557_600.0), ("Microseconds", 0.000001)];
+pub const POWER: [(&str, f64); 5] = [("Watts", 1.0), ("Kilowatts", 1000.0), ("Horsepower (US)", 745.7), ("Foot-pounds/minute", 0.0225970), ("BTUs/minute", 17.5843)];
+pub const DATA: [(&str, f64); 9] = [("Bits", 0.125), ("Bytes", 1.0), ("Kilobytes", 1000.0), ("Kibibytes", 1024.0), ("Megabytes", 1e6), ("Mebibytes", 1_048_576.0), ("Gigabytes", 1e9), ("Gibibytes", 1_073_741_824.0), ("Terabytes", 1e12)];
+pub const PRESSURE: [(&str, f64); 6] = [("Pascals", 1.0), ("Kilopascals", 1000.0), ("Bars", 100000.0), ("Atmospheres", 101325.0), ("Millimetres of mercury", 133.322), ("Pounds per square inch", 6894.76)];
+pub const ANGLE: [(&str, f64); 3] = [("Degrees", 1.0), ("Radians", 57.29577951308232), ("Gradians", 0.9)];
+
+/// The unit table of a converter page (tool numbers as in NAMES, plus one).
+pub fn table(tool: u8) -> &'static [(&'static str, f64)] {
+    match tool { 3 => &LENGTH, 5 => &VOLUME, 6 => &WEIGHT, 7 => &ENERGY, 8 => &AREA, 9 => &SPEED, 10 => &TIME, 11 => &POWER, 12 => &DATA, 13 => &PRESSURE, _ => &ANGLE }
+}
 
 pub fn convert_length(v: f64, from: usize, to: usize) -> f64 {
     v * LENGTH[from].1 / LENGTH[to].1
@@ -226,14 +242,18 @@ impl Tools {
     pub fn result(&self, tool: u8) -> String {
         let v: f64 = self.input.parse().unwrap_or(0.0);
         match tool {
-            3 => tidy(convert_length(v, self.units[0], self.units[1])),
+            0..=2 => String::new(),
             4 => tidy(convert_temperature(v, self.units[0].min(2), self.units[1].min(2))),
-            _ => String::new(),
+            t => {
+                let tb = table(t);
+                let (a, b) = (self.units[0].min(tb.len() - 1), self.units[1].min(tb.len() - 1));
+                tidy(v * tb[a].1 / tb[b].1)
+            }
         }
     }
 
     pub fn unit_names(tool: u8) -> Vec<&'static str> {
-        if tool == 3 { LENGTH.iter().map(|u| u.0).collect() } else { TEMPERATURE.to_vec() }
+        if tool == 4 { TEMPERATURE.to_vec() } else { table(tool).iter().map(|u| u.0).collect() }
     }
 }
 
@@ -406,6 +426,12 @@ mod tests {
         assert_eq!(tidy(convert_length(12.0, 4, 5)), "1"); // 12 in = 1 ft
         assert_eq!(tidy(convert_temperature(100.0, 0, 1)), "212");
         assert_eq!(tidy(convert_temperature(0.0, 0, 2)), "273.15");
+        let mut t2 = Tools { input: "1".into(), units: [5, 2], ..Default::default() };
+        assert_eq!(t2.result(6), "0.453592"); // a pound in kilograms
+        t2.units = [6, 4];
+        assert_eq!(t2.result(12), "1000"); // a gigabyte in megabytes
+        t2.units = [1, 0];
+        assert_eq!(t2.result(14), "57.29577951"); // a radian in degrees
         let mut t = Tools::default();
         t.key(3, 'X');
         for k in "2.5".chars() { t.key(3, k); }

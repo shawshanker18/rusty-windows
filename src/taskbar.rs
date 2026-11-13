@@ -654,6 +654,28 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             ST.with(|s| refresh(&mut s.borrow_mut()));
             SetTimer(Some(hwnd), T_TICK, 1000, None);
         }
+        m if m == WM_APP + 90 => {
+            // Win+1..9 from the keyboard hook: the app in that place on the bar
+            // what to do is read first; the window calls happen with nothing borrowed
+            let pick = ST.with(|s| s.try_borrow().ok().and_then(|st| st.apps.get(wp.0).map(|a| (a.windows.first().copied(), a.icon.clone(), st.active.as_deref() == Some(a.key.as_str())))));
+            match pick {
+                // starting waits for the program's window: not on the taskbar's own thread
+                Some((None, target, _)) => _ = std::thread::spawn(move || unsafe {
+                    let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+                    crate::launcher::start_front(&target, "", "open");
+                }),
+                Some((Some(h), _, front)) => {
+                    if front && !IsIconic(h).as_bool() {
+                        let _ = ShowWindow(h, SW_MINIMIZE);
+                    } else {
+                        if IsIconic(h).as_bool() { let _ = ShowWindow(h, SW_RESTORE); }
+                        crate::flyout::force_foreground(h);
+                    }
+                }
+                None => {}
+            }
+            return LRESULT(0);
+        }
         WM_TIMER => {
             ST.with(|s| refresh(&mut s.borrow_mut()));
             let _ = InvalidateRect(Some(hwnd), None, false);

@@ -1800,8 +1800,8 @@ static SWALLOW_V_UP: AtomicBool = AtomicBool::new(false);
 static SWALLOW_SPACE_UP: AtomicBool = AtomicBool::new(false);
 static SWALLOW_DOT_UP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static SWALLOW_VK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-// + Win+Home, Win+Pause, Win+comma, Win+Shift+Left/Right
-const SHELL_KEYS: [(u32, bool); 15] = [(0x24, false), (0x13, false), (0xBC, false), (0x25, true), (0x27, true), (b'E' as u32, false), (b'I' as u32, false), (b'S' as u32, true), (b'D' as u32, false), (b'M' as u32, false), (b'L' as u32, false), (0x25, false), (0x26, false), (0x27, false), (0x28, false)];
+// + Win+Home, Win+Pause, Win+comma, Win+Shift+Left/Right, Win+Shift+M, Win+1..9
+const SHELL_KEYS: [(u32, bool); 25] = [(b'M' as u32, true), (0x31, false), (0x32, false), (0x33, false), (0x34, false), (0x35, false), (0x36, false), (0x37, false), (0x38, false), (0x39, false), (0x24, false), (0x13, false), (0xBC, false), (0x25, true), (0x27, true), (b'E' as u32, false), (b'I' as u32, false), (b'S' as u32, true), (b'D' as u32, false), (b'M' as u32, false), (b'L' as u32, false), (0x25, false), (0x26, false), (0x27, false), (0x28, false)];
 static SWALLOW_R_UP: AtomicBool = AtomicBool::new(false);
 static SWALLOW_ESC_UP: AtomicBool = AtomicBool::new(false);
 static RCLICK_START: AtomicBool = AtomicBool::new(false);
