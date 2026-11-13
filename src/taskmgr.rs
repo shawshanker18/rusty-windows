@@ -398,7 +398,7 @@ unsafe fn icon(st: &mut State, key: &str, path: &str) -> Option<ID2D1Bitmap> {
 unsafe fn make_rt(st: &mut State) -> windows::core::Result<()> {
     if st.rt.is_none() {
         let f: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-        let props = D2D1_RENDER_TARGET_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, ..Default::default() };
+        let props = D2D1_RENDER_TARGET_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, r#type: crate::flyout::rt_type(), ..Default::default() };
         st.rt = Some(f.CreateDCRenderTarget(&props)?);
         st.dw = Some(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?);
         st.icons.clear();

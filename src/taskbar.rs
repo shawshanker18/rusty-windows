@@ -78,6 +78,7 @@ const TRAY: [(Tray, f32, f32); 8] = [
 enum Hit {
     Start,
     Search,
+    TaskView,
     App(usize),
     Tray(Tray),
 }
@@ -229,12 +230,40 @@ fn adv(name: windows::core::PCWSTR) -> Option<u32> {
     crate::qsx::reg_dword(w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"), name)
 }
 
+/// Settings > Taskbar > Search: 0 hidden, 1 icon only, 3 icon and label, 2 (default) the box.
+pub fn search_w_for(mode: u32) -> f32 {
+    match mode {
+        0 => 0.0,
+        1 => 40.0,
+        3 => 96.0,
+        _ => SEARCH_W,
+    }
+}
+
+fn search_mode() -> u32 {
+    crate::qsx::reg_dword(w!(r"Software\Microsoft\Windows\CurrentVersion\Search"), w!("SearchboxTaskbarMode")).unwrap_or(2)
+}
+
+/// Left edges of the search control, the Task View button (when shown) and the first app, after Start at x0.
+fn lay(x0: f32) -> (f32, f32, Option<f32>, f32) {
+    let sw = search_w_for(search_mode());
+    let sx = x0 + START_W + GAP;
+    let mut ax = if sw > 0.0 { sx + sw + GAP } else { sx };
+    let tv = (adv(w!("ShowTaskViewButton")) != Some(0)).then(|| {
+        let t = ax;
+        ax += APP_W;
+        t
+    });
+    (sx, sw, tv, ax)
+}
+
 /// Where the Start button goes: centred with the apps, or at the left edge ("Taskbar alignment: Left").
 fn center_x(st: &State, w: f32) -> f32 {
     if adv(w!("TaskbarAl")) == Some(0) {
         return 12.0;
     }
-    let total = START_W + GAP + SEARCH_W + GAP + APP_W * st.apps.len() as f32;
+    let (_, _, _, ax) = lay(0.0);
+    let total = ax + APP_W * st.apps.len() as f32;
     ((w - total) / 2.0).round()
 }
 
@@ -265,11 +294,14 @@ fn hit_test(st: &State, w: f32, x: f32, y: f32) -> Option<Hit> {
     if (x0..x0 + START_W).contains(&x) {
         return Some(Hit::Start);
     }
-    let sx = x0 + START_W + GAP;
-    if (sx..sx + SEARCH_W).contains(&x) && (8.0..40.0).contains(&y) {
+    let (sx, sw, tv, ax) = lay(x0);
+    if (sx..sx + sw).contains(&x) && (4.0..44.0).contains(&y) {
         return Some(Hit::Search);
     }
-    let ax = sx + SEARCH_W + GAP;
+    if let Some(t) = tv.filter(|t| (*t..*t + APP_W).contains(&x)) {
+        let _ = t;
+        return Some(Hit::TaskView);
+    }
     for i in 0..st.apps.len() {
         let l = ax + i as f32 * APP_W;
         if (l..l + APP_W).contains(&x) {
@@ -399,7 +431,7 @@ unsafe fn gfx(st: &mut State) -> windows::core::Result<()> {
     }
     let f: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
     let props = D2D1_RENDER_TARGET_PROPERTIES {
-        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, r#type: crate::flyout::rt_type(),
         ..Default::default()
     };
     let rt = f.CreateDCRenderTarget(&props)?;
@@ -466,17 +498,32 @@ unsafe fn draw(st: &mut State, mem: HDC, rc: &RECT, dpi: f32) -> windows::core::
         rt.FillRoundedRectangle(&rrect(rect(lx + dx, ly + dy, lx + dx + 11.0, ly + dy + 11.0), 1.0), &grad);
     }
 
-    // ---- Search pill ----
-    let sx = x0 + START_W + GAP;
-    let sr = rect(sx, 8.0, sx + SEARCH_W, 40.0);
-    rt.FillRoundedRectangle(&rrect(sr, 16.0), &brush(if st.hover == Some(Hit::Search) { C_PILL_EDGE } else { C_PILL })?);
-    rt.DrawRoundedRectangle(&rrect(rect(sr.left + 0.5, sr.top + 0.5, sr.right - 0.5, sr.bottom - 0.5), 15.5), &brush(C_PILL_EDGE)?, 1.0, None);
+    // ---- Search: box, icon and label, icon only, or nothing (Settings > Taskbar) ----
+    let (sx, sw, tv, ax) = lay(x0);
     let grey = brush(C_SEARCH_TEXT)?;
-    icon(0xE721, rect(sx + 10.0, 8.0, sx + 30.0, 40.0), &grey);
-    text("Search", &body, rect(sx + 37.0, 8.0, sx + SEARCH_W - 10.0, 40.0), &grey);
+    if sw >= 96.0 {
+        let sr = rect(sx, 8.0, sx + sw, 40.0);
+        rt.FillRoundedRectangle(&rrect(sr, 16.0), &brush(if st.hover == Some(Hit::Search) { C_PILL_EDGE } else { C_PILL })?);
+        rt.DrawRoundedRectangle(&rrect(rect(sr.left + 0.5, sr.top + 0.5, sr.right - 0.5, sr.bottom - 0.5), 15.5), &brush(C_PILL_EDGE)?, 1.0, None);
+        icon(0xE721, rect(sx + 10.0, 8.0, sx + 30.0, 40.0), &grey);
+        text("Search", &body, rect(sx + 37.0, 8.0, sx + sw - 10.0, 40.0), &grey);
+    } else if sw > 0.0 {
+        let r = rect(sx, 4.0, sx + sw, 44.0);
+        if st.hover == Some(Hit::Search) {
+            rt.FillRoundedRectangle(&rrect(r, 4.0), &brush(C_HOVER)?);
+        }
+        icon(0xE721, r, &brush(rgb(0xFFFFFF))?);
+    }
+    if let Some(t) = tv {
+        // Task View: two overlapping windows
+        let r = rect(t + 2.0, 4.0, t + APP_W - 2.0, 44.0);
+        if st.hover == Some(Hit::TaskView) {
+            rt.FillRoundedRectangle(&rrect(r, 4.0), &brush(C_HOVER)?);
+        }
+        icon(0xE7C4, r, &brush(rgb(0xFFFFFF))?);
+    }
 
     // ---- running apps ----
-    let ax = sx + SEARCH_W + GAP;
     let _bp = D2D1_BITMAP_PROPERTIES {
         pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
         dpiX: 96.0,
@@ -607,9 +654,9 @@ unsafe fn paint(hwnd: HWND) {
                 let sc = GetDpiForWindow(hwnd) as f32 / 96.0;
                 let mut wr = RECT::default();
                 let _ = GetWindowRect(hwnd, &mut wr);
-                let sx = center_x(&st, (wr.right - wr.left) as f32 / sc) + START_W + GAP;
+                let (sx, sw, _, _) = lay(center_x(&st, (wr.right - wr.left) as f32 / sc));
                 let px = |v: f32| (v * sc).round() as i32;
-                for (a, v) in crate::launcher::ZONES[1].iter().zip([wr.left + px(sx), wr.top + px(8.0), wr.left + px(sx + SEARCH_W), wr.top + px(40.0)]) {
+                for (a, v) in crate::launcher::ZONES[1].iter().zip([wr.left + px(sx), wr.top + px(8.0), wr.left + px(sx + sw), wr.top + px(40.0)]) {
                     a.store(v, Relaxed);
                 }
             }
@@ -719,7 +766,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                             let sc = GetDpiForWindow(hwnd) as f32 / 96.0;
                             let mut wr = RECT::default();
                             let _ = GetWindowRect(hwnd, &mut wr);
-                            let cx = center_x(&st, w) + START_W + GAP + SEARCH_W + GAP + (i as f32 + 0.5) * APP_W;
+                            let cx = lay(center_x(&st, w)).3 + (i as f32 + 0.5) * APP_W;
                             (win, wr.left + (cx * sc) as i32, wr.top)
                         }),
                         _ => None,
@@ -747,6 +794,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let hit = ST.with(|s| hit_test(&s.borrow(), w, x, y));
             let launcher = HWND(crate::launcher::LAUNCHER.load(Relaxed) as *mut c_void);
             match hit {
+                Some(Hit::TaskView) => crate::alttab::task_view(),
                 Some(Hit::Start) => { let _ = PostMessageW(Some(launcher), crate::launcher::WM_TOGGLE, WPARAM(0), LPARAM(0)); }
                 Some(Hit::Search) => { let _ = PostMessageW(Some(launcher), crate::launcher::WM_TOGGLE, WPARAM(1), LPARAM(0)); }
                 Some(Hit::App(i)) => {

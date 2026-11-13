@@ -325,7 +325,7 @@ unsafe fn draw_picker(dc: HDC, rc: &RECT, s: f32, hover: Option<(usize, usize)>,
     use crate::flyout::{rect, rrect, utf16};
     use crate::quick::rgb;
     let f: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-    let props = D2D1_RENDER_TARGET_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, ..Default::default() };
+    let props = D2D1_RENDER_TARGET_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, r#type: crate::flyout::rt_type(), ..Default::default() };
     let rt = f.CreateDCRenderTarget(&props)?;
     rt.BindDC(dc, rc)?;
     rt.SetDpi(96.0 * s, 96.0 * s);
@@ -364,7 +364,7 @@ unsafe fn draw_assist(dc: HDC, rc: &RECT, s: f32, cards: &[((f32, f32, f32, f32)
     use crate::flyout::{rect, rrect, utf16};
     use crate::quick::rgb;
     let f: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-    let props = D2D1_RENDER_TARGET_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, ..Default::default() };
+    let props = D2D1_RENDER_TARGET_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, r#type: crate::flyout::rt_type(), ..Default::default() };
     let rt = f.CreateDCRenderTarget(&props)?;
     rt.BindDC(dc, rc)?;
     rt.SetDpi(96.0 * s, 96.0 * s);

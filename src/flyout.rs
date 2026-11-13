@@ -368,7 +368,7 @@ pub fn reset_gfx() {
 unsafe fn make_gfx() -> windows::core::Result<Gfx> {
     let f: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
     let props = D2D1_RENDER_TARGET_PROPERTIES {
-        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, r#type: crate::flyout::rt_type(),
         ..Default::default()
     };
     let rt = f.CreateDCRenderTarget(&props)?;
@@ -834,4 +834,12 @@ pub(crate) fn paint_log(what: &str, t0: std::time::Instant) {
             let _ = writeln!(f, "{what} {:.1}", t0.elapsed().as_secs_f64() * 1000.0);
         }
     }
+}
+
+/// Render target type for app windows: software. Measured on File Explorer: the GPU target cost ~450 ms
+/// on a window's first paint (device creation) against ~50 ms, and ~10 ms a frame either way after.
+/// SHELLBITS_D2D_HW=1 brings the GPU target back for comparison.
+pub(crate) fn rt_type() -> windows::Win32::Graphics::Direct2D::D2D1_RENDER_TARGET_TYPE {
+    use windows::Win32::Graphics::Direct2D::*;
+    if std::env::var_os("SHELLBITS_D2D_HW").is_some() { D2D1_RENDER_TARGET_TYPE_DEFAULT } else { D2D1_RENDER_TARGET_TYPE_SOFTWARE }
 }

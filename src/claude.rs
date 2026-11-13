@@ -1789,7 +1789,7 @@ struct Gfx {
 unsafe fn make_gfx() -> windows::core::Result<Gfx> {
     let f: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
     let props = D2D1_RENDER_TARGET_PROPERTIES {
-        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
+        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE }, r#type: crate::flyout::rt_type(),
         ..Default::default()
     };
     let rt = f.CreateDCRenderTarget(&props)?;
@@ -3371,6 +3371,12 @@ fn folder_label(cwd: &str) -> String {
 // ======================= window =======================
 
 unsafe fn paint(hwnd: HWND) {
+    let t0 = std::time::Instant::now();
+    paint_inner(hwnd);
+    crate::flyout::paint_log("claude", t0);
+}
+
+unsafe fn paint_inner(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
     let hdc = BeginPaint(hwnd, &mut ps);
     let mut rc = RECT::default();

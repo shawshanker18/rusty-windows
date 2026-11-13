@@ -134,7 +134,7 @@ unsafe fn draw(dc: HDC, rc: &RECT, s: f32, title: &str) -> windows::core::Result
     use crate::flyout::{rect, utf16};
     use crate::quick::rgb;
     let f: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-    let props = D2D1_RENDER_TARGET_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, ..Default::default() };
+    let props = D2D1_RENDER_TARGET_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, r#type: crate::flyout::rt_type(), ..Default::default() };
     let rt = f.CreateDCRenderTarget(&props)?;
     rt.BindDC(dc, rc)?;
     rt.SetDpi(96.0 * s, 96.0 * s);

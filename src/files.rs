@@ -171,6 +171,16 @@ static THUMB_DONE: std::sync::Mutex<Vec<(String, (u32, u32, Vec<u8>))>> = std::s
 static THUMB_WORKER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Ask for a 48px image of `path` under `key`; one worker thread makes them in order and repaints.
+/// Move finished icons and thumbnails from the worker into the window's caches.
+fn take_done(ui: &mut Ui) {
+    for (k, im) in THUMB_DONE.lock().unwrap().drain(..) {
+        match k.strip_prefix("i16:") {
+            Some(k) => { ui.icons.insert(k.to_string(), im.2); }
+            None => { ui.big.insert(k, im); }
+        }
+    }
+}
+
 fn want_thumb(key: String, path: String) {
     THUMB_QUEUE.lock().unwrap().push((key, path));
     if THUMB_WORKER.swap(true, Relaxed) {
@@ -181,7 +191,12 @@ fn want_thumb(key: String, path: String) {
         loop {
             let next = THUMB_QUEUE.lock().unwrap().pop(); // newest first: what is on screen now
             let Some((key, path)) = next else { break };
-            let im = image(&path, 48, SIIGBF_RESIZETOFIT).unwrap_or((0, 0, Vec::new()));
+            // "i16:" keys are the 16px list icons, the rest 48px icons / thumbnails
+            let im = if key.starts_with("i16:") {
+                image(&path, 16, SIIGBF_ICONONLY).filter(|i| i.0 == 16 && i.1 == 16).unwrap_or((0, 0, Vec::new()))
+            } else {
+                image(&path, 48, SIIGBF_RESIZETOFIT).unwrap_or((0, 0, Vec::new()))
+            };
             THUMB_DONE.lock().unwrap().push((key, im));
             let _ = PostMessageW(Some(HWND(WIN.load(Relaxed) as *mut c_void)), WM_APP + 78, WPARAM(0), LPARAM(0));
         }
@@ -482,7 +497,7 @@ fn load(ui: &mut Ui) {
     ui.scroll = 0.0;
     ui.scroll_goal = None;
     unsafe {
-        let name = if ui.path == THIS_PC { THIS_PC.to_string() } else { std::path::Path::new(&ui.path).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| ui.path.clone()) };
+        let name = tab_title(&ui.path);
         let _ = SetWindowTextW(HWND(WIN.load(Relaxed) as *mut c_void), &HSTRING::from(name));
     }
 }
@@ -490,8 +505,8 @@ fn load(ui: &mut Ui) {
 fn refilter(ui: &mut Ui) {
     let q = ui.filter.to_lowercase();
     ui.entries = ui.all.iter().filter(|e| q.is_empty() || e.name.to_lowercase().contains(&q)).cloned().collect();
-    if ui.path != HOME {
-        sort(&mut ui.entries, ui.sort.0, ui.sort.1); // Home stays as built: pinned folders, then newest opened first
+    if ui.path != HOME && ui.path != THIS_PC {
+        sort(&mut ui.entries, ui.sort.0, ui.sort.1); // This PC keeps drive-letter order, as Windows does // Home stays as built: pinned folders, then newest opened first
     }
     ui.sel = None;
     ui.more.clear();
@@ -630,6 +645,12 @@ fn close_tab(ui: &mut Ui, k: usize) -> bool {
 fn tab_title(path: &str) -> String {
     if path == THIS_PC || path == HOME {
         return path.to_string();
+    }
+    // a drive's root reads like Windows: "Windows (C:)"
+    if path.len() <= 3 && path.ends_with(":\\") {
+        if let Some(d) = drives().into_iter().find(|d| d.name.ends_with(&format!("({})", &path[..2]))) {
+            return d.name;
+        }
     }
     std::path::Path::new(path).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string())
 }
@@ -799,8 +820,10 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     };
     let icon16 = |ui: &mut Ui, key: &str, path: &str, x: f32, y: f32| {
         if !ui.icons.contains_key(key) {
-            let px = image(path, 16, SIIGBF_ICONONLY).filter(|i| i.0 == 16 && i.1 == 16).map(|i| i.2).unwrap_or_default(); // Windows' own 16px icon, untouched
-            ui.icons.insert(key.to_string(), px);
+            // Windows' own 16px icon, made on the worker thread: asking the shell for icons on this thread
+            // made the first paint of a folder take 200-700 ms
+            ui.icons.insert(key.to_string(), Vec::new());
+            want_thumb(format!("i16:{key}"), path.to_string());
         }
         if let Some(px) = ui.icons.get(key).filter(|p| p.len() == 16 * 16 * 4) {
             if let Ok(bm) = rt.CreateBitmap(D2D_SIZE_U { width: 16, height: 16 }, Some(px.as_ptr() as *const c_void), 64, &bp) {
@@ -1056,9 +1079,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         if eff_view(ui) == 3 {
             // a drive tile like Windows' This PC: big icon, name, usage bar, "N GB free of M GB"
             let bk = format!("big:{key}");
-            for (k, im) in THUMB_DONE.lock().unwrap().drain(..) {
-                ui.big.insert(k, im);
-            }
+            take_done(ui);
             if !ui.big.contains_key(&bk) {
                 ui.big.insert(bk.clone(), (0, 0, Vec::new()));
                 want_thumb(bk.clone(), p.clone());
@@ -1084,9 +1105,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             // large icons: the picture itself for pictures, else the 48px icon; name centred underneath
             // ponytail: thumbnails are made as they come into view, on this thread; a folder of big photos stutters once
             let bk = if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ico") { format!("big:{p}") } else { format!("big:{key}") };
-            for (k, im) in THUMB_DONE.lock().unwrap().drain(..) {
-                ui.big.insert(k, im);
-            }
+            take_done(ui);
             if !ui.big.contains_key(&bk) {
                 ui.big.insert(bk.clone(), (0, 0, Vec::new())); // asked for: drawn once it is made
                 want_thumb(bk.clone(), p.clone());
@@ -1191,6 +1210,7 @@ unsafe fn make_gfx() -> windows::core::Result<(ID2D1DCRenderTarget, IDWriteFacto
     let f: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
     let props = D2D1_RENDER_TARGET_PROPERTIES {
         pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+        r#type: crate::flyout::rt_type(),
         ..Default::default()
     };
     let rt = f.CreateDCRenderTarget(&props)?;
@@ -1573,7 +1593,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         // for the checks: switch the view without opening the menu (wParam 0 details, 1 icons, 2 list)
         m if m == WM_APP + 78 => {
             // a thumbnail is ready
-            UI.with(|u| { if let Ok(mut ui) = u.try_borrow_mut() { for (k, im) in THUMB_DONE.lock().unwrap().drain(..) { ui.big.insert(k, im); } } });
+            UI.with(|u| { if let Ok(mut ui) = u.try_borrow_mut() { take_done(&mut ui); } });
             redraw();
         }
         m if m == WM_APP + 77 => {
