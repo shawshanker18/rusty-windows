@@ -1011,42 +1011,7 @@ fn long_date() -> String {
 
 /// One tooltip window for the bar, shown above the pointer (dark, like Windows 11's), or hidden.
 unsafe fn show_tip(bar: HWND, text: Option<String>) {
-    use windows::Win32::UI::Controls::*;
-    static TIP: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
-    thread_local! { static TEXT: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) }; }
-    let mut tip = HWND(TIP.load(Relaxed) as *mut c_void);
-    if tip.is_invalid() {
-        let Ok(t) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, w!("tooltips_class32"), None, WINDOW_STYLE(TTS_NOPREFIX | TTS_ALWAYSTIP), 0, 0, 0, 0, Some(bar), None, None, None) else { return };
-        let _ = SetWindowTheme(t, w!("DarkMode_Explorer"), windows::core::PCWSTR::null());
-        let ti = TTTOOLINFOW { cbSize: size_of::<TTTOOLINFOW>() as u32, uFlags: TTF_TRACK | TTF_ABSOLUTE, hwnd: bar, uId: 1, ..Default::default() };
-        SendMessageW(t, TTM_ADDTOOLW, None, Some(LPARAM(&ti as *const _ as isize)));
-        TIP.store(t.0 as isize, Relaxed);
-        tip = t;
-    }
-    let mut ti = TTTOOLINFOW { cbSize: size_of::<TTTOOLINFOW>() as u32, uFlags: TTF_TRACK | TTF_ABSOLUTE, hwnd: bar, uId: 1, ..Default::default() };
-    match text {
-        Some(t) => {
-            TEXT.with(|b| {
-                let mut b = b.borrow_mut();
-                *b = t.encode_utf16().chain([0]).collect();
-                ti.lpszText = windows::core::PWSTR(b.as_mut_ptr());
-                SendMessageW(tip, TTM_UPDATETIPTEXTW, None, Some(LPARAM(&ti as *const _ as isize)));
-            });
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let mut wr = RECT::default();
-            let _ = GetWindowRect(bar, &mut wr);
-            // above the bar, centred on the pointer
-            let size = SendMessageW(tip, TTM_GETBUBBLESIZE, None, Some(LPARAM(&ti as *const _ as isize))).0;
-            let (tw, th) = ((size & 0xFFFF) as i32, ((size >> 16) & 0xFFFF) as i32);
-            let x = (pt.x - tw / 2).max(wr.left).min(wr.right - tw);
-            SendMessageW(tip, TTM_TRACKPOSITION, None, Some(LPARAM((((wr.top - th - 8) as isize & 0xFFFF) << 16) | (x as isize & 0xFFFF))));
-            SendMessageW(tip, TTM_TRACKACTIVATE, Some(WPARAM(1)), Some(LPARAM(&ti as *const _ as isize)));
-        }
-        None => {
-            SendMessageW(tip, TTM_TRACKACTIVATE, Some(WPARAM(0)), Some(LPARAM(&ti as *const _ as isize)));
-        }
-    }
+    crate::flyout::tooltip(bar, text, true);
 }
 
 /// The message Windows sends shell hook windows (RegisterShellHookWindow).

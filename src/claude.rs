@@ -1741,6 +1741,37 @@ enum Act {
     Close,
 }
 
+/// The hover text of a button (None: no tip).
+fn tip_for(a: Act) -> Option<&'static str> {
+    Some(match a {
+        Act::Tool(0) => "Terminal",
+        Act::Tool(1) => "Changes",
+        Act::Tool(2) => "Preview",
+        Act::Tool(3) => "Files",
+        Act::Tool(_) => "More",
+        Act::Panel => "Environment panel",
+        Act::New => "New session (Ctrl+N)",
+        Act::Search => "Search sessions (Ctrl+K)",
+        Act::Attach => "Attach files",
+        Act::Mic => "Voice typing (Win+H)",
+        Act::Gear => "Settings",
+        Act::ToBottom => "Scroll to the latest",
+        Act::CopyMsg(_) => "Copy",
+        Act::CopyCode(_) => "Copy code",
+        Act::Compact => "Compact this session now",
+        Act::Remote => "Remote Control",
+        Act::Model => "Model",
+        Act::Effort => "Effort",
+        Act::Mode => "Permission mode (Shift+Tab)",
+        Act::Send => "Send (Enter)",
+        Act::Stop => "Stop (Esc)",
+        Act::Min => "Minimize",
+        Act::Max => "Maximize",
+        Act::Close => "Close",
+        _ => return None,
+    })
+}
+
 #[derive(Default)]
 struct Ui {
     scroll: f32,
@@ -1931,7 +1962,23 @@ pub fn highlight(code: &str, lang: &str) -> Vec<(u32, u32, Tok)> {
 #[derive(Debug, PartialEq)]
 pub enum Seg {
     Text(String),
-    Table(Vec<Vec<String>>),
+    Table(Vec<Vec<String>>, Vec<Align>),
+}
+
+/// A table column's alignment from its `|:--|:-:|--:|` rule.
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum Align { Left, Center, Right }
+
+/// Each column's alignment from the rule line under a table's header.
+pub fn aligns(rule: &str) -> Vec<Align> {
+    rule.trim().trim_start_matches('|').trim_end_matches('|').split('|').map(|c| {
+        let c = c.trim();
+        match (c.starts_with(':'), c.ends_with(':') && c.len() > 1) {
+            (true, true) => Align::Center,
+            (false, true) => Align::Right,
+            _ => Align::Left,
+        }
+    }).collect()
 }
 
 /// Split prose into text and tables. A table is a line starting with `|`, then a `|---|---|` line, then more `|` lines.
@@ -1948,12 +1995,13 @@ pub fn tables(text: &str) -> Vec<Seg> {
             }
             prose.clear();
             let mut rows = vec![cells(lines[i])];
+            let align = aligns(lines[i + 1]);
             i += 2;
             while i < lines.len() && is_row(lines[i]) {
                 rows.push(cells(lines[i]));
                 i += 1;
             }
-            out.push(Seg::Table(rows));
+            out.push(Seg::Table(rows, align));
         } else {
             prose.push_str(lines[i]);
             prose.push('\n');
@@ -2215,7 +2263,7 @@ unsafe fn build(g: &Gfx, log: &[Entry], width: f32, ui: &Ui) -> Vec<(Item, f32)>
                                     parts.push(Part::Text(l, links));
                                 }
                             }
-                            Seg::Table(cells) => {
+                            Seg::Table(cells, align) => {
                                 // lay every cell out unconstrained to learn the columns' natural widths, then fit them
                                 let ncols = cells.iter().map(Vec::len).max().unwrap_or(0);
                                 let mut rows: Vec<Vec<(IDWriteTextLayout, Vec<(u32, u32, String)>)>> = Vec::new();
@@ -2237,6 +2285,11 @@ unsafe fn build(g: &Gfx, log: &[Entry], width: f32, ui: &Ui) -> Vec<(Item, f32)>
                                     let mut rh = 0f32;
                                     for (c, (l, _)) in row.iter().enumerate() {
                                         let _ = l.SetMaxWidth((widths[c] - CELL_PAD * 2.0).max(20.0));
+                                        let _ = l.SetTextAlignment(match align.get(c) {
+                                            Some(Align::Center) => DWRITE_TEXT_ALIGNMENT_CENTER,
+                                            Some(Align::Right) => DWRITE_TEXT_ALIGNMENT_TRAILING,
+                                            _ => DWRITE_TEXT_ALIGNMENT_LEADING,
+                                        });
                                         rh = rh.max(metrics(l).height);
                                     }
                                     h += rh + 16.0;
@@ -4370,9 +4423,17 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
                 let _ = TrackMouseEvent(&mut tme);
                 let _ = InvalidateRect(Some(hwnd), None, false);
+                // what a button does, or where a link goes, as the app shows on hover
+                let tip = match h {
+                    Some(Act::Link(i)) => UI.with(|u| u.borrow().links.get(i).cloned()),
+                    Some(a) => tip_for(a).map(String::from),
+                    None => None,
+                };
+                crate::flyout::tooltip(hwnd, tip, false);
             }
         }
         WM_MOUSELEAVE => {
+            crate::flyout::tooltip(hwnd, None, false);
             UI.with(|u| u.borrow_mut().hover = None);
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
@@ -4846,7 +4907,8 @@ mod tests {
         let t = tables("Before\n\n| Area | Match |\n|---|---|\n| Display | 100% |\n| Keypad | 99.4% |\n\nAfter");
         assert_eq!(t.len(), 3);
         assert_eq!(t[0], Seg::Text("Before".into()));
-        assert_eq!(t[1], Seg::Table(vec![vec!["Area".into(), "Match".into()], vec!["Display".into(), "100%".into()], vec!["Keypad".into(), "99.4%".into()]]));
+        assert_eq!(t[1], Seg::Table(vec![vec!["Area".into(), "Match".into()], vec!["Display".into(), "100%".into()], vec!["Keypad".into(), "99.4%".into()]], vec![Align::Left, Align::Left]));
+        assert_eq!(aligns("|:--|:-:|--:|---|"), vec![Align::Left, Align::Center, Align::Right, Align::Left]);
         assert_eq!(t[2], Seg::Text("\nAfter".into()));
         assert_eq!(tables("a | b is not a table\n| nor is this alone |"), vec![Seg::Text("a | b is not a table\n| nor is this alone |".into())]);
         assert_eq!(column_widths(&[100.0, 200.0], 400.0), vec![100.0, 200.0]);

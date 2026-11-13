@@ -631,6 +631,15 @@ fn run_hit(x: f32, y: f32) -> Option<RHit> {
     None
 }
 
+/// Windows' own Run icon (the shell's "Run..." item), at `px` pixels; made once per size.
+unsafe fn run_icon(px: u32) -> Option<Vec<u8>> {
+    thread_local! { static CACHE: std::cell::RefCell<std::collections::HashMap<u32, Option<Vec<u8>>>> = std::cell::RefCell::new(std::collections::HashMap::new()); }
+    CACHE.with(|c| c.borrow_mut().entry(px).or_insert_with(|| {
+        let wic: windows::Win32::Graphics::Imaging::IWICImagingFactory = windows::Win32::System::Com::CoCreateInstance(&windows::Win32::Graphics::Imaging::CLSID_WICImagingFactory, None, windows::Win32::System::Com::CLSCTX_INPROC_SERVER).ok()?;
+        crate::launcher::icon_pixels(&wic, "shell:::{2559a1f3-21d7-11d4-bdaf-00c04f60b9f0}", px).ok()
+    }).clone())
+}
+
 unsafe fn draw_run(g: &Gfx, hover: Option<RHit>, typed: Option<&str>) -> windows::core::Result<()> {
     let rt = &g.rt;
     let b = |c: D2D1_COLOR_F| rt.CreateSolidColorBrush(&c, None);
@@ -642,14 +651,22 @@ unsafe fn draw_run(g: &Gfx, hover: Option<RHit>, typed: Option<&str>) -> windows
     // caption (light, like the classic dialog), body, grey footer
     rt.FillRectangle(&rect(0.0, 0.0, RW, TITLE_H), &b(rgb(0xF3F3F3))?);
     rt.FillRectangle(&rect(0.0, 141.0, RW, RH), &b(rgb(0xF0F0F0))?);
-    text(&glyph(0xE8A7), &g.icon16, rect(10.0, 0.0, 26.0, TITLE_H), &b(rgb(0x0078D4))?);
+    let sc = crate::flyout::primary_scale();
+    let small = run_icon((16.0 * sc).round() as u32).and_then(|px| crate::flyout::icon_bitmap(rt, &px));
+    match small {
+        Some(bm) => rt.DrawBitmap(&bm, Some(&rect(10.0, (TITLE_H - 16.0) / 2.0, 26.0, (TITLE_H + 16.0) / 2.0)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None),
+        None => text(&glyph(0xE8A7), &g.icon16, rect(10.0, 0.0, 26.0, TITLE_H), &b(rgb(0x0078D4))?),
+    }
     text(&utf16("Run"), &g.small, rect(32.0, 0.0, 200.0, TITLE_H), &black);
     if hover == Some(RHit::Close) {
         rt.FillRectangle(&rect(RW - 46.0, 0.0, RW, TITLE_H), &b(rgb(0xC42B1C))?);
     }
     text(&glyph(0xE8BB), &g.icon10, rect(RW - 46.0, 0.0, RW, TITLE_H), &b(rgb(if hover == Some(RHit::Close) { 0xFFFFFF } else { 0x000000 }))?);
     // the Run icon and the explanation
-    text(&glyph(0xE8A7), &g.icon32, rect(12.0, 44.0, 48.0, 82.0), &b(rgb(0x0078D4))?);
+    match run_icon((32.0 * sc).round() as u32).and_then(|px| crate::flyout::icon_bitmap(rt, &px)) {
+        Some(bm) => rt.DrawBitmap(&bm, Some(&rect(14.0, 47.0, 46.0, 79.0)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None),
+        None => text(&glyph(0xE8A7), &g.icon32, rect(12.0, 44.0, 48.0, 82.0), &b(rgb(0x0078D4))?),
+    }
     text(&utf16("Type the name of a program, folder, document, or Internet resource, and Windows will open it for you."), &g.desc, rect(63.0, 48.0, RW - 14.0, 86.0), &black);
     text(&utf16("Open:"), &g.small, rect(8.0, BOX.1, BOX.0, BOX.3), &black);
     // the box: white with Windows' blue focus border, drop-down arrow at the right

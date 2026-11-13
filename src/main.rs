@@ -608,6 +608,9 @@ fn main() -> windows::core::Result<()> {
         fluent_window(wsub)?;
         let run = CreateWindowExW(WINDOW_EX_STYLE(0), w!("shellbits_run"), w!("Run"), WS_POPUP | WS_CLIPCHILDREN, 0, 0, 400, 200, None, None, Some(inst), None)?;
         winx::RUN.store(run.0 as isize, Relaxed);
+        // a dialog's rounded corners and thin system border, like Windows' own Run box
+        let round = 2u32; // DWMWCP_ROUND
+        let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(run, windows::Win32::Graphics::Dwm::DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as *const std::ffi::c_void, 4);
         let _ = PostMessageW(Some(launch), launcher::WM_PRELOAD, WPARAM(0), LPARAM(0));
         if args.iter().any(|a| a == "--taskbar") && !session::SHELL.load(Relaxed) {
             taskbar::show_preview(inst)?; // preview: sits on top of Explorer's taskbar
