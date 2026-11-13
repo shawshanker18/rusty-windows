@@ -723,6 +723,16 @@ mod icon_tests {
 /// Calculator, Notepad...). Explorer and Notepad use the same two uxtheme entry points, which are
 /// exported by number only: 135 SetPreferredAppMode(ForceDark = 2), 136 FlushMenuThemes.
 // ponytail: always dark, as the whole UI is; follow the system light/dark setting when a light theme exists
+/// uxtheme's AllowDarkModeForWindow (ordinal 133) for one window.
+pub unsafe fn allow_dark(h: windows::Win32::Foundation::HWND) {
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    let Ok(lib) = LoadLibraryW(windows::core::w!("uxtheme.dll")) else { return };
+    if let Some(f) = GetProcAddress(lib, windows::core::PCSTR(133usize as *const u8)) {
+        let f: unsafe extern "system" fn(windows::Win32::Foundation::HWND, i32) -> i32 = std::mem::transmute(f);
+        f(h, 1);
+    }
+}
+
 pub unsafe fn dark_menus() {
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     let Ok(lib) = LoadLibraryW(windows::core::w!("uxtheme.dll")) else { return };
@@ -861,7 +871,17 @@ pub(crate) unsafe fn tooltip(bar: HWND, text: Option<String>, above: bool) {
             let _ = DestroyWindow(tip);
         }
         let Ok(t) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, w!("tooltips_class32"), None, WINDOW_STYLE(TTS_NOPREFIX | TTS_ALWAYSTIP), 0, 0, 0, 0, Some(bar), None, None, None) else { return };
-        let _ = SetWindowTheme(t, w!("DarkMode_Explorer"), windows::core::PCWSTR::null());
+        // Windows 11's dark tooltip: #2B2B2B with white text and small round corners. The themed control
+        // stays light here (even with dark mode allowed), so the theme is switched off and the colours set
+        let _ = SetWindowTheme(t, w!(""), w!(""));
+        SendMessageW(t, TTM_SETTIPBKCOLOR, Some(WPARAM(0x2B2B2B)), None);
+        SendMessageW(t, TTM_SETTIPTEXTCOLOR, Some(WPARAM(0xFFFFFF)), None);
+        let font = windows::Win32::Graphics::Gdi::CreateFontW(-12 * windows::Win32::UI::HiDpi::GetDpiForWindow(bar) as i32 / 96, 0, 0, 0, 400, 0, 0, 0, windows::Win32::Graphics::Gdi::DEFAULT_CHARSET, windows::Win32::Graphics::Gdi::OUT_DEFAULT_PRECIS, windows::Win32::Graphics::Gdi::CLIP_DEFAULT_PRECIS, windows::Win32::Graphics::Gdi::CLEARTYPE_QUALITY, 0, w!("Segoe UI"));
+        SendMessageW(t, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+        let m = [6i32, 4, 6, 4]; // margins: left, top, right, bottom
+        SendMessageW(t, TTM_SETMARGIN, None, Some(LPARAM(m.as_ptr() as isize)));
+        let round = 3u32; // DWMWCP_ROUNDSMALL
+        let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(t, windows::Win32::Graphics::Dwm::DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as *const c_void, 4);
         let ti = TTTOOLINFOW { cbSize: size_of::<TTTOOLINFOW>() as u32, uFlags: TTF_TRACK | TTF_ABSOLUTE, hwnd: bar, uId: 1, ..Default::default() };
         SendMessageW(t, TTM_ADDTOOLW, None, Some(LPARAM(&ti as *const _ as isize)));
         TIP.store(t.0 as isize, Relaxed);
