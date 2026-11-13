@@ -1,6 +1,6 @@
 //! A real console behind the Claude window's Terminal pane: cmd.exe on a Windows pseudo console
 //! (ConPTY), and the small part of a VT screen that ConPTY's output needs (text, CR/LF/BS, cursor
-//! moves, erase line/screen; colours ignored).
+//! moves, erase line/screen, the 16 ANSI text colours).
 use std::sync::Mutex;
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -10,19 +10,67 @@ use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::Threading::*;
 
 /// What the console shows: lines that scrolled off the top, then the screen.
+/// A cell: the character and its colour (0 = default, 1..=16 = ANSI colour index + 1).
+type Cell = (char, u8);
+const BLANK: Cell = (' ', 0);
+
+/// Windows Terminal's "Campbell" colours, ANSI order (8 normal, 8 bright).
+pub const PALETTE: [u32; 16] = [0x0C0C0C, 0xC50F1F, 0x13A10E, 0xC19C00, 0x0037DA, 0x881798, 0x3A96DD, 0xCCCCCC, 0x767676, 0xE74856, 0x16C60C, 0xF9F1A5, 0x3B78FF, 0xB4009E, 0x61D6D6, 0xF2F2F2];
+
 pub struct Screen {
     pub cols: usize,
     pub rows: usize,
     pub history: Vec<String>,
-    grid: Vec<Vec<char>>,
+    history_cells: Vec<Vec<Cell>>,
+    grid: Vec<Vec<Cell>>,
     cx: usize,
     cy: usize,
+    fg: u8,
+    bold: bool,
     esc: String, // an escape sequence still being read
+}
+
+fn trimmed(row: &[Cell]) -> Vec<Cell> {
+    let n = row.iter().rposition(|c| c.0 != ' ').map_or(0, |i| i + 1);
+    row[..n].to_vec()
 }
 
 impl Screen {
     pub fn new(cols: usize, rows: usize) -> Self {
-        Screen { cols, rows, history: Vec::new(), grid: vec![vec![' '; cols]; rows], cx: 0, cy: 0, esc: String::new() }
+        Screen { cols, rows, history: Vec::new(), history_cells: Vec::new(), grid: vec![vec![BLANK; cols]; rows], cx: 0, cy: 0, fg: 0, bold: false, esc: String::new() }
+    }
+
+    /// New size (ConPTY redraws after a resize); rows that no longer fit go to the history.
+    pub fn resize(&mut self, cols: usize, rows: usize) {
+        let (cols, rows) = (cols.max(10), rows.max(3));
+        for row in self.grid.iter_mut() {
+            row.resize(cols, BLANK);
+        }
+        while self.grid.len() > rows {
+            if self.cy == 0 {
+                self.grid.pop();
+            } else {
+                let top = self.grid.remove(0);
+                self.push_history(top);
+                self.cy -= 1;
+            }
+        }
+        while self.grid.len() < rows {
+            self.grid.push(vec![BLANK; cols]);
+        }
+        (self.cols, self.rows) = (cols, rows);
+        self.cx = self.cx.min(cols - 1);
+        self.cy = self.cy.min(rows - 1);
+    }
+
+    fn push_history(&mut self, row: Vec<Cell>) {
+        let t = trimmed(&row);
+        self.history.push(t.iter().map(|c| c.0).collect());
+        self.history_cells.push(t);
+        if self.history.len() > 5000 {
+            self.history.remove(0);
+            self.history_cells.remove(0);
+        }
     }
 
     fn line_feed(&mut self) {
@@ -30,15 +78,52 @@ impl Screen {
             self.cy += 1;
         } else {
             let top = self.grid.remove(0);
-            self.history.push(top.iter().collect::<String>().trim_end().to_string());
-            if self.history.len() > 5000 {
-                self.history.remove(0);
-            }
-            self.grid.push(vec![' '; self.cols]);
+            self.push_history(top);
+            self.grid.push(vec![BLANK; self.cols]);
         }
     }
 
+    /// Select Graphic Rendition: only the text colour and bold are kept.
+    fn sgr(&mut self, nums: &[usize]) {
+        let mut i = 0;
+        if nums.is_empty() {
+            (self.fg, self.bold) = (0, false);
+        }
+        while i < nums.len() {
+            match nums[i] {
+                0 => (self.fg, self.bold) = (0, false),
+                1 => self.bold = true,
+                22 => self.bold = false,
+                39 => self.fg = 0,
+                n @ 30..=37 => self.fg = (n - 30) as u8 + 1,
+                n @ 90..=97 => self.fg = (n - 90) as u8 + 9,
+                38 => {
+                    match nums.get(i + 1) {
+                        Some(5) => {
+                            self.fg = nums.get(i + 2).filter(|n| **n < 16).map_or(0, |n| *n as u8 + 1);
+                            i += 2;
+                        }
+                        Some(2) => i += 4, // true colour: not kept
+                        _ => {}
+                    }
+                }
+                48 => i += if nums.get(i + 1) == Some(&5) { 2 } else { 4 },
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    fn colour(&self) -> u8 {
+        if self.bold && (1..=8).contains(&self.fg) { self.fg + 8 } else { self.fg }
+    }
+
     fn csi(&mut self, body: &str, fin: char) {
+        if fin == 'm' {
+            let nums: Vec<usize> = body.split(';').filter(|n| !n.is_empty()).map(|n| n.parse().unwrap_or(0)).collect();
+            self.sgr(&nums);
+            return;
+        }
         let nums: Vec<usize> = body.trim_start_matches('?').split(';').map(|n| n.parse().unwrap_or(0)).collect();
         let n = |i: usize, d: usize| nums.get(i).copied().filter(|v| *v > 0).unwrap_or(d);
         match fin {
@@ -52,11 +137,11 @@ impl Screen {
             'K' => {
                 let row = &mut self.grid[self.cy];
                 let (a, b) = match nums.first().copied().unwrap_or(0) { 1 => (0, self.cx + 1), 2 => (0, self.cols), _ => (self.cx, self.cols) };
-                row[a..b.min(self.cols)].iter_mut().for_each(|c| *c = ' ');
+                row[a..b.min(self.cols)].iter_mut().for_each(|c| *c = BLANK);
             }
             'X' => {
                 let end = (self.cx + n(0, 1)).min(self.cols);
-                self.grid[self.cy][self.cx..end].iter_mut().for_each(|c| *c = ' ');
+                self.grid[self.cy][self.cx..end].iter_mut().for_each(|c| *c = BLANK);
             }
             'J' => {
                 let mode = nums.first().copied().unwrap_or(0);
@@ -64,7 +149,7 @@ impl Screen {
                     for (x, c) in row.iter_mut().enumerate() {
                         let after = (y, x) >= (self.cy, self.cx);
                         if mode == 2 || mode == 3 || (mode == 0 && after) || (mode == 1 && !after) {
-                            *c = ' ';
+                            *c = BLANK;
                         }
                     }
                 }
@@ -104,7 +189,7 @@ impl Screen {
                         self.cx = 0;
                         self.line_feed();
                     }
-                    self.grid[self.cy][self.cx] = c;
+                    self.grid[self.cy][self.cx] = (c, self.colour());
                     self.cx += 1;
                 }
                 _ => {}
@@ -115,11 +200,27 @@ impl Screen {
     /// History then the screen, without the empty rows at the bottom.
     pub fn lines(&self) -> Vec<String> {
         let mut v = self.history.clone();
-        let mut rows: Vec<String> = self.grid.iter().map(|r| r.iter().collect::<String>().trim_end().to_string()).collect();
+        let mut rows: Vec<String> = self.grid.iter().map(|r| r.iter().map(|c| c.0).collect::<String>().trim_end().to_string()).collect();
         let keep = rows.iter().rposition(|r| !r.is_empty()).map_or(0, |i| i + 1).max(self.cy + 1);
         rows.truncate(keep);
         v.extend(rows);
         v
+    }
+
+    /// The same lines as `lines`, each as runs of (text, colour).
+    pub fn runs(&self) -> Vec<Vec<(String, u8)>> {
+        let rows: Vec<Vec<Cell>> = self.grid.iter().map(|r| trimmed(r)).collect();
+        let keep = rows.iter().rposition(|r| !r.is_empty()).map_or(0, |i| i + 1).max(self.cy + 1);
+        self.history_cells.iter().chain(rows[..keep].iter()).map(|row| {
+            let mut out: Vec<(String, u8)> = Vec::new();
+            for (ch, c) in row {
+                match out.last_mut() {
+                    Some(last) if last.1 == *c => last.0.push(*ch),
+                    _ => out.push((ch.to_string(), *c)),
+                }
+            }
+            out
+        }).collect()
     }
 }
 
@@ -134,6 +235,16 @@ unsafe impl Send for Console {}
 impl Console {
     pub fn alive(&self) -> bool {
         unsafe { WaitForSingleObject(self.process, 0) == WAIT_TIMEOUT }
+    }
+
+    /// Resize the pseudo console and the screen to `cols` x `rows`.
+    pub fn resize(&self, cols: usize, rows: usize) {
+        let mut sc = self.screen.lock().unwrap();
+        if (sc.cols, sc.rows) == (cols.max(10), rows.max(3)) {
+            return;
+        }
+        sc.resize(cols, rows);
+        unsafe { let _ = ResizePseudoConsole(self._pc, COORD { X: sc.cols as i16, Y: sc.rows as i16 }); }
     }
 
     pub fn write(&self, s: &str) {
@@ -214,5 +325,16 @@ mod tests {
         assert_eq!(s.lines(), ["xb", "ok", "1", "2", "3"].map(String::from).to_vec());
         s.feed("\x1b[2J");
         assert!(s.lines().iter().skip(s.history.len()).all(|l| l.is_empty()));
+    }
+
+    #[test]
+    fn colours_and_resize() {
+        let mut s = Screen::new(20, 3);
+        s.feed("a\x1b[31mred\x1b[1;32mG\x1b[0mz");
+        assert_eq!(s.runs()[0], vec![("a".to_string(), 0), ("red".into(), 2), ("G".into(), 11), ("z".into(), 0)]);
+        s.feed("\r\n1\r\n2");
+        s.resize(30, 2); // the first row goes to the history
+        assert_eq!(s.lines(), ["ared" .to_string() + "Gz", "1".into(), "2".into()].to_vec());
+        assert_eq!(s.runs().len(), 3);
     }
 }

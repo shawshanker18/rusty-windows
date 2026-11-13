@@ -8,6 +8,7 @@ mod alttab;
 mod calc;
 mod claude;
 mod term;
+mod tex;
 mod desktop;
 mod files;
 mod flyout;

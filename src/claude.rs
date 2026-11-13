@@ -119,6 +119,8 @@ pub fn status_line(ms: u64) -> String {
     let s = ms / 1000;
     if s < 60 { format!("Working… {s}s") } else { format!("Working… {}m {}s", s / 60, s % 60) }
 }
+/// Characters streamed in the reply being written (text and thinking), for the status line's token count.
+static STREAM_CHARS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static IDLE_SINCE: Mutex<Option<std::time::Instant>> = Mutex::new(None); // when the session last did anything
 
 /// Environment variables that belong to a Claude Code session we were started from: all CLAUDE* and
@@ -240,6 +242,8 @@ const PANE_W: f32 = 520.0;
 static CONSOLE: Mutex<Option<crate::term::Console>> = Mutex::new(None);
 static TERM_DIR: Mutex<String> = Mutex::new(String::new());
 static TEDIT: AtomicIsize = AtomicIsize::new(0);
+/// The size the Terminal pane holds (columns, rows), kept up to date while it is drawn.
+static TERM_SIZE: Mutex<(usize, usize)> = Mutex::new((62, 30));
 /// Preview pane: local servers that are listening, as (port, program).
 static SERVERS: Mutex<Vec<(u16, String)>> = Mutex::new(Vec::new());
 
@@ -250,15 +254,29 @@ fn term_send(keys: &str) {
         let dir = TERM_DIR.lock().unwrap().clone();
         // as wide as the pane holds at 13 px Cascadia Mono (~7.9 px a character)
         // ponytail: set once at start; ResizePseudoConsole on window resize if it matters
-        *c = crate::term::start(&dir, ((PANE_W - 28.0) / 7.9) as usize, 30, notify).ok();
+        let (cols, rows) = *TERM_SIZE.lock().unwrap();
+        *c = crate::term::start(&dir, cols, rows, notify).ok();
     }
     if let Some(c) = c.as_ref() {
         c.write(keys);
     }
 }
 
-fn term_lines() -> Vec<String> {
-    CONSOLE.lock().unwrap().as_ref().map(|c| c.screen.lock().unwrap().lines()).unwrap_or_default()
+/// When the window is not in front, flash its taskbar button until it is (a reply finished, or a
+/// question / permission waits), as the app's notification does.
+/// ponytail: taskbar flash, not a Windows toast - an unpackaged app needs its own AppUserModelID for those.
+fn attention() {
+    unsafe {
+        let h = HWND(WIN.load(Relaxed) as *mut c_void);
+        if !h.is_invalid() && GetForegroundWindow() != h {
+            let fi = FLASHWINFO { cbSize: std::mem::size_of::<FLASHWINFO>() as u32, hwnd: h, dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG, uCount: 0, dwTimeout: 0 };
+            let _ = FlashWindowEx(&fi);
+        }
+    }
+}
+
+fn term_runs() -> Vec<Vec<(String, u8)>> {
+    CONSOLE.lock().unwrap().as_ref().map(|c| c.screen.lock().unwrap().runs()).unwrap_or_default()
 }
 
 unsafe extern "system" fn term_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -379,14 +397,19 @@ fn load_diff(folder: String) {
 /// A token count as the app writes it: 273, 1.7k, 10k, 918.3k, 1M.
 /// The Context panel's rows: memory files and skill listings (estimated from their text, about
 /// 4 characters a token), the rest of what is in use (messages, tools, system prompt), free space.
+/// The app's order: messages first, then skills, memory files, the autocompact buffer (the last
+/// 3.3% of the window, kept free for compacting), free space.
 pub fn breakdown(used: f64, window: f64, memory: f64, skills: f64) -> Vec<(u32, &'static str, f64)> {
     let memory = memory.min(used);
     let skills = skills.min(used - memory);
+    let free = (window - used).max(0.0);
+    let buffer = (window * 0.033).min(free);
     vec![
-        (0xC98A5A, "Memory files", memory),
-        (0x8C6CD9, "Skills", skills),
         (C_BLUE, "Messages and system", used - memory - skills),
-        (0x4A4A4A, "Free space", (window - used).max(0.0)),
+        (0x9A9A9A, "Skills", skills),
+        (0x8A8A8A, "Memory files", memory),
+        (0x6A6A6A, "Autocompact buffer", buffer),
+        (0x3A3A3A, "Free space", free - buffer),
     ]
 }
 
@@ -533,6 +556,15 @@ pub fn summary(tools: &[&str]) -> String {
     cap(&s)
 }
 
+/// A step of one file tool reads as the app writes it: the verb, then the file's name
+/// ("Read  notes.md"). `line` is that tool's tool_line. None for other steps.
+pub fn single_step(tool: &str, line: &str) -> Option<(&'static str, String)> {
+    let verb = match tool { "Read" => "Read", "Edit" | "MultiEdit" => "Edited", "Write" => "Wrote", "NotebookEdit" => "Edited", _ => return None };
+    let path = line.strip_prefix(tool)?.trim();
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    (!name.is_empty()).then(|| (verb, name.to_string()))
+}
+
 /// One-line detail of a tool call ("Bash  git status").
 /// The question still to answer on an AskUserQuestion card: (text, option labels, option descriptions).
 /// None once every question has a pick.
@@ -590,6 +622,11 @@ pub fn apply(v: &serde_json::Value, log: &mut Vec<Entry>, live: &mut Option<usiz
         }
         "stream_event" => {
             let ev = &v["event"];
+            if ev["type"] == "content_block_delta" {
+                let d = &ev["delta"];
+                let n = d["text"].as_str().or(d["thinking"].as_str()).or(d["partial_json"].as_str()).map_or(0, str::len);
+                STREAM_CHARS.fetch_add(n, Relaxed);
+            }
             if ev["type"] == "content_block_delta" && ev["delta"]["type"] == "text_delta" {
                 let t = ev["delta"]["text"].as_str().unwrap_or("");
                 match *live {
@@ -918,15 +955,21 @@ pub fn parse_app_session(json: &str) -> Option<(String, AppInfo)> {
 }
 
 /// The sidebar groups you made in the app ("cracking tutti" ...), from its claude_desktop_config.json
-/// (preferences.epitaxyPrefs.dframe-group-scopes, every scope): app session key "local_<id>" -> group name.
-pub fn user_groups(config: &str) -> std::collections::HashMap<String, String> {
+/// (preferences.epitaxyPrefs.dframe-group-scopes, every scope): app session key "local_<id>" ->
+/// (group name, place in the group's saved order; unordered ones last).
+/// Only scopes of `account` (the signed-in account's id, the first part of a scope key) count, as the
+/// app shows just that account's groups; an empty `account` takes them all.
+pub fn user_groups(config: &str, account: &str) -> std::collections::HashMap<String, (String, usize)> {
     let mut out = std::collections::HashMap::new();
     let Ok(v) = serde_json::from_str::<serde_json::Value>(config) else { return out };
-    for scope in v["preferences"]["epitaxyPrefs"]["dframe-group-scopes"].as_object().into_iter().flat_map(|m| m.values()) {
+    for scope in v["preferences"]["epitaxyPrefs"]["dframe-group-scopes"].as_object().into_iter().flatten().filter(|(k, _)| k.starts_with(account)).map(|(_, v)| v) {
         let names: std::collections::HashMap<&str, &str> = scope["groups"].as_array().into_iter().flatten().filter_map(|g| Some((g["id"].as_str()?, g["name"].as_str()?))).collect();
         for (key, gid) in scope["assignments"].as_object().into_iter().flatten() {
-            if let (Some(local), Some(name)) = (key.strip_prefix("code:"), gid.as_str().and_then(|g| names.get(g))) {
-                out.insert(local.to_string(), name.to_string());
+            if let (Some(local), Some(g)) = (key.strip_prefix("code:"), gid.as_str()) {
+                if let Some(name) = names.get(g) {
+                    let rank = scope["order"][g].as_array().and_then(|o| o.iter().position(|k| k == key.as_str())).unwrap_or(usize::MAX);
+                    out.insert(local.to_string(), (name.to_string(), rank));
+                }
             }
         }
     }
@@ -934,13 +977,17 @@ pub fn user_groups(config: &str) -> std::collections::HashMap<String, String> {
 }
 
 /// Session id -> the user-made group it sits in (read with the app's records).
-static GROUP_OF: Mutex<Option<std::collections::HashMap<String, String>>> = Mutex::new(None);
+static GROUP_OF: Mutex<Option<std::collections::HashMap<String, (String, usize)>>> = Mutex::new(None);
 
 /// Every session the desktop app knows, by CLI session id. Empty when the app is not installed.
 fn app_sessions() -> std::collections::HashMap<String, AppInfo> {
     let app_dir = std::path::PathBuf::from(std::env::var("APPDATA").unwrap_or_default()).join("Claude");
     let root = app_dir.join("claude-code-sessions");
-    let groups = user_groups(&std::fs::read_to_string(app_dir.join("claude_desktop_config.json")).unwrap_or_default());
+    // the signed-in account (its id only - only that field of config.json is used; its sign-in tokens are never touched)
+    let account = std::fs::read_to_string(app_dir.join("config.json")).ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v["lastKnownAccountUuid"].as_str().map(String::from)).unwrap_or_default();
+    let groups = user_groups(&std::fs::read_to_string(app_dir.join("claude_desktop_config.json")).unwrap_or_default(), &account);
     let mut group_of = std::collections::HashMap::new();
     let mut out = std::collections::HashMap::new();
     for a in std::fs::read_dir(root).into_iter().flatten().flatten() {
@@ -968,7 +1015,7 @@ static STATUS: Mutex<Option<std::collections::HashMap<String, String>>> = Mutex:
 /// The dot at the right of a sidebar row: waiting for you (blue), stuck (amber), or none.
 pub fn status_dot(status: &str) -> Option<u32> {
     match status {
-        "review_ready" => Some(0x4CC2FF),
+        "review_ready" => Some(0x257DE0), // sampled from the app
         "blocked" => Some(0xF2B04D),
         _ => None,
     }
@@ -1128,8 +1175,14 @@ fn ensure_proc() -> bool {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
                 let is_result = v["type"] == "result";
                 let changed = apply(&v, &mut LOG.lock().unwrap(), &mut LIVE.lock().unwrap(), false);
+                if v["type"] == "control_request" {
+                    attention(); // a question or permission waits for you
+                }
                 if is_result {
                     BUSY.store(false, Relaxed);
+                    if QUEUE.lock().unwrap().is_empty() {
+                        attention();
+                    }
                     // the next queued message (Ctrl+Enter) goes now
                     let next = { let mut q = QUEUE.lock().unwrap(); (!q.is_empty()).then(|| q.remove(0)) };
                     if let Some(t) = next {
@@ -1267,6 +1320,7 @@ fn send(text: String) {
         }
         BUSY.store(true, Relaxed);
         BUSY_SINCE.store(unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }, Relaxed);
+        STREAM_CHARS.store(0, Relaxed);
         let ok = write_line(serde_json::json!({ "type": "user", "message": { "role": "user", "content": content } }));
         if !ok {
             stop_proc();
@@ -1353,6 +1407,8 @@ enum Act {
     Mic,
     Compact,
     CopyMsg(usize),
+    CopyCode(usize),
+    ToBottom,
     SettingsAct(usize),
     Model,
     Effort,
@@ -1382,6 +1438,7 @@ struct Ui {
     links: Vec<String>, // addresses of the links on screen, for Act::Link
     hover_msg: Option<usize>, // the message under the mouse: it shows a copy button
     msgs: Vec<(D2D_RECT_F, String)>, // the messages on screen and their text, for right-click > Copy
+    codes: Vec<String>, // code blocks on screen, for Act::CopyCode
     side_scroll: f32, // how far the session list is scrolled
     items: Vec<(Item, f32)>,                             // the conversation, laid out
     items_key: Option<(usize, usize, u32, usize, usize)>, // what `items` was laid out for
@@ -1681,7 +1738,7 @@ unsafe fn text_layout_links(g: &Gfx, md: &str, width: f32) -> Option<(IDWriteTex
 /// One piece of a reply.
 enum Part {
     Text(IDWriteTextLayout, Vec<(u32, u32, String)>), // layout, its links
-    Code(IDWriteTextLayout),
+    Code(IDWriteTextLayout, String), // layout, the code itself (for its copy button)
     Table { widths: Vec<f32>, rows: Vec<(f32, Vec<IDWriteTextLayout>)> }, // row height, its cells
 }
 const CELL_PAD: f32 = 12.0; // around a table cell's text
@@ -1690,7 +1747,7 @@ enum Item {
     User(IDWriteTextLayout, String, Vec<(ID2D1Bitmap, f32, f32)>), // layout, the message as typed (for Copy), picture thumbnails
 
     Text(Vec<Part>, String),         // parts, the reply's markdown (for Copy)
-    Group { start: usize, label: String, lines: Vec<IDWriteTextLayout>, open: bool },
+    Group { start: usize, label: String, target: Option<String>, lines: Vec<IDWriteTextLayout>, open: bool }, // target: the file of a one-file step
     Permission(usize, IDWriteTextLayout, Vec<String>, bool), // log index, text, button labels, question (one option per row)
     Info(IDWriteTextLayout),
 }
@@ -1727,11 +1784,11 @@ unsafe fn build(g: &Gfx, log: &[Entry], width: f32, ui: &Ui) -> Vec<(Item, f32)>
             Kind::Assistant => {
                 let mut parts = Vec::new();
                 let mut h = 0.0;
-                for (code, s) in blocks(&e.text) {
+                for (code, s) in blocks(&crate::tex::math_text(&e.text)) {
                     if code {
                         if let Ok(l) = g.dw.CreateTextLayout(&utf16(&s), &g.mono, width - 28.0, 1e6) {
                             h += metrics(&l).height + 38.0;
-                            parts.push(Part::Code(l));
+                            parts.push(Part::Code(l, s.clone()));
                         }
                         continue;
                     }
@@ -1802,7 +1859,10 @@ unsafe fn build(g: &Gfx, log: &[Entry], width: f32, ui: &Ui) -> Vec<(Item, f32)>
                     }
                     h += 4.0;
                 }
-                out.push((Item::Group { start, label: summary(&names), lines: ls, open }, h));
+                let first_line = log[start..i].iter().find(|e| e.kind == Kind::Tool).map(|e| e.text.clone()).unwrap_or_default();
+                let target = if names.len() == 1 { single_step(names[0], &first_line) } else { None };
+                let label = match &target { Some((v, _)) => v.to_string(), None => summary(&names) };
+                out.push((Item::Group { start, label, target: target.map(|t| t.1), lines: ls, open }, h));
             }
             Kind::Permission => {
                 let input: serde_json::Value = serde_json::from_str(&e.input).unwrap_or_default();
@@ -1840,6 +1900,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     let mut hits: Vec<(D2D_RECT_F, Act)> = Vec::new();
     let mut links: Vec<String> = Vec::new();
     let mut msgs: Vec<(D2D_RECT_F, String)> = Vec::new();
+    let mut codes: Vec<String> = Vec::new();
     let mut outputs_list: Vec<String> = Vec::new();
     rt.Clear(Some(&rgb(C_MAIN)));
     let b = |c: u32| rt.CreateSolidColorBrush(&rgb(c), None);
@@ -1859,13 +1920,13 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     rt.FillRectangle(&rect(0.0, 0.0, SIDE, ch), &b(C_SIDE)?);
     rt.FillRectangle(&rect(SIDE, 0.0, SIDE + 1.0, ch), &b(C_LINE)?);
     for (k, name) in ["align-left", "panel-left", "chevron-left", "chevron-right"].iter().enumerate() {
-        lucide(rt, name, rect(12.0 + k as f32 * 29.0, 4.0, 40.0 + k as f32 * 29.0, 32.0), 18.0, if k == 3 { &dim } else { &soft });
+        lucide(rt, name, rect(12.0 + k as f32 * 30.0, 4.0, 40.0 + k as f32 * 30.0, 32.0), 16.0, if k == 3 { &dim } else { &soft });
     }
     rt.FillRoundedRectangle(&rrect(rect(196.0, 5.0, 256.0, 31.0), 6.0), &b(0x2A2A2A)?);
     rt.FillRoundedRectangle(&rrect(rect(227.0, 7.0, 254.0, 29.0), 5.0), &b(C_SEL)?);
     lucide(rt, "message-circle", rect(198.0, 5.0, 226.0, 31.0), 18.0, &soft);
     lucide(rt, "code", rect(227.0, 5.0, 254.0, 31.0), 18.0, &white);
-    let mut y = TOP + 5.0;
+    let mut y = TOP + 7.0;
     for (icon_name, label, act) in [("plus", "New", Act::New), ("search", "Search", Act::Search), ("copy", "Artifacts", Act::Web(0)), ("clock", "Scheduled", Act::Web(1)), ("briefcase", "Customize", Act::Web(2))] {
         let r = rect(8.0, y, SIDE - 8.0, y + 32.0);
         if hov(act) {
@@ -1910,10 +1971,19 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             if sel || hov(Act::Session(i)) {
                 rt.FillRoundedRectangle(&rrect(r, 6.0), &b(if sel { C_SEL } else { C_HOVER })?);
             }
-            let dot = STATUS.lock().unwrap().as_ref().and_then(|m| m.get(&sessions[i].id).and_then(|st| status_dot(st)));
-            txt(&sessions[i].title, &g.side, rect(18.0, y, SIDE - if dot.is_some() { 34.0 } else { 20.0 }, y + 32.0), &white);
-            if let Some(c) = dot {
-                rt.FillEllipse(&D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: SIDE - 22.0, Y: y + 16.0 }, radiusX: 3.5, radiusY: 3.5 }, &b(c)?);
+            let status = STATUS.lock().unwrap().as_ref().and_then(|m| m.get(&sessions[i].id).cloned()).unwrap_or_default();
+            let dot = status_dot(&status);
+            let tx = if name == "Pinned" {
+                lucide(rt, "code", rect(18.0, y, 36.0, y + 32.0), 15.0, &soft);
+                44.0
+            } else {
+                18.0
+            };
+            txt(&sessions[i].title, &g.side, rect(tx, y, SIDE - if dot.is_some() { 34.0 } else { 20.0 }, y + 32.0), &white);
+            if status == "blocked" {
+                warn_triangle(rt, SIDE - 22.0, y + 16.0, &soft)?;
+            } else if let Some(c) = dot {
+                rt.FillEllipse(&D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: SIDE - 22.0, Y: y + 16.0 }, radiusX: 3.0, radiusY: 3.0 }, &b(c)?);
             }
             hits.push((r, Act::Session(i)));
             y += 34.0;
@@ -1921,6 +1991,13 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         y += 10.0;
     }
     rt.PopAxisAlignedClip();
+    // thin scroll bar at the sidebar's right edge when the list is longer than the space
+    let view_h = list_bot - list_top;
+    if content > view_h {
+        let th = (view_h * view_h / content).max(30.0);
+        let ty = list_top + (view_h - th) * ui.side_scroll / (content - view_h);
+        rt.FillRoundedRectangle(&rrect(rect(SIDE - 6.0, ty, SIDE - 3.0, ty + th), 1.5), &b(0x5A5A5A)?);
+    }
     rt.FillEllipse(&D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: 28.0, Y: ch - 30.0 }, radiusX: 11.0, radiusY: 11.0 }, &b(0x3A3A3A)?);
     let name = crate::launcher::display_name();
     let initial = name.chars().next().unwrap_or('?').to_uppercase().to_string();
@@ -1937,7 +2014,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     rt.FillRectangle(&rect(SIDE + 1.0, TOP - 1.0, cw, TOP), &b(C_TOPLINE)?);
     let title = ui.selected.and_then(|i| sessions.get(i).map(|s| s.title.clone())).unwrap_or_else(|| "New session".into());
     let tw = measure_side(g, &title);
-    txt(&title, &g.side, rect(SIDE + 24.0, 0.0, cw - 420.0, TOP), &white);
+    txt(&title, &g.side, rect(SIDE + 25.0, -1.0, cw - 420.0, TOP - 1.0), &white);
     lucide(rt, "chevron-down", rect(SIDE + 30.0 + tw, 0.0, SIDE + 46.0 + tw, TOP), 18.0, &white);
     let wb = [(Act::Min, 0xE921u32), (Act::Max, if maximized { 0xE923 } else { 0xE922 }), (Act::Close, 0xE8BB)];
     for (k, (act, cp)) in wb.iter().enumerate() {
@@ -1955,7 +2032,14 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         if (k == 0 && ui.panel) || hov(*act) {
             rt.FillRoundedRectangle(&rrect(r, 5.0), &b(0x2D2D2D)?);
         }
-        lucide(rt, name, r, 18.0, &white);
+        if *name == "diff" {
+            // the app's diff button: a small ± inside a rounded square
+            let (cx, cy) = ((r.left + r.right) / 2.0 + 2.0, (r.top + r.bottom) / 2.0);
+            rt.DrawRoundedRectangle(&rrect(rect(cx - 7.5, cy - 7.5, cx + 7.5, cy + 7.5), 2.5), &white, 1.5, None);
+            lucide(rt, name, rect(r.left + 2.0, r.top, r.right + 2.0, r.bottom), 9.0, &white);
+        } else {
+            lucide(rt, name, r, 18.0, &white);
+        }
         hits.push((r, *act));
     }
 
@@ -2019,15 +2103,30 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             }
             Pane::Terminal => {
                 // output above, the command box (a child edit) in the last 40 px
-                let lines = term_lines();
                 let view = bot - top - 44.0;
+                // the console follows the pane's size (13 px Cascadia Mono: ~7.9 px a character, 18 px a row)
+                let size = ((((cw - x) - 28.0) / 7.9) as usize, (view / 18.0) as usize);
+                *TERM_SIZE.lock().unwrap() = size;
+                if let Some(c) = CONSOLE.lock().unwrap().as_ref() {
+                    c.resize(size.0, size.1);
+                }
+                let lines = term_runs();
                 ui.pane_scroll = ui.pane_scroll.clamp(0.0, (lines.len() as f32 * 18.0 - view).max(0.0));
                 let first = (ui.pane_scroll / 18.0) as usize;
-                for (k, line) in lines.iter().enumerate().skip(first).take((view / 18.0) as usize + 2) {
+                for (k, runs) in lines.iter().enumerate().skip(first).take((view / 18.0) as usize + 2) {
                     let y = top + k as f32 * 18.0 - ui.pane_scroll;
                     if y + 18.0 > top + view { break; }
-                    let c = if line.split_once("> ").is_some_and(|(d, _)| !d.contains(' ') && !d.is_empty()) { 0x6CB4EE } else { 0xD8D8D8 };
-                    txt(line, &g.mono, rect(x + 14.0, y, cw + 2000.0, y + 18.0), &b(c)?);
+                    let text: String = runs.iter().map(|r| r.0.as_str()).collect();
+                    let Ok(l) = g.dw.CreateTextLayout(&utf16(&text), &g.mono, 4000.0, 18.0) else { continue };
+                    let mut at = 0u32;
+                    for (t, c) in runs {
+                        let n = t.encode_utf16().count() as u32;
+                        if *c > 0 {
+                            let _ = l.SetDrawingEffect(&b(crate::term::PALETTE[*c as usize - 1])?, DWRITE_TEXT_RANGE { startPosition: at, length: n });
+                        }
+                        at += n;
+                    }
+                    rt.DrawTextLayout(windows_numerics::Vector2 { X: x + 14.0, Y: y }, &l, &b(0xD8D8D8)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
                 }
                 let boxr = rect(x + 10.0, bot - 38.0, cw - 10.0, bot - 4.0);
                 rt.FillRoundedRectangle(&rrect(boxr, 8.0), &b(0x1A1A1A)?);
@@ -2110,7 +2209,19 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         }
         let bar = rect(x + 17.0, TOP + 212.0, cw - 16.0, TOP + 215.0);
         rt.FillRoundedRectangle(&rrect(bar, 1.5), &b(0x3A3A3A)?);
-        if let Some(p) = pct {
+        if let Some((used, window)) = use_ {
+            // one segment per row, in the row's colour, like the app's bar
+            let (memory, skills) = context_parts(&set.folder);
+            let mut bx = bar.left;
+            for (colour, name, n) in breakdown(used, window, memory, skills) {
+                if name == "Free space" { break; }
+                let w = (bar.right - bar.left) * (n / window) as f32;
+                if w > 0.0 {
+                    rt.FillRectangle(&rect(bx, bar.top, (bx + w).min(bar.right), bar.bottom), &b(colour)?);
+                    bx += w + if w > 2.0 { 1.0 } else { 0.0 };
+                }
+            }
+        } else if let Some(p) = pct {
             rt.FillRoundedRectangle(&rrect(rect(bar.left, bar.top, bar.left + (bar.right - bar.left) * p / 100.0, bar.bottom), 1.5), &b(C_BLUE)?);
         }
         let mut py = TOP + 223.0;
@@ -2290,12 +2401,21 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                     let mut yy = y;
                     for part in parts {
                         match part {
-                            Part::Code(l) => {
+                            Part::Code(l, code) => {
                                 let m = metrics(l);
                                 let r = rect(x0, yy, x0 + width, yy + m.height + 28.0);
                                 rt.FillRoundedRectangle(&rrect(r, 8.0), &b(0x141414)?);
                                 rt.DrawRoundedRectangle(&rrect(rect(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5), 8.0), &b(C_LINE)?, 1.0, None);
                                 rt.DrawTextLayout(windows_numerics::Vector2 { X: x0 + 14.0, Y: yy + 14.0 }, l, &b(0xE6E6E6)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                                // copy button in the block's top right corner
+                                let k = codes.len();
+                                codes.push(code.clone());
+                                let cb = rect(r.right - 30.0, r.top + 4.0, r.right - 4.0, r.top + 28.0);
+                                if hov(Act::CopyCode(k)) {
+                                    rt.FillRoundedRectangle(&rrect(cb, 5.0), &b(C_HOVER)?);
+                                }
+                                lucide(rt, "copy", cb, 13.0, &dim);
+                                hits.push((cb, Act::CopyCode(k)));
                                 yy += m.height + 38.0;
                             }
                             Part::Text(l, part_links) => {
@@ -2330,10 +2450,19 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                         }
                     }
                 }
-                Item::Group { start, label, lines, open } => {
+                Item::Group { start, label, target, lines, open } => {
                     let r = rect(x0, y, x0 + width, y + 22.0);
                     let col = if hov(Act::Group(*start, *open)) { 0xD0D0D0 } else { C_DIM };
-                    txt(&format!("{label}  {}", if *open { "\u{02C5}" } else { "\u{203A}" }), &g.side, r, &b(col)?);
+                    let chev = if *open { "\u{02C5}" } else { "\u{203A}" };
+                    match target {
+                        // "Read" dim, the file name brighter, as the app shows one file step
+                        Some(t) => {
+                            let lx = x0 + measure_side(g, label) + 8.0;
+                            txt(label, &g.side, r, &b(col)?);
+                            txt(&format!("{t}  {chev}"), &g.side, rect(lx, r.top, r.right, r.bottom), &white);
+                        }
+                        None => txt(&format!("{label}  {chev}"), &g.side, r, &b(col)?),
+                    }
                     hits.push((r, Act::Group(*start, *open)));
                     let mut yy = y + 26.0;
                     for l in lines {
@@ -2391,6 +2520,14 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         lucide(rt, "copy", br, 14.0, &dim);
         hits.push((br, Act::CopyMsg(i)));
     }
+    if ui.scroll < max - 120.0 {
+        let c = windows_numerics::Vector2 { X: x0 + width / 2.0, Y: view_bot - 30.0 };
+        let br = rect(c.X - 17.0, c.Y - 17.0, c.X + 17.0, c.Y + 17.0);
+        rt.FillEllipse(&D2D1_ELLIPSE { point: c, radiusX: 17.0, radiusY: 17.0 }, &b(if hov(Act::ToBottom) { 0x3A3A3A } else { 0x2C2C2C })?);
+        rt.DrawEllipse(&D2D1_ELLIPSE { point: c, radiusX: 16.5, radiusY: 16.5 }, &b(C_SEL)?, 1.0, None);
+        lucide(rt, "arrow-down", br, 16.0, &white);
+        hits.push((br, Act::ToBottom));
+    }
     rt.PopAxisAlignedClip();
     ui.items = items;
     ui.items_key = Some(key);
@@ -2433,6 +2570,11 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             (Some(w), false) => w.clone(),
             (None, false) => String::new(),
         };
+        // like the app's "↓ 1.9k tokens" while it writes (about 4 characters a token)
+        let streamed = STREAM_CHARS.load(Relaxed);
+        if busy && streamed >= 4 {
+            line += &format!("  \u{00B7}  \u{2193} {} tokens", tokens((streamed / 4) as f64));
+        }
         let queued = QUEUE.lock().unwrap().len();
         if queued > 0 {
             line += &format!("  \u{00B7}  {queued} queued");
@@ -2443,7 +2585,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     let _ = sy;
 
     // ---- composer ----
-    let cr = rect(x0 - 9.0, ch - BOTTOM, x0 + width + 15.0, ch - BOTTOM + COMPOSER_H);
+    let cr = rect(x0 - 17.0, ch - BOTTOM, x0 + width + 18.0, ch - BOTTOM + COMPOSER_H);
     rt.FillRoundedRectangle(&rrect(cr, 12.0), &b(C_LINE)?);
     rt.DrawRoundedRectangle(&rrect(rect(cr.left + 0.5, cr.top + 0.5, cr.right - 0.5, cr.bottom - 0.5), 12.0), &b(C_SEL)?, 1.0, None);
     let plus = rect(cr.left + 6.0, cr.top + 6.0, cr.left + 38.0, cr.bottom - 6.0);
@@ -2453,8 +2595,9 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     lucide(rt, "plus", plus, 18.0, &white);
     hits.push((plus, Act::Attach));
     let busy = BUSY.load(Relaxed);
-    let sr = rect(cr.right - 40.0, cr.top + 6.0, cr.right - 8.0, cr.bottom - 6.0);
-    let mr = rect(sr.left - 34.0, sr.top, sr.left - 2.0, sr.bottom);
+    // the app: mic at the far right, send / stop to its left
+    let mr = rect(cr.right - 40.0, cr.top + 6.0, cr.right - 8.0, cr.bottom - 6.0);
+    let sr = rect(mr.left - 34.0, mr.top, mr.left - 2.0, mr.bottom);
     if hov(Act::Mic) {
         rt.FillRoundedRectangle(&rrect(mr, 6.0), &b(0x3A3A3A)?);
     }
@@ -2486,7 +2629,9 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     let row_y = ch - BOTTOM + COMPOSER_H + 8.0;
     let (mw, ew, pw) = (measure(g, &model) + 6.0, measure(g, &effort) + 6.0, measure(g, mode) + 6.0);
     let total_w = mw + ew + pw + 24.0;
-    let mut rx = (x0 + width / 2.0 - total_w / 2.0).round();
+    // right-aligned under the box, ending with the meter (measured from the app)
+    let _ = total_w;
+    let mut rx = (x0 + width + 18.0 - 23.0 - 6.0 - (mw + ew + pw + 36.0)).round();
     for (label, w_, act, col) in [(model.as_str(), mw, Act::Model, 0xFFFFFF), (effort.as_str(), ew, Act::Effort, C_DIM), (mode, pw, Act::Mode, 0xFFFFFF)] {
         let r = rect(rx - 4.0, row_y, rx + w_ + 4.0, row_y + 24.0);
         if hov(act) {
@@ -2515,6 +2660,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     ui.group_names = group_names;
     ui.outputs = outputs_list;
     ui.msgs = msgs;
+    ui.codes = codes;
     Ok(())
 }
 
@@ -2526,6 +2672,17 @@ fn col_x(left: f32, full_right: f32, visible_right: f32, width: f32) -> f32 {
 }
 
 /// Stroke a Lucide icon (24x24 grid, 2px strokes, round caps) into `r` at `size` DIPs, like the app.
+/// An outlined warning triangle with "!" centred on (cx, cy), as the app marks a stuck session.
+unsafe fn warn_triangle(rt: &ID2D1DCRenderTarget, cx: f32, cy: f32, br: &ID2D1SolidColorBrush) -> windows::core::Result<()> {
+    let p = |x: f32, y: f32| windows_numerics::Vector2 { X: cx + x, Y: cy + y };
+    rt.DrawLine(p(0.0, -6.0), p(-6.5, 5.5), br, 1.3, None);
+    rt.DrawLine(p(-6.5, 5.5), p(6.5, 5.5), br, 1.3, None);
+    rt.DrawLine(p(6.5, 5.5), p(0.0, -6.0), br, 1.3, None);
+    rt.DrawLine(p(0.0, -2.0), p(0.0, 1.5), br, 1.3, None);
+    rt.FillEllipse(&D2D1_ELLIPSE { point: p(0.0, 3.6), radiusX: 0.8, radiusY: 0.8 }, br);
+    Ok(())
+}
+
 unsafe fn lucide(rt: &ID2D1DCRenderTarget, name: &str, r: D2D_RECT_F, size: f32, br: &ID2D1SolidColorBrush) {
     let Some((_, ops)) = crate::lucide::ICONS.iter().find(|(n, _)| *n == name) else { return };
     let Ok(f) = rt.GetFactory() else { return };
@@ -2590,8 +2747,12 @@ pub fn grouped(sessions: &[SessionInfo], pins: &[String], filter: &str) -> Vec<(
     let f = filter.to_lowercase();
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     let mut pinned = Vec::new();
+    let hidden = archived();
     for (i, s) in sessions.iter().enumerate() {
         if !f.is_empty() && !s.title.to_lowercase().contains(&f) {
+            continue;
+        }
+        if hidden.contains(&s.id) {
             continue;
         }
         if pins.contains(&s.id) {
@@ -2599,11 +2760,22 @@ pub fn grouped(sessions: &[SessionInfo], pins: &[String], filter: &str) -> Vec<(
             continue;
         }
         // a group you made in the app wins over the folder
-        let name = GROUP_OF.lock().unwrap().as_ref().and_then(|m| m.get(&s.id).cloned()).unwrap_or_else(|| folder_label(&s.cwd));
+        let name = GROUP_OF.lock().unwrap().as_ref().and_then(|m| m.get(&s.id).map(|g| g.0.clone())).unwrap_or_else(|| folder_label(&s.cwd));
         match groups.iter_mut().find(|g| g.0 == name) {
             Some(g) => g.1.push(i),
             None => groups.push((name, vec![i])),
         }
+    }
+    // a group you made keeps the order you dragged its sessions into in the app
+    if let Some(m) = GROUP_OF.lock().unwrap().as_ref() {
+        for g in groups.iter_mut() {
+            g.1.sort_by_key(|i| m.get(&sessions[*i].id).map_or(usize::MAX, |x| x.1));
+        }
+    }
+    // groups you made come first, as in the app; folders after
+    if let Some(m) = GROUP_OF.lock().unwrap().as_ref() {
+        let mine: std::collections::HashSet<&String> = m.values().map(|v| &v.0).collect();
+        groups.sort_by_key(|g| !mine.contains(&g.0));
     }
     if !pinned.is_empty() {
         groups.insert(0, ("Pinned".into(), pinned));
@@ -2637,6 +2809,24 @@ fn toggle_pin(id: &str) {
     let _ = std::fs::write(f, list.join("
 "));
     *PINS.lock().unwrap() = Some(list);
+}
+
+/// Sessions archived from this window (the app's own archive flag is read with its records).
+static ARCHIVED: Mutex<Option<Vec<String>>> = Mutex::new(None);
+fn archived_file() -> std::path::PathBuf {
+    pins_file().with_file_name("claude-archived.txt")
+}
+fn archived() -> Vec<String> {
+    ARCHIVED.lock().unwrap().get_or_insert_with(|| std::fs::read_to_string(archived_file()).unwrap_or_default().lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()).clone()
+}
+fn archive(id: &str) {
+    let mut list = archived();
+    if !list.iter().any(|x| x == id) {
+        list.push(id.to_string());
+    }
+    let _ = std::fs::create_dir_all(archived_file().parent().unwrap());
+    let _ = std::fs::write(archived_file(), list.join("\n"));
+    *ARCHIVED.lock().unwrap() = Some(list);
 }
 
 fn folder_label(cwd: &str) -> String {
@@ -2701,7 +2891,7 @@ unsafe fn place_edit(hwnd: HWND) {
     let x0 = col_x(SIDE + 1.0, cw, cw - right, width);
     let e = HWND(EDIT.load(Relaxed) as *mut c_void);
     let top = ch - BOTTOM + 12.0;
-    let _ = SetWindowPos(e, None, ((x0 + 34.0) * s) as i32, (top * s) as i32, ((width - 70.0) * s) as i32, ((COMPOSER_H - 22.0) * s) as i32, SWP_NOZORDER);
+    let _ = SetWindowPos(e, None, ((x0 + 26.0) * s) as i32, (top * s) as i32, ((width - 59.0) * s) as i32, ((COMPOSER_H - 22.0) * s) as i32, SWP_NOZORDER);
 }
 
 static EDIT_PROC: AtomicIsize = AtomicIsize::new(0);
@@ -2720,14 +2910,16 @@ pub fn slash_commands(skills: &[String], commands: &[String]) -> Vec<String> {
 /// Names in ~/.claude/skills (folders) and ~/.claude/commands (*.md files).
 fn user_commands() -> (Vec<String>, Vec<String>) {
     let home = std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join(".claude");
+    let project = std::path::PathBuf::from(settings().folder).join(".claude");
     let names = |dir: &str, md: bool| -> Vec<String> {
-        let mut v: Vec<String> = std::fs::read_dir(home.join(dir)).into_iter().flatten().flatten()
+        let mut v: Vec<String> = [home.join(dir), project.join(dir)].iter().flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten())
             .filter_map(|e| {
                 let p = e.path();
                 if md { if p.extension()? == "md" { Some(p.file_stem()?.to_string_lossy().to_string()) } else { None } } else { p.is_dir().then(|| e.file_name().to_string_lossy().to_string()) }
             })
             .collect();
         v.sort();
+        v.dedup();
         v
     };
     (names("skills", false), names("commands", true))
@@ -3053,6 +3245,12 @@ unsafe fn click(hwnd: HWND, act: Act) {
                 _ => open("https://claude.ai/settings", ""),
             }
         }
+        Act::CopyCode(k) => {
+            if let Some(t) = UI.with(|u| u.borrow().codes.get(k).cloned()) {
+                crate::settings::copy_text(&t);
+            }
+        }
+        Act::ToBottom => UI.with(|u| u.borrow_mut().stick = true),
         Act::CopyMsg(i) => {
             if let Some(t) = UI.with(|u| u.borrow().msgs.get(i).map(|m| m.1.clone())) {
                 crate::settings::copy_text(&t);
@@ -3396,7 +3594,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 // "Rename" takes the new name from what is typed in the message box (as Search does)
                 let typed = edit_text(HWND(EDIT.load(Relaxed) as *mut c_void)).trim().to_string();
                 let rename = format!("Rename to \u{201c}{}\u{201d}", typed.chars().take(40).collect::<String>());
-                let mut items = vec![(if pinned { "Unpin" } else { "Pin" }, "pin"), ("Open folder", "folder")];
+                let mut items = vec![(if pinned { "Unpin" } else { "Pin" }, "pin"), ("Open folder", "folder"), ("Copy session ID", "id"), ("Archive", "archive")];
                 if !typed.is_empty() && !typed.contains('\n') {
                     items.push((rename.as_str(), "rename"));
                 }
@@ -3410,6 +3608,11 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         }
                     }
                     Some("pin") => toggle_pin(&s.id),
+                    Some("id") => crate::settings::copy_text(&s.id),
+                    Some("archive") => {
+                        archive(&s.id);
+                        UI.with(|u| u.borrow_mut().items_key = None);
+                    }
                     Some("folder") => {
                         windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &windows::core::HSTRING::from(s.cwd.as_str()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
                     }
@@ -3500,7 +3703,8 @@ pub unsafe fn snapshot(path: &str) -> windows::core::Result<()> {
                 std::thread::sleep(std::time::Duration::from_millis(800));
                 term_send("Rusty\r");
                 term_send("echo hi %NAME%\r");
-                std::thread::sleep(std::time::Duration::from_millis(1200));
+                term_send("powershell -nop -c \"Write-Host 'an error line' -ForegroundColor Red; Write-Host 'done' -ForegroundColor Green\"\r");
+                std::thread::sleep(std::time::Duration::from_millis(3500));
                 UI.with(|u| { let u = &mut *u.borrow_mut(); u.pane = Some(Pane::Terminal); u.pane_scroll = f32::MAX; });
             }
             "settings" => UI.with(|u| u.borrow_mut().pane = Some(Pane::Settings)),
@@ -3589,10 +3793,11 @@ mod tests {
     fn context_rows_add_up() {
         let rows = super::breakdown(100_000.0, 200_000.0, 2_000.0, 3_000.0);
         assert_eq!(rows.iter().map(|r| r.2).sum::<f64>(), 200_000.0);
-        assert_eq!(rows[2].2, 95_000.0);
+        assert_eq!(rows[0].2, 95_000.0);
+        assert_eq!(rows[3].2, 6_600.0);
         // estimates never exceed what is in use
         let small = super::breakdown(1_000.0, 200_000.0, 5_000.0, 5_000.0);
-        assert_eq!((small[0].2, small[1].2, small[2].2), (1_000.0, 0.0, 0.0));
+        assert_eq!((small[2].2, small[1].2, small[0].2), (1_000.0, 0.0, 0.0));
     }
 
     #[test]
@@ -3635,10 +3840,14 @@ mod tests {
     #[test]
     fn user_groups_from_app_config() {
         let cfg = r#"{"preferences":{"epitaxyPrefs":{"dframe-group-scopes":{"a/b":{"groups":[{"id":"cg-1","name":"cracking tutti","mode":"code"}],"assignments":{"code:local_x":"cg-1","code:local_y":"cg-gone","chat:z":"cg-1"}}}}}}"#;
-        let g = super::user_groups(cfg);
-        assert_eq!(g.get("local_x").map(String::as_str), Some("cracking tutti"));
+        let g = super::user_groups(cfg, "");
+        assert!(super::user_groups(cfg, "other-account").is_empty());
+        assert_eq!(g.get("local_x"), Some(&("cracking tutti".to_string(), usize::MAX)));
+        let g2 = super::user_groups(r#"{"preferences":{"epitaxyPrefs":{"dframe-group-scopes":{"s":{"groups":[{"id":"g","name":"n"}],"assignments":{"code:local_a":"g","code:local_b":"g"},"order":{"g":["code:local_b","code:local_a"]}}}}}}"#, "s");
+        assert_eq!(g2["local_b"].1, 0);
+        assert_eq!(g2["local_a"].1, 1);
         assert_eq!(g.len(), 1);
-        assert!(super::user_groups("not json").is_empty());
+        assert!(super::user_groups("not json", "").is_empty());
     }
 
     #[test]
@@ -3666,6 +3875,13 @@ mod tests {
         assert_eq!(a["answers"]["Which?"], "B");
         assert_eq!(a["answers"]["Sure?"], "Yes");
         assert!(a["questions"].is_array());
+    }
+
+    #[test]
+    fn one_file_step() {
+        assert_eq!(super::single_step("Read", r"Read  C:\x\b2cb20eie.output"), Some(("Read", "b2cb20eie.output".to_string())));
+        assert_eq!(super::single_step("Edit", "Edit  src/main.rs"), Some(("Edited", "main.rs".to_string())));
+        assert_eq!(super::single_step("Bash", "Bash  ls"), None);
     }
 
     #[test]
@@ -3886,7 +4102,7 @@ mod tests {
         assert_eq!(list.iter().map(|s| (s.id.as_str(), s.title.as_str())).collect::<Vec<_>>(), [("abc", "Part 1"), ("other", "old")]);
         assert_eq!(list[0].cwd, "C:/Users/me/Desktop/proj");
         assert_eq!(starred, ["abc"]);
-        assert_eq!(status_dot("review_ready"), Some(0x4CC2FF));
+        assert_eq!(status_dot("review_ready"), Some(0x257DE0));
         assert_eq!(status_dot("blocked"), Some(0xF2B04D));
         assert_eq!(status_dot("completed"), None);
         // the newest folder wins; lines without one, or broken ones, are skipped
