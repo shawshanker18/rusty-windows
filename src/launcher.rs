@@ -130,6 +130,7 @@ struct Entry {
 enum Hit {
     Entry(usize),
     Power,
+    User, // the account button at the bottom left of Start
     Thumb,
     Back,
     Chip(usize),
@@ -759,6 +760,8 @@ fn thumb(st: &State) -> Option<D2D_RECT_F> {
 }
 
 // fixed (non-scrolling) hot spots
+/// The account button: the picture and name at the bottom left.
+const USER_BTN: D2D_RECT_F = D2D_RECT_F { left: 56.0, top: FOOT_Y + 8.0, right: 300.0, bottom: H - 8.0 };
 const POWER: D2D_RECT_F = D2D_RECT_F { left: 743.0, top: 816.0, right: 775.0, bottom: 848.0 };
 const BACK: D2D_RECT_F = D2D_RECT_F { left: 21.0, top: 23.0, right: 53.0, bottom: 55.0 };
 const OPEN_BTN: D2D_RECT_F = D2D_RECT_F { left: 399.0, top: 277.0, right: 519.0, bottom: 311.0 };
@@ -794,6 +797,9 @@ unsafe fn hit_test(st: &State, x: f32, y: f32) -> Option<Hit> {
     let s = searching(st);
     if st.mode == Mode::Start && inside(&POWER, x, y) {
         return Some(Hit::Power);
+    }
+    if st.mode == Mode::Start && inside(&USER_BTN, x, y) {
+        return Some(Hit::User);
     }
     if st.mode == Mode::Search && s {
         if inside(&BACK, x, y) {
@@ -1100,9 +1106,35 @@ unsafe fn entry_menu(hwnd: HWND, i: usize, at_button: bool) {
     let _ = InvalidateRect(Some(hwnd), None, false);
 }
 
+/// Start's account menu, as Windows 11 has it: Change account settings, Lock, Sign out.
+unsafe fn user_menu(hwnd: HWND) {
+    let Ok(m) = CreatePopupMenu() else { return };
+    let _ = AppendMenuW(m, MF_STRING, 1, w!("Change account settings"));
+    let _ = AppendMenuW(m, MF_STRING, 2, w!("Lock"));
+    let _ = AppendMenuW(m, MF_STRING, 3, w!("Sign out"));
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, None, hwnd, None).0;
+    let _ = DestroyMenu(m);
+    if cmd == 0 {
+        return;
+    }
+    hide(hwnd);
+    match cmd {
+        1 => { open_rust("ms-settings:yourinfo"); }
+        2 => { let _ = windows::Win32::System::Shutdown::LockWorkStation(); }
+        _ => {
+            // signing out closes every app: ask first, as there may be unsaved work
+            if MessageBoxW(None, w!("Sign out now? Programs that are still open will be closed."), w!("Sign out"), MB_OKCANCEL | MB_ICONQUESTION | MB_TOPMOST) == IDOK {
+                let _ = windows::Win32::System::Shutdown::ExitWindowsEx(windows::Win32::System::Shutdown::EWX_LOGOFF, windows::Win32::System::Shutdown::SHTDN_REASON_FLAG_PLANNED);
+            }
+        }
+    }
+}
+
 unsafe fn power_menu(hwnd: HWND) {
     let Ok(m) = CreatePopupMenu() else { return };
-    let _ = AppendMenuW(m, MF_STRING, 1, w!("Lock"));
+    // Windows 11's power menu: Sleep, Shut down, Restart (Lock is in the account menu)
     let _ = AppendMenuW(m, MF_STRING, 2, w!("Sleep"));
     let _ = AppendMenuW(m, MF_STRING, 3, w!("Shut down"));
     let _ = AppendMenuW(m, MF_STRING, 4, w!("Restart"));
@@ -1376,6 +1408,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             match hit {
                 Some(Hit::Entry(i)) => launch(hwnd, i, w!("open")),
                 Some(Hit::Power) => power_menu(hwnd),
+                Some(Hit::User) => user_menu(hwnd),
                 Some(Hit::Open) => { if let Some(i) = sel { launch(hwnd, i, w!("open")); } }
                 Some(Hit::Options) => { if let Some(i) = sel { entry_menu(hwnd, i, true); } }
                 Some(Hit::Back) => ST.with(|s| { let mut st = s.borrow_mut(); st.query.clear(); st.chip = 0; refilter(&mut st); }),
@@ -1772,6 +1805,9 @@ unsafe fn draw(st: &mut State, mem: HDC, rc: &RECT, dpi: f32, is_pill: bool) -> 
     if st.mode == Mode::Start {
         rt.FillRectangle(&rect(0.0, FOOT_Y, W, H), &brush(C_FOOT)?);
         let fy = FOOT_Y + (H - FOOT_Y) / 2.0;
+        if st.hover == Some(Hit::User) {
+            rt.FillRoundedRectangle(&rrect(USER_BTN, 4.0), &hover_b);
+        }
         rt.FillEllipse(&D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: 80.0, Y: fy }, radiusX: 16.0, radiusY: 16.0 }, &brush(rgb(0x8A8A8A))?);
         icon(G_USER, &g.icon16, rect(64.0, fy - 16.0, 96.0, fy + 16.0), &brush(rgb(0xE6E6E6))?);
         text(&st.user, &g.small, rect(108.0, fy - 12.0, W / 2.0, fy + 12.0), &primary);
