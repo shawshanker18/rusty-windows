@@ -1750,24 +1750,100 @@ unsafe fn make_gfx() -> windows::core::Result<Gfx> {
 
 // ----- markdown (the subset the app renders most): **bold**, `code`, ``` blocks, # headings, lists -----
 
+#[cfg(test)]
 pub fn blocks(md: &str) -> Vec<(bool, String)> {
+    blocks_lang(md).into_iter().map(|(c, t, _)| (c, t)).collect()
+}
+
+/// `blocks`, with each code block's language from its fence ("```rust" -> "rust").
+pub fn blocks_lang(md: &str) -> Vec<(bool, String, String)> {
     let mut out = Vec::new();
     let mut code = false;
     let mut cur = String::new();
+    let mut lang = String::new();
     for line in md.lines() {
-        if line.trim_start().starts_with("```") {
+        if let Some(rest) = line.trim_start().strip_prefix("```") {
             if !cur.trim().is_empty() {
-                out.push((code, cur.trim_end_matches('\n').to_string()));
+                out.push((code, cur.trim_end_matches('\n').to_string(), if code { lang.clone() } else { String::new() }));
             }
             cur.clear();
             code = !code;
+            if code {
+                lang = rest.trim().split_whitespace().next().unwrap_or("").to_lowercase();
+            }
             continue;
         }
         cur.push_str(line);
         cur.push('\n');
     }
     if !cur.trim().is_empty() {
-        out.push((code, cur.trim_end_matches('\n').to_string()));
+        out.push((code, cur.trim_end_matches('\n').to_string(), if code { lang } else { String::new() }));
+    }
+    out
+}
+
+/// What a stretch of code is, for its colour.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Tok { Keyword, Str, Comment, Number }
+
+/// Simple syntax colouring for the common languages: keywords, strings, comments, numbers, as
+/// (start, length, kind) in UTF-16 units. ponytail: a word-level scanner, not a parser; good enough
+/// for reading, wrong on rare edge cases (raw strings, nested comments).
+pub fn highlight(code: &str, lang: &str) -> Vec<(u32, u32, Tok)> {
+    let kw: &[&str] = match lang {
+        "rust" | "rs" => &["fn", "let", "mut", "pub", "use", "mod", "struct", "enum", "impl", "trait", "match", "if", "else", "for", "while", "loop", "return", "self", "Self", "const", "static", "unsafe", "async", "await", "move", "ref", "in", "as", "where", "type", "crate", "super", "true", "false", "Some", "None", "Ok", "Err", "dyn", "break", "continue"],
+        "python" | "py" => &["def", "class", "import", "from", "return", "if", "elif", "else", "for", "while", "in", "not", "and", "or", "is", "None", "True", "False", "with", "as", "try", "except", "finally", "raise", "lambda", "yield", "pass", "break", "continue", "global", "async", "await", "self"],
+        "js" | "javascript" | "ts" | "typescript" | "jsx" | "tsx" | "json" => &["function", "const", "let", "var", "return", "if", "else", "for", "while", "import", "export", "from", "class", "new", "this", "true", "false", "null", "undefined", "async", "await", "try", "catch", "throw", "typeof", "interface", "type", "extends", "default", "of", "in"],
+        "powershell" | "ps1" | "pwsh" | "ps" => &["function", "param", "if", "else", "elseif", "foreach", "for", "while", "return", "try", "catch", "finally", "throw", "switch", "in", "true", "false", "null"],
+        "bash" | "sh" | "shell" | "zsh" => &["if", "then", "else", "elif", "fi", "for", "do", "done", "while", "case", "esac", "function", "return", "export", "local", "in", "echo", "cd"],
+        "c" | "cpp" | "c++" | "h" | "cs" | "csharp" | "java" | "go" => &["int", "char", "void", "return", "if", "else", "for", "while", "struct", "class", "public", "private", "static", "const", "new", "true", "false", "null", "nullptr", "func", "package", "import", "using", "namespace", "var", "string", "bool", "include"],
+        _ => &[],
+    };
+    let hash_comments = matches!(lang, "python" | "py" | "powershell" | "ps1" | "pwsh" | "ps" | "bash" | "sh" | "shell" | "zsh" | "toml" | "yaml" | "yml");
+    let chars: Vec<char> = code.chars().collect();
+    let mut pos16 = Vec::with_capacity(chars.len() + 1); // UTF-16 offset of each char
+    let mut acc = 0u32;
+    for c in &chars { pos16.push(acc); acc += c.len_utf16() as u32; }
+    pos16.push(acc);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let start = i;
+        let line_comment = (c == '/' && chars.get(i + 1) == Some(&'/')) || (c == '#' && hash_comments) || (c == '-' && chars.get(i + 1) == Some(&'-') && lang == "sql");
+        if line_comment {
+            while i < chars.len() && chars[i] != '\n' { i += 1; }
+            out.push((pos16[start], pos16[i] - pos16[start], Tok::Comment));
+        } else if c == '/' && chars.get(i + 1) == Some(&'*') {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') { i += 1; }
+            i = (i + 2).min(chars.len());
+            out.push((pos16[start], pos16[i] - pos16[start], Tok::Comment));
+        } else if c == '"' || c == '\'' || c == '`' {
+            i += 1;
+            while i < chars.len() && chars[i] != c && chars[i] != '\n' {
+                if chars[i] == '\\' { i += 1; }
+                i += 1;
+            }
+            i = (i + 1).min(chars.len());
+            // a lone apostrophe in Rust is a lifetime, not a string
+            if !(c == '\'' && matches!(lang, "rust" | "rs") && pos16[i] - pos16[start] > 4) {
+                out.push((pos16[start], pos16[i] - pos16[start], Tok::Str));
+            } else {
+                i = start + 1;
+            }
+        } else if c.is_ascii_digit() && (start == 0 || !(chars[start - 1].is_alphanumeric() || chars[start - 1] == '_')) {
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '.' || chars[i] == '_') { i += 1; }
+            out.push((pos16[start], pos16[i] - pos16[start], Tok::Number));
+        } else if c.is_alphabetic() || c == '_' || c == '$' {
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '-' && lang.starts_with("p")) { i += 1; }
+            let word: String = chars[start..i].iter().collect();
+            if kw.contains(&word.as_str()) || (matches!(lang, "powershell" | "ps1" | "pwsh" | "ps") && word.starts_with('$')) {
+                out.push((pos16[start], pos16[i] - pos16[start], Tok::Keyword));
+            }
+        } else {
+            i += 1;
+        }
     }
     out
 }
@@ -1832,6 +1908,7 @@ pub enum Style {
     H2,
     H3,
     Quote,
+    Strike,
 }
 
 // private one-character markers that `lines` wraps headings and quotes in, so `inline` can style them
@@ -1852,6 +1929,10 @@ pub fn lines(md: &str) -> String {
                 let level = 1 + h.chars().take_while(|c| *c == '#').count();
                 let m = [M_H1, M_H2, M_H3][level.min(3) - 1];
                 format!("{m}{}{m}", h.trim_start_matches('#').trim().replace("**", ""))
+            } else if let Some(x) = body.strip_prefix("- [ ] ").or(body.strip_prefix("* [ ] ")) {
+                format!("{pad}\u{2610} {x}") // a task list item: empty box
+            } else if let Some(x) = body.strip_prefix("- [x] ").or(body.strip_prefix("- [X] ")).or(body.strip_prefix("* [x] ")) {
+                format!("{pad}\u{2611} {x}") // ticked box
             } else if let Some(x) = body.strip_prefix("- ").or(body.strip_prefix("* ")) {
                 format!("{pad}{} {x}", if depth == 0 { '\u{2022}' } else { '\u{25e6}' })
             } else if let Some(q) = body.strip_prefix('>') {
@@ -1899,6 +1980,7 @@ pub fn inline_links(s: &str) -> (String, Vec<(u32, u32, Style)>, Vec<String>) {
         }
         let (marker, style) = match c {
             '*' if rest.starts_with("**") => ("**", Style::Bold),
+            '~' if rest.starts_with("~~") => ("~~", Style::Strike),
             '*' => ("*", Style::Italic),
             '`' => ("`", Style::Code),
             M_H1 => ("\u{11}", Style::H1),
@@ -1948,6 +2030,7 @@ unsafe fn text_layout_links(g: &Gfx, md: &str, width: f32) -> Option<(IDWriteTex
             Style::Bold => _ = l.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, r),
             Style::Italic => _ = l.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, r),
             Style::Link => _ = l.SetUnderline(true, r),
+            Style::Strike => _ = l.SetStrikethrough(true, r),
             Style::Code => {
                 let _ = l.SetFontFamilyName(w!("Cascadia Mono"), r);
                 let _ = l.SetFontSize(13.5, r);
@@ -1971,7 +2054,7 @@ unsafe fn text_layout_links(g: &Gfx, md: &str, width: f32) -> Option<(IDWriteTex
 /// One piece of a reply.
 enum Part {
     Text(IDWriteTextLayout, Vec<(u32, u32, String)>), // layout, its links
-    Code(IDWriteTextLayout, String), // layout, the code itself (for its copy button)
+    Code(IDWriteTextLayout, String, String), // layout, the code itself (for its copy button), its language
     Table { widths: Vec<f32>, rows: Vec<(f32, Vec<(IDWriteTextLayout, Vec<(u32, u32, String)>)>)> }, // row height, its cells and their links
 }
 const CELL_PAD: f32 = 12.0; // around a table cell's text
@@ -2017,11 +2100,18 @@ unsafe fn build(g: &Gfx, log: &[Entry], width: f32, ui: &Ui) -> Vec<(Item, f32)>
             Kind::Assistant => {
                 let mut parts = Vec::new();
                 let mut h = 0.0;
-                for (code, s) in blocks(&crate::tex::math_text(&e.text)) {
+                for (code, s, lang) in blocks_lang(&crate::tex::math_text(&e.text)) {
                     if code {
                         if let Ok(l) = g.dw.CreateTextLayout(&utf16(&s), &g.mono, width - 28.0, 1e6) {
+                            // syntax colours (VS Code's dark palette)
+                            for (start, len, tok) in highlight(&s, &lang) {
+                                let c = match tok { Tok::Keyword => 0x569CD6, Tok::Str => 0xCE9178, Tok::Comment => 0x6A9955, Tok::Number => 0xB5CEA8 };
+                                if let Ok(br) = g.rt.CreateSolidColorBrush(&rgb(c), None) {
+                                    let _ = l.SetDrawingEffect(&br, DWRITE_TEXT_RANGE { startPosition: start, length: len });
+                                }
+                            }
                             h += metrics(&l).height + 38.0;
-                            parts.push(Part::Code(l, s.clone()));
+                            parts.push(Part::Code(l, s.clone(), lang));
                         }
                         continue;
                     }
@@ -2674,7 +2764,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                     let mut yy = y;
                     for part in parts {
                         match part {
-                            Part::Code(l, code) => {
+                            Part::Code(l, code, lang) => {
                                 let m = metrics(l);
                                 let r = rect(x0, yy, x0 + width, yy + m.height + 28.0);
                                 rt.FillRoundedRectangle(&rrect(r, 8.0), &b(0x141414)?);
@@ -2688,6 +2778,11 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                                     rt.FillRoundedRectangle(&rrect(cb, 5.0), &b(C_HOVER)?);
                                 }
                                 lucide(rt, "copy", cb, 13.0, &dim);
+                                if !lang.is_empty() {
+                                    // the language, left of the copy button, like the app's code header
+                                    let lw = measure(g, lang) + 4.0;
+                                    txt(lang, &g.small, rect(cb.left - lw - 6.0, cb.top, cb.left - 4.0, cb.bottom), &dim);
+                                }
                                 hits.push((cb, Act::CopyCode(k)));
                                 yy += m.height + 38.0;
                             }
@@ -4272,6 +4367,19 @@ mod tests {
         assert_eq!(super::open_pr(r#"{"number":12,"state":"OPEN"}"#), Some(12));
         assert_eq!(super::open_pr(r#"{"number":12,"state":"MERGED"}"#), None);
         assert_eq!(super::open_pr("not json"), None);
+    }
+
+    #[test]
+    fn code_colours_and_markdown() {
+        let h = super::highlight("let x = \"hi\"; // note\n42", "rust");
+        assert_eq!(h[0], (0, 3, super::Tok::Keyword));
+        assert!(h.contains(&(8, 4, super::Tok::Str)));
+        assert!(h.contains(&(14, 7, super::Tok::Comment)));
+        assert!(h.contains(&(22, 2, super::Tok::Number)));
+        assert_eq!(super::blocks_lang("a\n```python\nx=1\n```")[1].2, "python");
+        assert!(super::lines("- [ ] todo\n- [x] done").contains('\u{2611}'));
+        let (t, runs) = super::inline("a ~~b~~ c");
+        assert_eq!((t.as_str(), runs[0].2), ("a b c", super::Style::Strike));
     }
 
     #[test]
