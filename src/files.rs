@@ -85,6 +85,8 @@ struct Ui {
     sel: Option<usize>,
     hover: Option<Hit>,
     scroll: f32,
+    scroll_goal: Option<f32>, // where a wheel turn is gliding to
+    scroll_max: f32,          // set by draw
     back: Vec<String>,
     fwd: Vec<String>,
     hits: Vec<(D2D_RECT_F, Hit)>,
@@ -187,10 +189,19 @@ fn want_thumb(key: String, path: String) {
     });
 }
 
+const T_GLIDE: usize = 0x6C1;
+
+/// One 8 ms step of a wheel glide: a third of the way each step (~100 ms for three rows). (value, finished)
+pub fn glide(at: f32, goal: f32) -> (f32, bool) {
+    let next = at + (goal - at) * 0.35;
+    if (goal - next).abs() < 0.5 { (goal, true) } else { (next, false) }
+}
+
 pub fn cell(view: u8, i: usize, n: usize, width: f32) -> ((f32, f32, f32, f32), f32) {
     let (w, h) = match view {
         1 => (104.0, 112.0),
         2 => (260.0, 24.0),
+        3 => (264.0, 76.0), // This PC's drive tiles
         _ => (width, ROW),
     };
     let cols = if view == 0 { 1 } else { ((width / w).floor() as usize).max(1) };
@@ -198,8 +209,13 @@ pub fn cell(view: u8, i: usize, n: usize, width: f32) -> ((f32, f32, f32, f32), 
 }
 
 /// Width the items have to lay themselves out in, for a window `cw` wide.
+/// The layout in use: This PC always shows Windows' drive tiles, whatever the chosen view.
+fn eff_view(ui: &Ui) -> u8 {
+    if ui.path == THIS_PC { 3 } else { ui.view }
+}
+
 fn list_width(ui: &Ui, cw: f32) -> f32 {
-    if ui.view == 0 { COLS_END - 4.0 - COLS[0].1 } else { (if ui.no_preview { cw - 14.0 } else { cw - 290.0 }) - COLS[0].1 }
+    if eff_view(ui) == 0 { COLS_END - 4.0 - COLS[0].1 } else { (if ui.no_preview { cw - 14.0 } else { cw - 290.0 }) - COLS[0].1 }
 }
 
 /// Your pinned folders: Windows' own Quick access list (name, path).
@@ -328,7 +344,7 @@ fn drives() -> Vec<Entry> {
                 name: format!("{} ({}:)", if label.is_empty() { "Local Disk" } else { &label }, (b'A' + i as u8) as char),
                 dir: true,
                 size: total,
-                modified: 0,
+                modified: free, // drives have no date; the tile's bar needs the free space
                 kind: format!("{:.0} GB free of {:.0} GB", free as f64 / 1073741824.0, total as f64 / 1073741824.0),
             });
         }
@@ -464,6 +480,7 @@ fn load(ui: &mut Ui) {
     ui.all = list(&ui.path);
     refilter(ui);
     ui.scroll = 0.0;
+    ui.scroll_goal = None;
     unsafe {
         let name = if ui.path == THIS_PC { THIS_PC.to_string() } else { std::path::Path::new(&ui.path).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| ui.path.clone()) };
         let _ = SetWindowTextW(HWND(WIN.load(Relaxed) as *mut c_void), &HSTRING::from(name));
@@ -981,7 +998,9 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         if *kind == 1 {
             ico(0xE842, &icons12, rect(NAVW - 37.0, y, NAVW - 19.0, y + 32.0), &b(0x9F9F9F)?);
         }
-        hits.push((r, Hit::Place(i)));
+        if r.bottom > CMD && r.top < ch - STATUS {
+            hits.push((r, Hit::Place(i)));
+        }
         y += 32.0;
     }
     rt.PopAxisAlignedClip();
@@ -993,7 +1012,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     }
 
     // ---- column headers (details view only, as in Explorer) ----
-    for (i, (name, x0)) in COLS.iter().enumerate().filter(|_| ui.view == 0) {
+    for (i, (name, x0)) in COLS.iter().enumerate().filter(|_| eff_view(ui) == 0) {
         let x1 = if i + 1 < COLS.len() { COLS[i + 1].1 } else { COLS_END };
         let r = rect(*x0, CMD + 1.0, x1, LIST_TOP - 4.0);
         gtxt(name, &ui9, rect(x0 + if i == 0 { 16.0 } else { 6.0 }, CMD + 1.0, x1 - 4.0, LIST_TOP - 5.0), &b(if hover == Some(Hit::Column(i)) { 0xFFFFFF } else { 0xDEDEDE })?);
@@ -1008,9 +1027,10 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     let view_bot = ch - STATUS;
     let no_ext = hide_ext();
     let (n_items, lw) = (ui.entries.len(), list_width(ui, cw));
-    let total = cell(ui.view, 0, n_items, lw).1;
+    let total = cell(eff_view(&ui), 0, n_items, lw).1;
     let max = (total - (view_bot - LIST_TOP)).max(0.0);
     ui.scroll = ui.scroll.clamp(0.0, max);
+    ui.scroll_max = max;
     let name_mid = fmt(12.0, w!("Segoe UI Variable Text"))?;
     name_mid.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
     rt.PushAxisAlignedClip(&rect(NAVW + 1.0, LIST_TOP, cw, view_bot), D2D1_ANTIALIAS_MODE_ALIASED);
@@ -1018,7 +1038,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         txt(if ui.filter.is_empty() { "This folder is empty." } else { "No items match your search." }, &ui9, rect(COLS[0].1 + 16.0, LIST_TOP + 8.0, cw - 12.0, LIST_TOP + 36.0), &dim);
     }
     for i in 0..ui.entries.len() {
-        let ((cx, cy, cwid, chgt), _) = cell(ui.view, i, n_items, lw);
+        let ((cx, cy, cwid, chgt), _) = cell(eff_view(&ui), i, n_items, lw);
         let (x, y) = (COLS[0].1 + cx, LIST_TOP + cy - ui.scroll);
         if y + chgt < LIST_TOP || y > view_bot {
             continue;
@@ -1033,6 +1053,33 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         let ext = std::path::Path::new(&e.name).extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
         let key = if e.dir { if ui.path == THIS_PC || ui.path == HOME { p.clone() } else { "<dir>".into() } } else if matches!(ext.as_str(), "exe" | "lnk" | "ico" | "url") { p.clone() } else { format!(".{ext}") };
         let shown = if no_ext && !e.dir { std::path::Path::new(&e.name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| e.name.clone()) } else { e.name.clone() };
+        if eff_view(ui) == 3 {
+            // a drive tile like Windows' This PC: big icon, name, usage bar, "N GB free of M GB"
+            let bk = format!("big:{key}");
+            for (k, im) in THUMB_DONE.lock().unwrap().drain(..) {
+                ui.big.insert(k, im);
+            }
+            if !ui.big.contains_key(&bk) {
+                ui.big.insert(bk.clone(), (0, 0, Vec::new()));
+                want_thumb(bk.clone(), p.clone());
+            }
+            if let Some((w_, h_, px)) = ui.big.get(&bk).filter(|b| b.0 > 0) {
+                if let Ok(bm) = rt.CreateBitmap(D2D_SIZE_U { width: *w_, height: *h_ }, Some(px.as_ptr() as *const c_void), w_ * 4, &bp) {
+                    let (ix, iy) = ((x + 8.0 + (48.0 - *w_ as f32) / 2.0).round(), (y + (chgt - *h_ as f32) / 2.0).round());
+                    rt.DrawBitmap(&bm, Some(&rect(ix, iy, ix + *w_ as f32, iy + *h_ as f32)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
+                }
+            }
+            let tx = x + 64.0;
+            gtxt(&shown, &ui9, rect(tx, y + 10.0, x + cwid - 8.0, y + 30.0), &white);
+            let used = if e.size > 0 { 1.0 - e.modified as f32 / e.size as f32 } else { 0.0 };
+            let (b0, b1) = (tx, x + cwid - 12.0);
+            rt.FillRectangle(&rect(b0, y + 34.0, b1, y + 40.0), &b(0x454545)?);
+            // Windows turns the bar red when the drive is over 90% full
+            rt.FillRectangle(&rect(b0, y + 34.0, b0 + (b1 - b0) * used.clamp(0.0, 1.0), y + 40.0), &b(if used > 0.9 { 0xE81123 } else { 0x4CC2FF })?);
+            gtxt(&e.kind, &ui9, rect(tx, y + 42.0, x + cwid - 8.0, y + 62.0), &dim);
+            hits.push((r, Hit::Row(i)));
+            continue;
+        }
         if ui.view == 1 {
             // large icons: the picture itself for pictures, else the 48px icon; name centred underneath
             // ponytail: thumbnails are made as they come into view, on this thread; a folder of big photos stutters once
@@ -1105,6 +1152,12 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
 }
 
 unsafe fn paint(hwnd: HWND) {
+    let t0 = std::time::Instant::now();
+    paint_inner(hwnd);
+    crate::flyout::paint_log("files", t0);
+}
+
+unsafe fn paint_inner(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
     let hdc = BeginPaint(hwnd, &mut ps);
     let mut rc = RECT::default();
@@ -1331,9 +1384,12 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 if over_nav {
                     ui.nav_scroll -= d * 96.0;
                 } else {
-                    ui.scroll -= d * ROW * 3.0;
+                    // glide there like Windows does, instead of jumping three rows at once
+                    let goal = (ui.scroll_goal.unwrap_or(ui.scroll) - d * ROW * 3.0).clamp(0.0, ui.scroll_max);
+                    ui.scroll_goal = Some(goal);
                 }
             });
+            SetTimer(Some(hwnd), T_GLIDE, 8, None);
             redraw();
         }
         WM_LBUTTONDOWN => {
@@ -1498,7 +1554,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     let mut rc = RECT::default();
                     let _ = GetClientRect(hwnd, &mut rc);
                     let view = rc.bottom as f32 / s - LIST_TOP - STATUS;
-                    let ((_, y, _, hgt), _) = cell(ui.view, i, ui.entries.len(), list_width(&ui, rc.right as f32 / s));
+                    let ((_, y, _, hgt), _) = cell(eff_view(&ui), i, ui.entries.len(), list_width(&ui, rc.right as f32 / s));
                     if y < ui.scroll {
                         ui.scroll = y;
                     } else if y + hgt > ui.scroll + view {
@@ -1525,6 +1581,22 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             redraw();
         }
         WM_PAINT => paint(hwnd),
+        WM_TIMER if wp.0 == T_GLIDE => {
+            let more = UI.with(|u| {
+                let mut ui = u.borrow_mut();
+                let Some(goal) = ui.scroll_goal else { return false };
+                let (next, done) = glide(ui.scroll, goal);
+                ui.scroll = next;
+                if done {
+                    ui.scroll_goal = None;
+                }
+                !done
+            });
+            if !more {
+                let _ = KillTimer(Some(hwnd), T_GLIDE);
+            }
+            redraw();
+        }
         WM_CLOSE => {
             let _ = ShowWindow(hwnd, SW_HIDE);
             UI.with(|u| {
@@ -1604,7 +1676,7 @@ unsafe fn command(hwnd: HWND, h: Hit, s: f32) {
                 let _ = GetClientRect(hwnd, &mut rc);
                 let (ex, ey, ew) = UI.with(|u| {
                     let ui = u.borrow();
-                    let ((cx, cy, cwid, chgt), _) = cell(ui.view, i, ui.entries.len(), list_width(&ui, rc.right as f32 / s));
+                    let ((cx, cy, cwid, chgt), _) = cell(eff_view(&ui), i, ui.entries.len(), list_width(&ui, rc.right as f32 / s));
                     let (x, y) = (COLS[0].1 + cx, LIST_TOP + cy - ui.scroll);
                     match ui.view {
                         1 => (x + 4.0, y + chgt - 28.0, cwid - 8.0),
@@ -1856,4 +1928,29 @@ pub fn take_request() -> Option<String> {
     let _ = std::fs::remove_file(p);
     let s = s.trim().trim_matches('"').to_string();
     (!s.is_empty()).then_some(s)
+}
+
+#[cfg(test)]
+mod drive_tests {
+    #[test]
+    fn glide_reaches_goal() {
+        let (mut at, mut steps) = (0.0f32, 0);
+        loop {
+            let (n, done) = super::glide(at, 96.0);
+            at = n;
+            steps += 1;
+            if done { break; }
+        }
+        assert_eq!(at, 96.0);
+        assert!(steps < 20, "{steps}");
+    }
+    #[test]
+    fn this_pc_drive_opens() {
+        let d = super::drives();
+        assert!(!d.is_empty());
+        let p = super::full(super::THIS_PC, &d[0]);
+        eprintln!("{} -> {p:?} kind {}", d[0].name, d[0].kind);
+        assert!(std::path::Path::new(&p).is_dir(), "{p}");
+        assert!(!super::list(&p).is_empty());
+    }
 }

@@ -2971,7 +2971,7 @@ fn pages() -> Vec<Page> {
             r(0xE839, "Ethernet", "Authentication, IP and DNS settings, metered network", Sub("Ethernet")),
             r(0xE705, "VPN", "Add, connect, manage", Sub("VPN")),
             r(0xE704, "Mobile hotspot", "Share your internet connection", Link("ms-settings:network-mobilehotspot")),
-            r(0xE709, "Airplane mode", "Stop wireless communication", ToggleMore(airplane, crate::qsx::set_airplane, "ms-settings:network-airplanemode")),
+            r(0xE709, "Airplane mode", "Stop wireless communication", ToggleMore(airplane, crate::qsx::set_airplane, "Airplane mode")),
             r(0xE968, "Proxy", "Proxy server for Wi-Fi and Ethernet connections", Sub("Proxy")),
             r(0xE83C, "Dial-up", "Set up a dial-up internet connection", Link("ms-settings:network-dialup")),
             r(0xE774, "Advanced network settings", "View all network adapters, network reset", Sub("Advanced network settings")),
@@ -3409,6 +3409,12 @@ fn pages() -> Vec<Page> {
         ]),
         sub("Troubleshoot", "System", vec![
             r(0, "", "", Actions(troubleshooters, "Run", run_troubleshooter)),
+        ]),
+        sub("Airplane mode", "Network & internet", vec![
+            r(0xE709, "Airplane mode", "Stop all wireless communication", Toggle(airplane, crate::qsx::set_airplane)),
+            r(0, "Wireless devices", "", Header),
+            r(0xE701, "Wi-Fi", "", Toggle(wifi, set_wifi)),
+            r(0xE702, "Bluetooth", "", Toggle(bluetooth, set_bluetooth)),
         ]),
         sub("Multitasking", "System", vec![
             r(0xE7C4, "Snap windows", "Automatically resize and arrange windows on your screen", Toggle(snap_on, set_snap)),
@@ -4746,6 +4752,10 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         });
                     }
                 }
+                // a name without ':' is one of our own pages
+                Some(Hit::Open(uri)) if !uri.contains(':') => {
+                    if let Some(p) = page_index(uri) { go(p); }
+                }
                 Some(Hit::Open(uri)) => {
                     windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &HSTRING::from(uri), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
                 }
@@ -4884,6 +4894,14 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_ERASEBKGND => return LRESULT(1),
         WM_PAINT => paint(hwnd),
         WM_CLOSE => {
+            // where it was, how big, and which page: the next open comes back the same
+            let mut wpl = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            if GetWindowPlacement(hwnd, &mut wpl).is_ok() {
+                let r = wpl.rcNormalPosition;
+                let page = UI.with(|u| u.borrow().page);
+                let name = pages().get(page).map(|p| p.name).unwrap_or("");
+                let _ = std::fs::write(place_file(), format!("{} {} {} {} {}\n{name}", r.left, r.top, r.right - r.left, r.bottom - r.top, (wpl.showCmd == SW_SHOWMAXIMIZED.0 as u32) as i32));
+            }
             let _ = ShowWindow(hwnd, SW_HIDE);
             UI.with(|u| u.borrow_mut().gfx = None);
             // hand the memory back: the window is gone, the app keeps running
@@ -4894,8 +4912,13 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     LRESULT(0)
 }
 
+fn place_file() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("shellbits").join("settings-place.txt")
+}
+
 pub unsafe fn show(inst: HINSTANCE) {
     let mut h = HWND(WIN.load(Relaxed) as *mut c_void);
+    let first = h.is_invalid();
     if h.is_invalid() {
         let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst, lpszClassName: w!("shellbits_settings"), hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() };
         RegisterClassW(&wc);
@@ -4906,6 +4929,18 @@ pub unsafe fn show(inst: HINSTANCE) {
         let _ = DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const c_void, 4);
         let _ = DwmExtendFrameIntoClientArea(h, &MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 1, cyBottomHeight: 0 });
         let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+    }
+    if first {
+        // the size, place and page it had when it was last closed
+        let saved = std::fs::read_to_string(place_file()).unwrap_or_default();
+        let mut lines = saved.lines();
+        if let Some((x, y, cw, ch, max)) = lines.next().and_then(crate::photos::parse_place) {
+            let wpl = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, showCmd: if max { SW_SHOWMAXIMIZED.0 as u32 } else { SW_HIDE.0 as u32 }, rcNormalPosition: RECT { left: x, top: y, right: x + cw, bottom: y + ch }, ..Default::default() };
+            let _ = SetWindowPlacement(h, &wpl);
+        }
+        if let Some(i) = lines.next().and_then(page_index) {
+            UI.with(|u| u.borrow_mut().page = i);
+        }
     }
     // opened for a particular page (an ms-settings: link): go there
     if let Some(i) = take_request().and_then(|n| page_index(&n)) {

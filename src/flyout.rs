@@ -824,3 +824,14 @@ mod motion_tests {
         assert_eq!(close_offset(500.0), 200.0);
     }
 }
+
+/// With SHELLBITS_PAINT_LOG set, each paint's time goes to %TEMP%/shellbits-paint.txt ("files 12.3").
+pub(crate) fn paint_log(what: &str, t0: std::time::Instant) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("SHELLBITS_PAINT_LOG").is_some()) {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("shellbits-paint.txt")) {
+            let _ = writeln!(f, "{what} {:.1}", t0.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+}
