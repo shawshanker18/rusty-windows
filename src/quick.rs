@@ -1255,6 +1255,14 @@ unsafe fn page_click(hwnd: HWND, hit: Option<Hit>) {
 }
 
 pub(crate) unsafe fn switch(rt: &ID2D1DCRenderTarget, x: f32, y: f32, on: bool) -> windows::core::Result<()> {
+    switch_at(rt, x, y, if on { 1.0 } else { 0.0 })
+}
+
+/// A switch part way through its slide: `f` 0 = off, 1 = on. The knob slides; the fill turns on at half way.
+pub(crate) unsafe fn switch_at(rt: &ID2D1DCRenderTarget, x: f32, y: f32, f: f32) -> windows::core::Result<()> {
+    let f = f.clamp(0.0, 1.0);
+    let on = f >= 0.5;
+    let kx = x + 10.0 + 20.0 * f;
     let pill = rrect(rect(x + 0.5, y + 0.5, x + 39.5, y + 19.5), 9.5);
     let knob = |cx: f32, c: D2D1_COLOR_F| -> windows::core::Result<()> {
         rt.FillEllipse(&D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: cx, Y: y + 10.0 }, radiusX: 6.0, radiusY: 6.0 }, &rt.CreateSolidColorBrush(&c, None)?);
@@ -1262,10 +1270,10 @@ pub(crate) unsafe fn switch(rt: &ID2D1DCRenderTarget, x: f32, y: f32, on: bool) 
     };
     if on {
         rt.FillRoundedRectangle(&pill, &rt.CreateSolidColorBrush(&C_ON, None)?);
-        knob(x + 30.0, rgb(0x000000))
+        knob(kx, rgb(0x000000))
     } else {
         rt.DrawRoundedRectangle(&pill, &rt.CreateSolidColorBrush(&rgb(0xCFCFCF), None)?, 1.0, None);
-        knob(x + 10.0, rgb(0xCFCFCF))
+        knob(kx, rgb(0xCFCFCF))
     }
 }
 

@@ -4511,7 +4511,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             match row.kind {
                 Kind::Toggle(..) => {
                     txt(if v.on { "On" } else { "Off" }, &right, rect(r.right - 160.0, r.top, r.right - 71.0, r.bottom), &white);
-                    crate::quick::switch(&rt, r.right - 59.0, r.top + 24.0, v.on)?;
+                    crate::quick::switch_at(&rt, r.right - 59.0, r.top + 24.0, switch_pos(ui.page, i, v.on))?;
                 }
                 Kind::Slider(..) => {
                     let (x0, x1) = slider_x(&r);
@@ -4710,6 +4710,24 @@ fn apply_slider(i: usize, f: f32, commit: bool) {
 }
 
 const T_GLIDE: usize = 0x6C2;
+const T_SWITCH: usize = 0x6C4;
+/// A switch's knob slides over this long when flipped (Windows' own takes about this).
+const SWITCH_MS: u128 = 160;
+/// The switch being flipped: page, row, when.
+static SWITCH_ANIM: std::sync::Mutex<Option<(usize, usize, std::time::Instant)>> = std::sync::Mutex::new(None);
+
+/// Where a switch's knob is (0 off .. 1 on): sliding toward `on` while it is the one just flipped.
+fn switch_pos(page: usize, i: usize, on: bool) -> f32 {
+    let target = if on { 1.0 } else { 0.0 };
+    match *SWITCH_ANIM.lock().unwrap() {
+        Some((p, r, t0)) if p == page && r == i => {
+            let k = (t0.elapsed().as_millis() as f32 / SWITCH_MS as f32).min(1.0);
+            let ease = 1.0 - (1.0 - k).powi(3); // fast then settling, like Windows' motion
+            (1.0 - target) + (target - (1.0 - target)) * ease
+        }
+        _ => target,
+    }
+}
 
 /// An ms-settings: link opens our own page when there is one (and it is not the page you are on - those
 /// rows exist to reach what only Windows' page has); anything else goes to Windows.
@@ -5006,6 +5024,8 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                                     v.on = !on;
                                 }
                             });
+                            *SWITCH_ANIM.lock().unwrap() = Some((page, i, std::time::Instant::now()));
+                            SetTimer(Some(hwnd), T_SWITCH, 10, None);
                             std::thread::spawn(move || {
                                 let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
                                 set(!on);
@@ -5063,6 +5083,14 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let goal = (GOAL.with(|g| g.get()).unwrap_or(SCROLL.with(|sc| sc.get())) - d * 60.0).clamp(0.0, max);
             GOAL.with(|g| g.set(Some(goal)));
             SetTimer(Some(hwnd), T_GLIDE, 8, None);
+        }
+        WM_TIMER if wp.0 == T_SWITCH => {
+            let done = SWITCH_ANIM.lock().unwrap().is_none_or(|a| a.2.elapsed().as_millis() >= SWITCH_MS);
+            if done {
+                *SWITCH_ANIM.lock().unwrap() = None;
+                let _ = KillTimer(Some(hwnd), T_SWITCH);
+            }
+            redraw();
         }
         WM_TIMER if wp.0 == T_GLIDE => {
             match GOAL.with(|g| g.get()) {
