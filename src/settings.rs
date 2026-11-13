@@ -34,6 +34,7 @@ const ROW_H: f32 = 68.0;
 enum Kind {
     Toggle(fn() -> bool, fn(bool)),
     Slider(fn() -> f32, fn(f32)), // 0..1
+    Volumes(fn() -> Vec<crate::qsx::Item>, fn(&str, f32)), // one card per app with its own volume slider
     Info(fn() -> String),
     Link(&'static str), // opens this page of Windows' own Settings
     Sub(&'static str),  // opens one of our own sub-pages
@@ -2950,7 +2951,7 @@ fn pages() -> Vec<Page> {
             r(0xE720, "Choose a device for speaking or recording", "Apps might have their own settings", Devices(crate::qsx::inputs, "Pair a new input device")),
             r(0, "Advanced", "", Header),
             r(0xE74F, "Mute", "", Toggle(muted, set_muted)),
-            r(0xE9E9, "Volume mixer", "App volume mix, app input & output devices", Link("ms-settings:apps-volume")),
+            r(0xE9E9, "Volume mixer", "App volume mix, app input & output devices", Sub("Volume mixer")),
             r(0xE767, "Output format", "", Facts(output_format)),
             r(0xE720, "Input format", "", Facts(input_format)),
             r(0xE717, "When Windows detects communications activity", "", Choice(ducking, duckings, set_ducking)),
@@ -3225,6 +3226,13 @@ fn pages() -> Vec<Page> {
         ]),
         sub("Ethernet", "Network & internet", vec![
             r(0xE839, "Properties", "", Facts(ethernet_facts)),
+        ]),
+        sub("Volume mixer", "Sound", vec![
+            r(0, "System", "", Header),
+            r(0xE767, "Volume", "", Slider(volume, set_volume)),
+            r(0, "Apps", "", Header),
+            r(0, "", "", Volumes(crate::qsx::mixer, crate::qsx::set_app_volume)),
+            r(0xE713, "App input and output devices", "In Windows' own page", Link("ms-settings:apps-volume")),
         ]),
         sub("Dial-up", "Network & internet", vec![
             r(0, "Connections", "", Header),
@@ -3751,6 +3759,7 @@ enum Hit {
     Open(&'static str), // opens this page of Windows' own Settings
     Tile(usize),        // a device tile's Connect button
     Theme(usize),       // a theme thumbnail
+    Vol(usize, usize),  // row, app: a volume mixer card's slider
 }
 
 #[derive(Default)]
@@ -3758,6 +3767,7 @@ struct Ui {
     page: usize,
     hover: Option<Hit>,
     drag: Option<usize>,
+    drag_vol: Option<(usize, usize)>, // a mixer slider being dragged: row, app
     vals: Vec<Val>,
     query: String,
     hits: Vec<(D2D_RECT_F, Hit)>,
@@ -3823,6 +3833,8 @@ fn read_value(k: Kind) -> Val {
         Kind::When(shown, _) => Val { list: if shown() { vec![Default::default()] } else { Vec::new() }, ..Default::default() },
         Kind::Tiles(get) | Kind::Facts(get) | Kind::ThemeHero(get) | Kind::TimeHero(get) | Kind::HomeHero(get) | Kind::AccountHero(get) => Val { list: get(), ..Default::default() },
         Kind::BtTiles(get) => Val { list: get().into_iter().map(|d| (d.name, String::new(), d.on, d.key)).collect(), ..Default::default() },
+        // the volume (0-100) rides in the second field, the app's name is also its key
+        Kind::Volumes(get, _) => Val { list: get().into_iter().map(|d| (d.name.clone(), d.signal.to_string(), false, d.name)).collect(), ..Default::default() },
         Kind::Actions(get, ..) => Val { list: get().into_iter().map(|d| (d.name, d.sub, d.on, d.key)).collect(), ..Default::default() },
         Kind::Senders(get, _) => Val {
             list: get().into_iter().map(|d| (d.name, if !d.sub.is_empty() { d.sub } else if d.on { "Banners, Sounds".to_string() } else { "Off".to_string() }, d.on, d.key)).collect(),
@@ -3890,7 +3902,7 @@ fn row_height(k: Kind, i: usize, counts: &[usize]) -> f32 {
         Kind::Big(_) => 95.0,
         Kind::Toggle(..) | Kind::ToggleMore(..) | Kind::State(..) => ROW_H + 0.67, // cards holding a switch are two thirds of a pixel taller in Settings
         Kind::Note(..) => if counts.get(i).copied().unwrap_or(0) > 0 { 52.0 } else { -4.0 },
-        Kind::Senders(..) | Kind::Actions(..) => (73.0 * counts.get(i).copied().unwrap_or(0) as f32 - 5.0).max(0.0),
+        Kind::Senders(..) | Kind::Actions(..) | Kind::Volumes(..) => (73.0 * counts.get(i).copied().unwrap_or(0) as f32 - 5.0).max(0.0),
         _ => ROW_H,
     }
 }
@@ -4389,6 +4401,32 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                 hits.push((bx, Hit::Sort));
                 continue;
             }
+            if let Kind::Volumes(..) = row.kind {
+                // the volume mixer: app icon and name, then its own slider and number, like Windows' page
+                let list = ui.vals.get(i).map(|v| v.list.clone()).unwrap_or_default();
+                for (k, (name, vol, _, _)) in list.iter().enumerate() {
+                    let c = rect(r.left, r.top + 73.0 * k as f32, r.right, r.top + 73.0 * k as f32 + ROW_H);
+                    if c.top > ch || c.bottom < clip_top {
+                        continue;
+                    }
+                    rt.FillRoundedRectangle(&rrect(c, 4.0), &b(0x2B2B2B)?);
+                    rt.DrawRoundedRectangle(&rrect(rect(c.left + 0.5, c.top + 0.5, c.right - 0.5, c.bottom - 0.5), 4.0), &b(0x1D1D1D)?, 1.0, None);
+                    ico(0xE767, &icons, rect(c.left + 16.0, c.top, c.left + 40.0, c.bottom), &white);
+                    txt(name, &body, rect(c.left + 58.0, c.top, c.right - 330.0, c.bottom), &white);
+                    let f = vol.parse::<f32>().unwrap_or(0.0) / 100.0;
+                    let (x0, x1) = (c.right - 300.0, c.right - 24.0);
+                    let y = (c.top + c.bottom) / 2.0;
+                    let x = x0 + (x1 - x0) * f.clamp(0.0, 1.0);
+                    rt.FillRoundedRectangle(&rrect(rect(x0, y - 2.0, x1, y + 2.0), 2.0), &b(0x9E9E9E)?);
+                    rt.FillRoundedRectangle(&rrect(rect(x0, y - 2.0, x, y + 2.0), 2.0), &accent);
+                    let pt = windows_numerics::Vector2 { X: x, Y: y };
+                    rt.FillEllipse(&D2D1_ELLIPSE { point: pt, radiusX: 10.0, radiusY: 10.0 }, &b(0x454545)?);
+                    rt.FillEllipse(&D2D1_ELLIPSE { point: pt, radiusX: 6.0, radiusY: 6.0 }, &accent);
+                    txt(&format!("{:.0}", f * 100.0), &right, rect(x0 - 60.0, c.top, x0 - 14.0, c.bottom), &white);
+                    hits.push((rect(x0 - 12.0, c.top, x1 + 12.0, c.bottom), Hit::Vol(i, k)));
+                }
+                continue;
+            }
             if let Kind::Senders(..) | Kind::Actions(..) = row.kind {
                 let button = if let Kind::Actions(_, label, _) = row.kind { Some(label) } else { None };
                 let list = ui.vals.get(i).map(|v| v.list.clone()).unwrap_or_default();
@@ -4515,7 +4553,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                     continue;
                 }
                 Kind::HomeHero(_) | Kind::AccountHero(_) | Kind::UpdateHero(_) | Kind::When(..) | Kind::TimeHero(_) | Kind::ThemeHero(_) | Kind::NetHero(_) | Kind::BtTiles(_) | Kind::Center(..) | Kind::Space(_) => {}
-                Kind::Header | Kind::Section | Kind::SortBy | Kind::Senders(..) | Kind::Actions(..) | Kind::Big(_) | Kind::Note(..) | Kind::Tiles(_) | Kind::Facts(_) | Kind::RenamePc => {}
+                Kind::Header | Kind::Section | Kind::SortBy | Kind::Senders(..) | Kind::Actions(..) | Kind::Volumes(..) | Kind::Big(_) | Kind::Note(..) | Kind::Tiles(_) | Kind::Facts(_) | Kind::RenamePc => {}
                 Kind::Devices(_, pair) => {
                     let line = b(0x1D1D1D)?;
                     let inner = b(0x272727)?;
@@ -4607,6 +4645,28 @@ unsafe fn make_gfx() -> windows::core::Result<(ID2D1DCRenderTarget, IDWriteFacto
     let rt = f.CreateDCRenderTarget(&props)?;
     rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     Ok((rt, DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?))
+}
+
+/// A mixer slider moved to `x`: the card shows it at once; the app's volume follows (on its own thread).
+fn set_vol(r: D2D_RECT_F, i: usize, k: usize, x: f32) {
+    let (x0, x1) = (r.right - 300.0, r.right - 24.0);
+    let f = ((x - x0) / (x1 - x0)).clamp(0.0, 1.0);
+    let target = UI.with(|u| {
+        let mut ui = u.borrow_mut();
+        let page = ui.page;
+        let name = ui.vals.get_mut(i).and_then(|v| v.list.get_mut(k)).map(|d| {
+            d.1 = format!("{:.0}", f * 100.0);
+            d.0.clone()
+        });
+        let set = PAGES.with(|p| if let Kind::Volumes(_, set) = p[page].rows[i].kind { Some(set) } else { None });
+        name.zip(set)
+    });
+    if let Some((name, set)) = target {
+        std::thread::spawn(move || {
+            let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+            set(&name, f);
+        });
+    }
 }
 
 fn apply_slider(i: usize, f: f32, commit: bool) {
@@ -4748,7 +4808,10 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_MOUSEMOVE => {
             let (x, y) = dips(lp);
-            if let Some(i) = UI.with(|u| u.borrow().drag) {
+            if let Some((i, k)) = UI.with(|u| u.borrow().drag_vol) {
+                set_vol(row_at(i), i, k, x);
+                redraw();
+            } else if let Some(i) = UI.with(|u| u.borrow().drag) {
                 let (x0, x1) = slider_x(&row_at(i));
                 apply_slider(i, ((x - x0) / (x1 - x0)).clamp(0.0, 1.0), false);
                 redraw();
@@ -4768,6 +4831,13 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_LBUTTONDOWN => {
             let (x, y) = dips(lp);
             let _ = SetFocus(Some(hwnd));
+            if let Some(Hit::Vol(i, k)) = hit(x, y) {
+                SetCapture(hwnd);
+                UI.with(|u| u.borrow_mut().drag_vol = Some((i, k)));
+                set_vol(row_at(i), i, k, x);
+                redraw();
+                return LRESULT(0);
+            }
             if let Some(Hit::Row(i)) = hit(x, y) {
                 let kind = UI.with(|u| PAGES.with(|p| p[u.borrow().page].rows[i].kind));
                 let (x0, x1) = slider_x(&row_at(i));
@@ -4781,6 +4851,12 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_LBUTTONUP => {
             let (x, y) = dips(lp);
+            if let Some((i, k)) = UI.with(|u| u.borrow_mut().drag_vol.take()) {
+                let _ = ReleaseCapture();
+                set_vol(row_at(i), i, k, x);
+                redraw();
+                return LRESULT(0);
+            }
             if let Some(i) = UI.with(|u| u.borrow_mut().drag.take()) {
                 let _ = ReleaseCapture();
                 let (x0, x1) = slider_x(&row_at(i));
@@ -4834,6 +4910,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     // ponytail: pairing/connecting goes through Windows' own Bluetooth page for now
                     windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), w!("ms-settings:bluetooth"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
                 }
+                Some(Hit::Vol(..)) => {} // handled on the press
                 Some(Hit::Theme(k)) => {
                     // opening a .theme file is how Windows applies it
                     let file = UI.with(|u| u.borrow().vals.iter().find_map(|v| v.list.get(k).filter(|l| l.0.to_lowercase().ends_with(".theme")).map(|l| l.0.clone())));
