@@ -563,6 +563,22 @@ fn default_pins(entries: &[Entry]) -> Vec<String> {
 /// How well a name matches what was typed (lower is better), or None:
 /// 0 starts with it, 1 a word starts with it, 2 every typed word starts a word ("stu code"),
 /// 3 the initials ("vsc" = Visual Studio Code), 4 contains it, 5 its letters in order ("clcltr").
+/// Where the typed text sits in a name (UTF-16 start, length), case ignored: the start of the name or
+/// of a word first, else anywhere. None when it is not in there as one piece.
+pub fn match_range(name: &str, q: &str) -> Option<(u32, u32)> {
+    let q = q.trim();
+    if q.is_empty() {
+        return None;
+    }
+    let (lname, lq) = (name.to_lowercase(), q.to_lowercase());
+    if lname.len() != name.len() {
+        return None; // lower-casing changed byte offsets (rare scripts): leave it plain
+    }
+    let at = lname.match_indices(&lq).map(|(i, _)| i).find(|&i| i == 0 || !lname.as_bytes()[i - 1].is_ascii_alphanumeric()).or_else(|| lname.find(&lq))?;
+    let start = name[..at].encode_utf16().count() as u32;
+    Some((start, name[at..at + lq.len()].encode_utf16().count() as u32))
+}
+
 pub fn score(key: &str, q: &str) -> Option<u8> {
     let words: Vec<&str> = key.split([' ', '-', '_', '.', '(', '&', ')']).filter(|w| !w.is_empty()).collect();
     if key.starts_with(q) {
@@ -575,12 +591,9 @@ pub fn score(key: &str, q: &str) -> Option<u8> {
         Some(3)
     } else if key.contains(q) {
         Some(4)
-    } else if q.len() >= 4 && {
-        let mut it = key.chars();
-        q.chars().filter(|c| *c != ' ').all(|c| it.any(|k| k == c))
-    } {
-        Some(5)
     } else {
+        // no letters-in-order guessing: it listed "Network & internet" and video files for "note",
+        // which Windows' search never does
         None
     }
 }
@@ -1550,6 +1563,17 @@ unsafe fn draw(st: &mut State, mem: HDC, rc: &RECT, dpi: f32, is_pill: bool) -> 
     let text = |s: &str, f: &IDWriteTextFormat, r: D2D_RECT_F, b: &ID2D1SolidColorBrush| {
         rt.DrawText(&utf16(s), f, &r, b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL)
     };
+    // a result's name with the typed text in semibold, as Windows' search marks what matched
+    let marked = |s: &str, f: &IDWriteTextFormat, r: D2D_RECT_F, b: &ID2D1SolidColorBrush| {
+        let u = utf16(s);
+        match (g.dw.CreateTextLayout(&u, f, r.right - r.left, r.bottom - r.top), match_range(s, &st.query)) {
+            (Ok(l), Some((at, n))) => {
+                let _ = l.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_RANGE { startPosition: at, length: n });
+                rt.DrawTextLayout(windows_numerics::Vector2 { X: r.left, Y: r.top }, &l, b, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            }
+            _ => rt.DrawText(&u, f, &r, b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL),
+        }
+    };
     let icon = |cp: u32, f: &IDWriteTextFormat, r: D2D_RECT_F, b: &ID2D1SolidColorBrush| {
         rt.DrawText(&glyph(cp), f, &r, b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL)
     };
@@ -1697,10 +1721,10 @@ unsafe fn draw(st: &mut State, mem: HDC, rc: &RECT, dpi: f32, is_pill: bool) -> 
                 rt.FillRoundedRectangle(&rrect(tile, 4.0), &tile_b);
                 entry_icon(e, tile.left + 8.0, tile.top + 8.0, 24.0);
                 if best {
-                    text(&e.name, &g.body, rect(r.left + 62.0, mid - 19.0, r.right - 8.0, mid + 1.0), &primary);
+                    marked(&e.name, &g.body, rect(r.left + 62.0, mid - 19.0, r.right - 8.0, mid + 1.0), &primary);
                     text(e.sub, &g.small, rect(r.left + 62.0, mid + 1.0, r.right - 8.0, mid + 19.0), &secondary);
                 } else {
-                    text(&e.name, &g.body, rect(r.left + 62.0, r.top, r.right - 8.0, r.bottom), &primary);
+                    marked(&e.name, &g.body, rect(r.left + 62.0, r.top, r.right - 8.0, r.bottom), &primary);
                 }
             }
         }
@@ -2312,6 +2336,15 @@ pub unsafe fn update_search_rect() {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn marks_the_match() {
+        assert_eq!(super::match_range("Notepad", "note"), Some((0, 4)));
+        assert_eq!(super::match_range("Visual Studio Code", "code"), Some((14, 4)));
+        assert_eq!(super::match_range("Snipping Tool", "pin"), Some((4, 3)));
+        assert_eq!(super::match_range("Paint", "xyz"), None);
+        assert_eq!(super::match_range("Paint", " "), None);
+    }
+
+    #[test]
     fn search_ranking() {
         use super::score;
         assert_eq!(score("calculator", "calc"), Some(0));
@@ -2319,7 +2352,7 @@ mod tests {
         assert_eq!(score("visual studio code", "stu code"), Some(2));
         assert_eq!(score("visual studio code", "vsc"), Some(3));
         assert_eq!(score("notepad", "tepa"), Some(4));
-        assert_eq!(score("calculator", "clcltr"), Some(5));
+        assert_eq!(score("calculator", "clcltr"), None); // no letters-in-order guessing
         assert_eq!(score("calculator", "zzz"), None);
         assert_eq!(super::url_encode("rust & go?"), "rust+%26+go%3F");
     }
