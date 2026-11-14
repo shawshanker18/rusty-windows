@@ -280,7 +280,21 @@ unsafe fn show(owner: HWND, items: Vec<Item>, x: i32, y: i32, up: bool) -> Optio
     // and the keys pressed meanwhile are routed here, as Win32 menus do
     let Ok(hwnd) = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, w!("shellbits_menu"), w!(""), WS_POPUP, px, py, w, h, Some(owner), None, Some(inst), None) else { return None };
     let _ = crate::fluent_window(hwnd); // Windows' acrylic material and rounded corners
+    // opens the way Windows 11's menus do: the items slide in from the edge at the button over ~170 ms,
+    // easing out; driven by a timer inside the modal loop, so it takes clicks and keys while it runs.
+    // (A window region would clip it, but DWM ignores regions on a window with a backdrop.)
+    let lift = h as f32 / s * 0.25 * if up { -1.0 } else { 1.0 };
+    let reveal = |k: f32| {
+        let e = 1.0 - (1.0 - k.clamp(0.0, 1.0)).powi(3);
+        ST.with(|st| st.borrow_mut().scroll = (1.0 - e) * lift);
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    };
+    reveal(0.0);
+    let t0 = std::time::Instant::now();
+    const T_OPEN: usize = 0x6D65;
+    SetTimer(Some(hwnd), T_OPEN, 8, None);
     let _ = ShowWindow(hwnd, SW_SHOWNA);
+    let _ = UpdateWindow(hwnd); // painted before the first frame: no empty grey block
     SetCapture(hwnd);
     // modal loop: a press outside the menu (anywhere else on screen) closes it, like a Win32 menu
     let mut msg = MSG::default();
@@ -288,6 +302,16 @@ unsafe fn show(owner: HWND, items: Vec<Item>, x: i32, y: i32, up: bool) -> Optio
         if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
             PostQuitMessage(msg.wParam.0 as i32);
             break;
+        }
+        if msg.message == WM_TIMER && msg.hwnd == hwnd && msg.wParam.0 == T_OPEN {
+            let k = t0.elapsed().as_secs_f32() / 0.17;
+            if k >= 1.0 {
+                let _ = KillTimer(Some(hwnd), T_OPEN);
+                reveal(1.0);
+            } else {
+                reveal(k);
+            }
+            continue;
         }
         if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN) {
             msg.hwnd = hwnd; // the keys belong to the menu while it is open

@@ -495,12 +495,13 @@ unsafe fn draw_home_top(ui: &mut Ui, rt: &ID2D1DCRenderTarget, dw: &IDWriteFacto
 
 /// Where a command-bar menu opens: at the pointer's x, just under the command bar (Windows drops these
 /// menus from their button).
-unsafe fn below_button(hwnd: HWND) -> (i32, i32) {
-    let mut pt = POINT::default();
-    let _ = GetCursorPos(&mut pt);
-    let mut wr = POINT { x: 0, y: (CMD * GetDpiForWindow(hwnd) as f32 / 96.0) as i32 };
+/// Where a command bar button's menu opens: under the button's left edge, as in Windows' Explorer.
+unsafe fn below_button(hwnd: HWND, id: u8) -> (i32, i32) {
+    let s = GetDpiForWindow(hwnd) as f32 / 96.0;
+    let left = UI.with(|u| u.try_borrow().ok().and_then(|ui| ui.hits.iter().find(|(_, h)| *h == Hit::Cmd(id)).map(|(r, _)| r.left)));
+    let mut wr = POINT { x: (left.unwrap_or(0.0) * s) as i32, y: (CMD * s) as i32 };
     let _ = ClientToScreen(hwnd, &mut wr);
-    (pt.x - 16, wr.y + 2)
+    (wr.x, wr.y + 2)
 }
 
 /// The left pane as shown: the places, with This PC's drives (unless folded) and every opened drive or
@@ -2400,7 +2401,7 @@ unsafe fn command(hwnd: HWND, h: Hit, s: f32) {
                     items.push(crate::menu::Item::sep());
                 }
             }
-            let (mx, my) = below_button(hwnd);
+            let (mx, my) = below_button(hwnd, 0);
             let cmd = crate::menu::pick(hwnd, items, mx, my).unwrap_or(0);
             let Some((_, base, ext, bytes)) = (cmd as usize).checked_sub(1).and_then(|k| NEW_KINDS.get(k)) else { return };
             let name = new_name(&folder, base, ext);
@@ -2456,7 +2457,7 @@ unsafe fn command(hwnd: HWND, h: Hit, s: f32) {
                 items.push(crate::menu::Item::sep());
                 items.push(crate::menu::Item::new(10, 0, "Ascending").checked(asc));
                 items.push(crate::menu::Item::new(11, 0, "Descending").checked(!asc));
-                let (mx, my) = below_button(hwnd);
+                let (mx, my) = below_button(hwnd, 6);
                 let cmd = crate::menu::pick(hwnd, items, mx, my).unwrap_or(0) as i32;
                 UI.with(|u| {
                     let mut ui = u.borrow_mut();
@@ -2490,7 +2491,7 @@ unsafe fn command(hwnd: HWND, h: Hit, s: f32) {
                     crate::menu::Item::sep(),
                     crate::menu::Item::new(4, 0xE946, "Properties"),
                 ];
-                let (mx, my) = below_button(hwnd);
+                let (mx, my) = below_button(hwnd, 9);
                 let cmd = crate::menu::pick(hwnd, entries, mx, my).unwrap_or(0) as i32;
                 if cmd == 4 {
                     shell_verb(hwnd, &folder, &items, b"properties ");
@@ -2519,7 +2520,7 @@ unsafe fn command(hwnd: HWND, h: Hit, s: f32) {
                 items.push(crate::menu::Item::sep());
                 items.push(crate::menu::Item::new(1, 0, "File name extensions").checked(ext));
                 items.push(crate::menu::Item::new(2, 0, "Hidden items").checked(hid));
-                let (mx, my) = below_button(hwnd);
+                let (mx, my) = below_button(hwnd, 7);
                 let cmd = crate::menu::pick(hwnd, items, mx, my).unwrap_or(0) as i32;
                 match cmd {
                     1 => crate::qsx::set_reg_dword(ADVANCED, w!("HideFileExt"), ext as u32),
