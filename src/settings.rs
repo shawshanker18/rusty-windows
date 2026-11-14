@@ -1299,13 +1299,13 @@ fn set_narrator(on: bool) { crate::qsx::toggle_access(2, !on); }
 // Accessibility > Keyboard: the classic accessibility switches, through SystemParametersInfo
 fn spi_flags(get: u32, size: u32) -> u32 {
     // FILTERKEYS / TOGGLEKEYS both start with cbSize then dwFlags
-    let mut buf = [0u32; 6];
+    let mut buf = [0u32; 8]; // MOUSEKEYS is 7 DWORDs: room for the largest asked for
     buf[0] = size;
     unsafe { let _ = SystemParametersInfoW(SYSTEM_PARAMETERS_INFO_ACTION(get), size, Some(buf.as_mut_ptr() as *mut c_void), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)); }
     buf[1]
 }
 fn set_spi_flag(get: u32, set: u32, size: u32, on: bool) {
-    let mut buf = [0u32; 6];
+    let mut buf = [0u32; 8]; // MOUSEKEYS is 7 DWORDs: room for the largest asked for
     buf[0] = size;
     unsafe {
         let _ = SystemParametersInfoW(SYSTEM_PARAMETERS_INFO_ACTION(get), size, Some(buf.as_mut_ptr() as *mut c_void), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
@@ -1357,6 +1357,27 @@ fn contrast_text() -> String {
 // Accessibility > Mouse: mouse keys (move the pointer with the number pad)
 fn mouse_keys() -> bool { spi_flags(0x0036, 28) & 1 != 0 } // SPI_GETMOUSEKEYS, MOUSEKEYS is 28 bytes
 fn set_mouse_keys(on: bool) { set_spi_flag(0x0036, 0x0037, 28, on) }
+/// MOUSEKEYS: cbSize, dwFlags, iMaxSpeed (10-360), iTimeToMaxSpeed (1000-5000 ms), iCtrlSpeed, 2 reserved.
+fn mk_get() -> [u32; 7] {
+    let mut b = [0u32; 7];
+    b[0] = 28;
+    unsafe { let _ = SystemParametersInfoW(SYSTEM_PARAMETERS_INFO_ACTION(0x0036), 28, Some(b.as_mut_ptr() as *mut c_void), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)); }
+    b
+}
+fn mk_set(f: impl FnOnce(&mut [u32; 7])) {
+    let mut b = mk_get();
+    f(&mut b);
+    unsafe { let _ = SystemParametersInfoW(SYSTEM_PARAMETERS_INFO_ACTION(0x0037), 28, Some(b.as_mut_ptr() as *mut c_void), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE); }
+}
+fn mk_speed() -> f32 { (mk_get()[2] as f32 - 10.0) / 350.0 }
+fn set_mk_speed(v: f32) { mk_set(|b| b[2] = (10.0 + v.clamp(0.0, 1.0) * 350.0).round() as u32) }
+// acceleration: further right reaches top speed sooner (less time)
+fn mk_accel() -> f32 { 1.0 - (mk_get()[3] as f32 - 1000.0) / 4000.0 }
+fn set_mk_accel(v: f32) { mk_set(|b| b[3] = (5000.0 - v.clamp(0.0, 1.0) * 4000.0).round() as u32) }
+fn mk_ctrl() -> bool { mk_get()[1] & 0x40 != 0 } // MKF_MODIFIERS
+fn set_mk_ctrl(on: bool) { mk_set(|b| b[1] = if on { b[1] | 0x40 } else { b[1] & !0x40 }) }
+fn mk_numlock() -> bool { mk_get()[1] & 0x80 != 0 } // MKF_REPLACENUMBERS
+fn set_mk_numlock(on: bool) { mk_set(|b| b[1] = if on { b[1] | 0x80 } else { b[1] & !0x80 }) }
 // Captions: caption style in use (read only)
 fn caption_style() -> String {
     let v = reg_str(HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\CurrentVersion\\ClosedCaptioning"), w!("CaptionStyle"));
@@ -3754,7 +3775,6 @@ fn pages() -> Vec<Page> {
             r(0xE765, "Toggle keys", "Play a sound when you press Caps lock, Num lock, or Scroll lock", Toggle(toggle_keys, set_toggle_keys)),
             r(0xE765, "Underline access keys", "Access keys are underlined even when not holding Alt", Toggle(access_keys, set_access_keys)),
             r(0xE722, "Use the Print screen key to open screen capture", "", Toggle(prtscn_snip, set_prtscn_snip)),
-            r(0xE765, "On-screen keyboard", "In Windows' own page", Link("ms-settings:easeofaccess-keyboard")),
             r(0, "", "", Actions(osk_items, "Open", open_osk)),
         ]),
         sub("Camera", "Privacy & security", vec![
@@ -3790,7 +3810,10 @@ fn pages() -> Vec<Page> {
         ]),
         sub("Mouse keys", "Accessibility", vec![
             r(0xE962, "Mouse keys", "Use the number pad to move the mouse pointer", Toggle(mouse_keys, set_mouse_keys)),
-            r(0xE713, "Speed and acceleration", "In Windows' own page", Link("ms-settings:easeofaccess-mouse")),
+            r(0xE962, "Only use mouse keys when Num lock is on", "", Toggle(mk_numlock, set_mk_numlock)),
+            r(0xE962, "Hold the Ctrl key to speed up and the Shift key to slow down", "", Toggle(mk_ctrl, set_mk_ctrl)),
+            r(0xE962, "Mouse keys speed", "", Slider(mk_speed, set_mk_speed)),
+            r(0xE962, "Mouse keys acceleration", "", Slider(mk_accel, set_mk_accel)),
         ]),
         sub("Speech privacy", "Privacy & security", vec![
             r(0xEFA9, "Online speech recognition", "Use your voice for apps that use Microsoft's online speech recognition technology", Toggle(online_speech, set_online_speech)),
