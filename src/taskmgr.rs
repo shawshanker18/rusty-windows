@@ -43,6 +43,10 @@ pub struct Proc {
     pub cpu: f32,     // %
     pub mem: u64,     // private bytes
     pub disk: f32,    // MB/s read + written since the last sample
+    pub threads: u32,
+    pub cpu_time: u64, // CPU time used since it started (100 ns)
+    pub io_total: u64, // bytes read + written since it started
+    pub session: u32,  // the sign-in session it runs in (Users page)
 }
 
 /// One row of the list: a program and its processes.
@@ -190,7 +194,9 @@ impl Sampler {
                     if !self.names.contains_key(&key) && !path.is_empty() {
                         self.names.insert(key, description(&path).unwrap_or_else(|| exe.trim_end_matches(".exe").to_string()));
                     }
-                    out.push(Proc { pid, exe, path, cpu, mem, disk });
+                    let mut session = 0;
+                    let _ = windows::Win32::System::RemoteDesktop::ProcessIdToSessionId(pid, &mut session);
+                    out.push(Proc { pid, exe, path, cpu, mem, disk, threads: e.cntThreads, cpu_time: cpu_t.unwrap_or(0), io_total: io.unwrap_or(0), session });
                 }
                 ok = Process32NextW(snap, &mut e).is_ok();
             }
@@ -218,6 +224,11 @@ impl Sampler {
 
 /// A program's own description ("Google Chrome") from its version resource.
 unsafe fn description(path: &str) -> Option<String> {
+    version_string(path, "FileDescription")
+}
+
+/// One string of a program's version resource: "FileDescription", "CompanyName" (the publisher), ...
+unsafe fn version_string(path: &str, name: &str) -> Option<String> {
     use windows::Win32::Storage::FileSystem::*;
     let p = HSTRING::from(path);
     let size = GetFileVersionInfoSizeW(&p, None);
@@ -227,9 +238,10 @@ unsafe fn description(path: &str) -> Option<String> {
     let (mut ptr, mut len) = (std::ptr::null_mut(), 0u32);
     if !VerQueryValueW(data.as_ptr() as *const c_void, w!("\\VarFileInfo\\Translation"), &mut ptr, &mut len).as_bool() || len < 4 { return None; }
     let tr = std::slice::from_raw_parts(ptr as *const u16, 2);
-    let key = format!("\\StringFileInfo\\{:04x}{:04x}\\FileDescription", tr[0], tr[1]);
+    let key = format!("\\StringFileInfo\\{:04x}{:04x}\\{name}", tr[0], tr[1]);
     if !VerQueryValueW(data.as_ptr() as *const c_void, &HSTRING::from(key), &mut ptr, &mut len).as_bool() || len == 0 { return None; }
-    let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr as *const u16, len as usize)).trim_end_matches('\0').trim().to_string();
+    let raw = std::slice::from_raw_parts(ptr as *const u16, len as usize);
+    let s = String::from_utf16_lossy(&raw[..raw.iter().position(|&c| c == 0).unwrap_or(raw.len())]).trim().to_string();
     (!s.is_empty()).then_some(s)
 }
 
@@ -254,7 +266,112 @@ unsafe fn windowed() -> HashSet<u32> {
 
 const NAV: f32 = 240.0; // the left menu, open with names (Windows' default); NAV_THIN when folded
 const NAV_THIN: f32 = 48.0;
-const PAGES: [(&str, &str); 5] = [("\u{E71D}", "Processes"), ("\u{E9D2}", "Performance"), ("\u{E7E8}", "Startup apps"), ("\u{E8FD}", "Details"), ("\u{E912}", "Services")];
+const PAGES: [(&str, &str); 8] = [("\u{E71D}", "Processes"), ("\u{E9D2}", "Performance"), ("\u{E7E8}", "Startup apps"), ("\u{E8FD}", "Details"), ("\u{E912}", "Services"), ("\u{E81C}", "App history"), ("\u{E716}", "Users"), ("\u{E713}", "Settings")];
+/// The left menu's order (Windows 11's); Settings sits apart at the bottom.
+const ORDER: [u8; 7] = [0, 1, 5, 2, 6, 3, 4];
+/// Update speeds (Settings page): name, timer interval in ms (0 = paused).
+const SPEEDS: [(&str, u32); 4] = [("Normal", 1000), ("High", 500), ("Low", 4000), ("Paused", 0)]; // Normal first: the default
+
+/// Who is signed in: user name, session id, active (on screen) or disconnected.
+unsafe fn users() -> Vec<(String, u32, bool)> {
+    use windows::Win32::System::RemoteDesktop::*;
+    let mut out = Vec::new();
+    let (mut list, mut n) = (std::ptr::null_mut(), 0u32);
+    if WTSEnumerateSessionsW(None, 0, 1, &mut list, &mut n).is_ok() {
+        for si in std::slice::from_raw_parts(list, n as usize) {
+            let (mut buf, mut len) = (windows::core::PWSTR::null(), 0u32);
+            if WTSQuerySessionInformationW(None, si.SessionId, WTSUserName, &mut buf, &mut len).is_ok() {
+                let name = buf.to_string().unwrap_or_default();
+                WTSFreeMemory(buf.0 as *mut c_void);
+                if !name.is_empty() {
+                    out.push((name, si.SessionId, si.State == WTSActive));
+                }
+            }
+        }
+        WTSFreeMemory(list as *mut c_void);
+    }
+    out
+}
+
+/// "75.3 GB" / "766.7 MB": GB from 1 GB up.
+pub fn size_text(b: u64) -> String {
+    let mb = b as f64 / 1048576.0;
+    if mb >= 1024.0 { format!("{:.1} GB", mb / 1024.0) } else { format!("{mb:.1} MB") }
+}
+
+/// "1:02:03" from 100 ns units.
+pub fn cpu_time_text(t: u64) -> String {
+    let s = t / 10_000_000;
+    format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+}
+
+/// The machine's figures under the Performance graphs that Windows shows: processor name, base speed,
+/// cores, logical processors, handles, threads, committed / cached memory, paged / non-paged pools.
+#[derive(Default, Clone)]
+struct Machine { cpu_name: String, base_mhz: u32, cores: u32, logical: u32, handles: u32, threads: u32, commit: (u64, u64), cached: u64, paged: u64, nonpaged: u64 }
+
+unsafe fn machine() -> Machine {
+    use windows::Win32::System::Registry::*;
+    let mut m = Machine::default();
+    let key = w!("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0");
+    let mut buf = [0u16; 128];
+    let mut n = (buf.len() * 2) as u32;
+    if RegGetValueW(HKEY_LOCAL_MACHINE, key, w!("ProcessorNameString"), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut c_void), Some(&mut n)).is_ok() {
+        m.cpu_name = String::from_utf16_lossy(&buf[..(n as usize / 2).saturating_sub(1)]).trim().to_string();
+    }
+    let (mut mhz, mut n4) = (0u32, 4u32);
+    if RegGetValueW(HKEY_LOCAL_MACHINE, key, w!("~MHz"), RRF_RT_REG_DWORD, None, Some(&mut mhz as *mut _ as *mut c_void), Some(&mut n4)).is_ok() {
+        m.base_mhz = mhz;
+    }
+    // cores: one RelationProcessorCore entry each
+    let mut len = 0u32;
+    let _ = GetLogicalProcessorInformation(None, &mut len);
+    let mut v = vec![SYSTEM_LOGICAL_PROCESSOR_INFORMATION::default(); len as usize / std::mem::size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION>() + 1];
+    if GetLogicalProcessorInformation(Some(v.as_mut_ptr()), &mut len).is_ok() {
+        let used = len as usize / std::mem::size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION>();
+        for e in &v[..used] {
+            if e.Relationship == RelationProcessorCore {
+                m.cores += 1;
+                m.logical += e.ProcessorMask.count_ones();
+            }
+        }
+    }
+    let mut pi = PERFORMANCE_INFORMATION { cb: std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32, ..Default::default() };
+    if GetPerformanceInfo(&mut pi, pi.cb).is_ok() {
+        let pg = pi.PageSize as u64;
+        m.handles = pi.HandleCount;
+        m.threads = pi.ThreadCount;
+        m.commit = (pi.CommitTotal as u64 * pg, pi.CommitLimit as u64 * pg);
+        m.cached = pi.SystemCache as u64 * pg;
+        m.paged = pi.KernelPaged as u64 * pg;
+        m.nonpaged = pi.KernelNonpaged as u64 * pg;
+    }
+    m
+}
+
+/// The busiest connected network adapter: its name, bytes in and out so far, and link speed (bits/s).
+unsafe fn net_counters() -> Option<(String, u64, u64, u64)> {
+    use windows::Win32::NetworkManagement::IpHelper::*;
+    let mut t: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+    if GetIfTable2(&mut t).is_err() || t.is_null() {
+        return None;
+    }
+    let rows = std::slice::from_raw_parts((*t).Table.as_ptr(), (*t).NumEntries as usize);
+    let best = rows.iter()
+        .filter(|r| r.InterfaceAndOperStatusFlags._bitfield & 1 != 0 && r.OperStatus.0 == 1 && r.Type != 24)
+        .max_by_key(|r| r.InOctets + r.OutOctets)
+        .map(|r| {
+            let n = r.Alias.iter().position(|&c| c == 0).unwrap_or(r.Alias.len());
+            (String::from_utf16_lossy(&r.Alias[..n]), r.InOctets, r.OutOctets, r.ReceiveLinkSpeed.max(r.TransmitLinkSpeed))
+        });
+    FreeMibTable(t as *const c_void);
+    best
+}
+
+/// "8.0 Kbps" / "1.2 Mbps" as Task Manager writes network speeds.
+pub fn bits_text(bps: f64) -> String {
+    if bps >= 1e6 { format!("{:.1} Mbps", bps / 1e6) } else { format!("{:.1} Kbps", bps / 1e3) }
+}
 
 /// One Windows service: name, the name shown, running?, its process id.
 #[derive(Clone, Debug)]
@@ -288,11 +405,11 @@ const HIST: usize = 60;
 const WM_TM_PERF: u32 = WM_APP + 1;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Act { Row(usize), Chevron(usize), Sort(Sort), End, Page(u8), Metric(u8), RunTask, Toggle, Fold }
+enum Act { Row(usize), Chevron(usize), Sort(Sort), End, Page(u8), Metric(u8), RunTask, Toggle, Fold, Opt(u8) }
 
 /// A visible line: a group, one process of an open group, or (Details) one process.
 #[derive(Clone)]
-enum Line { Head(String), G(usize), P(usize, usize), D(usize), S(usize), V(usize) }
+enum Line { Head(String), G(usize), P(usize, usize), D(usize), S(usize), V(usize), A(usize), U(usize), O(u8) }
 
 #[derive(Default)]
 struct State {
@@ -307,7 +424,14 @@ struct State {
     page: u8,
     metric: u8,
     filter: String,
-    hist: [Vec<f32>; 4], // CPU, memory, disk, GPU - newest last
+    hist: [Vec<f32>; 5], // CPU, memory, disk, GPU, network - newest last
+    users: Vec<(String, u32, bool)>,
+    publishers: HashMap<String, String>, // startup app exe -> its publisher
+    machine: Machine,
+    net: (String, f64, f64, u64), // adapter, send / receive bits per second, link speed
+    net_prev: Option<(u64, u64, u64)>, // bytes in, out, at (ms)
+    speed: u8,   // index into SPEEDS
+    on_top: bool,
     open: HashSet<String>,
     sel: Option<(String, Option<u32>)>, // group key (or startup key), or one pid
     scroll: f32,
@@ -337,7 +461,7 @@ pub fn parse_prefs(t: &str) -> (u8, Option<Sort>) {
     let mut out = (0, None);
     for l in t.lines() {
         match l.split_once('=') {
-            Some(("page", v)) => out.0 = v.trim().parse::<u8>().unwrap_or(0).min(4),
+            Some(("page", v)) => out.0 = v.trim().parse::<u8>().unwrap_or(0).min(7),
             Some(("sort", v)) => out.1 = match v.trim() { "cpu" => Some(Sort::Cpu), "mem" => Some(Sort::Mem), "name" => Some(Sort::Name), _ => None },
             _ => {}
         }
@@ -352,7 +476,7 @@ fn prefs_file() -> std::path::PathBuf {
 fn save_prefs(st: &State) {
     let sort = match st.sort { Some(Sort::Cpu) => "cpu", Some(Sort::Mem) => "mem", Some(Sort::Name) => "name", None => "" };
     let _ = std::fs::create_dir_all(prefs_file().parent().unwrap());
-    let _ = std::fs::write(prefs_file(), format!("page={}\nsort={sort}\n", st.page));
+    let _ = std::fs::write(prefs_file(), format!("page={}\nsort={sort}\nspeed={}\ntop={}\n", st.page, st.speed, st.on_top as u8));
 }
 
 unsafe fn refresh(st: &mut State) {
@@ -367,7 +491,16 @@ unsafe fn refresh(st: &mut State) {
     st.total_cpu = total;
     st.mem_load = load;
     let p = crate::perf::latest();
-    for (k, v) in [Some(total), Some(load as f32), p.disk_active, p.gpu].into_iter().enumerate() {
+    if let Some((name, rx, tx, link)) = net_counters() {
+        let now = GetTickCount64();
+        if let Some((prx, ptx, pt)) = st.net_prev.filter(|(_, _, pt)| now > *pt) {
+            let secs = (now - pt) as f64 / 1000.0;
+            st.net = (name, tx.saturating_sub(ptx) as f64 * 8.0 / secs, rx.saturating_sub(prx) as f64 * 8.0 / secs, link);
+        }
+        st.net_prev = Some((rx, tx, now));
+    }
+    let net_pct = if st.net.3 > 0 { ((st.net.1 + st.net.2) / st.net.3 as f64 * 100.0) as f32 } else { 0.0 };
+    for (k, v) in [Some(total), Some(load as f32), p.disk_active, p.gpu, Some(net_pct)].into_iter().enumerate() {
         let h = &mut st.hist[k];
         h.push(v.unwrap_or(0.0));
         if h.len() > HIST { h.remove(0); }
@@ -380,6 +513,13 @@ fn lines(st: &State) -> Vec<Line> {
         3 => v.extend((0..st.procs.len()).filter(|&i| { let p = &st.procs[i]; matches(&st.filter, &p.exe, &p.exe, p.pid) }).map(Line::D)),
         2 => v.extend((0..st.startup.len()).map(Line::S)),
         4 => v.extend((0..st.services.len()).filter(|&i| { let x = &st.services[i]; matches(&st.filter, &x.display, &x.name, x.pid) }).map(Line::V)),
+        5 => {
+            let mut ids: Vec<usize> = (0..st.groups.len()).collect();
+            ids.sort_by_key(|&i| std::cmp::Reverse(st.groups[i].procs.iter().map(|p| p.cpu_time).sum::<u64>()));
+            v.extend(ids.into_iter().map(Line::A));
+        }
+        6 => v.extend((0..st.users.len()).map(Line::U)),
+        7 => v.extend((0..2u8).map(Line::O)),
         _ => {
             for (app, head) in [(true, "Apps"), (false, "Background processes")] {
                 let ids: Vec<usize> = st.groups.iter().enumerate()
@@ -429,7 +569,7 @@ unsafe fn make_rt(st: &mut State) -> windows::core::Result<()> {
 }
 
 /// Each graph's colour, after Windows' Performance page: CPU blue, memory purple, disk green, GPU blue.
-const METRIC: [(&str, u32); 4] = [("CPU", 0x1E90D6), ("Memory", 0xA349C9), ("Disk 0 (C:)", 0x4DA60C), ("GPU 0", 0x2F7DD9)];
+const METRIC: [(&str, u32); 5] = [("CPU", 0x1E90D6), ("Memory", 0xA349C9), ("Disk 0 (C:)", 0x4DA60C), ("GPU 0", 0x2F7DD9), ("Ethernet", 0xA7643B)];
 
 // ======================= drawing =======================
 
@@ -476,8 +616,9 @@ unsafe fn draw(st: &mut State, w: f32, h: f32) -> windows::core::Result<()> {
     }
     txt("\u{E700}", &gl(16.0)?, hb, &white);
     hits.push((hb, Act::Fold));
-    for (k, (g, name)) in PAGES.iter().enumerate() {
-        let top = 47.0 + k as f32 * 40.0;
+    for (slot, k) in ORDER.iter().map(|&k| k as usize).chain([7]).enumerate() {
+        let (g, name) = PAGES[k];
+        let top = if k == 7 { h - 46.0 } else { 47.0 + slot as f32 * 40.0 };
         let r = rect(6.0, top, navw - 5.0, top + 36.0);
         let on = st.page as usize == k;
         if on || st.hover == Some(Act::Page(k as u8)) {
@@ -540,7 +681,9 @@ unsafe fn draw(st: &mut State, w: f32, h: f32) -> windows::core::Result<()> {
                 if st.hover == Some(Act::Sort(Sort::Name)) { rt.FillRectangle(&nr, &b(0x2A2A2A)?); }
                 hits.push((nr, Act::Sort(Sort::Name)));
             }
-            txt(&format!("Name{}", if st.sort == Some(Sort::Name) { " \u{2191}" } else { "" }), &small_l, rect(x0 + 16.0, hy + 26.0, nr.right, HEAD - 1.0), &soft);
+            if st.page != 7 {
+                txt(&format!("Name{}", if st.sort == Some(Sort::Name) { " \u{2191}" } else { "" }), &small_l, rect(x0 + 16.0, hy + 26.0, nr.right, HEAD - 1.0), &soft);
+            }
             let mut col = |s: Sort, label: &str, top: String, r: D2D_RECT_F| -> windows::core::Result<()> {
                 if st.hover == Some(Act::Sort(s)) { rt.FillRectangle(&r, &b(0x2A2A2A)?); }
                 txt(&top, &big_r, rect(r.left, r.top, r.right - 8.0, r.top + 28.0), &white);
@@ -556,8 +699,22 @@ unsafe fn draw(st: &mut State, w: f32, h: f32) -> windows::core::Result<()> {
                     txt("Service name", &small_l, rect(cx - 150.0, hy + 26.0, mx - 200.0, HEAD - 1.0), &soft);
                 }
                 2 => {
-                    txt("Status", &small_r, rect(mx - 180.0, hy + 26.0, mx - 8.0, HEAD - 1.0), &soft);
-                    txt("Command", &small_l, rect(cx - 280.0, hy + 26.0, mx - 200.0, HEAD - 1.0), &soft);
+                    txt("Publisher", &small_l, rect(cx - 280.0, hy + 26.0, mx - 320.0, HEAD - 1.0), &soft);
+                    txt("Status", &small_r, rect(mx - 310.0, hy + 26.0, mx - 200.0, HEAD - 1.0), &soft);
+                    txt("Startup impact", &small_r, rect(mx - 180.0, hy + 26.0, mx - 8.0, HEAD - 1.0), &soft);
+                }
+                5 => {
+                    txt("Resource usage of the programs running now, since each one started", &small_l, rect(x0 + 16.0, hy, w - 24.0, hy + 24.0), &soft);
+                    txt("CPU time", &small_r, rect(cx - 110.0, hy + 26.0, cx - 8.0, HEAD - 1.0), &soft);
+                    txt("Disk (read + written)", &small_r, rect(mx - 180.0, hy + 26.0, mx - 8.0, HEAD - 1.0), &soft);
+                }
+                6 => {
+                    txt("Status", &small_l, rect(cx - 280.0, hy + 26.0, cx - 120.0, HEAD - 1.0), &soft);
+                    col(Sort::Cpu, "CPU", format!("{:.0}%", st.total_cpu), rect(cx - 110.0, hy, cx, HEAD - 1.0))?;
+                    col(Sort::Mem, "Memory", format!("{}%", st.mem_load), rect(mx - 180.0, hy, mx, HEAD - 1.0))?;
+                }
+                7 => {
+                    txt("Window and update choices", &small_l, rect(x0 + 16.0, hy + 26.0, w - 24.0, HEAD - 1.0), &soft);
                 }
                 3 => {
                     txt("PID", &small_r, rect(cx - 260.0, hy + 26.0, cx - 160.0, HEAD - 1.0), &soft);
@@ -596,6 +753,24 @@ unsafe fn draw(st: &mut State, w: f32, h: f32) -> windows::core::Result<()> {
                     Line::D(i) => { let p = &st.procs[*i]; Some((p.exe.to_lowercase(), Some(p.pid), p.exe.clone(), Some(p.cpu), Some(p.mem), p.path.clone(), 28.0, false)) }
                     Line::S(i) => { let it = &st.startup[*i]; let exe = it.key.split('\t').nth(1).unwrap_or("").to_string(); Some((it.key.clone(), None, it.name.clone(), None, None, exe, 28.0, false)) }
                     Line::V(i) => { let x = &st.services[*i]; Some((x.name.clone(), None, x.display.clone(), None, None, String::new(), 28.0, false)) }
+                    Line::A(i) => { let g = &st.groups[*i]; Some((g.key.clone(), None, g.name.clone(), None, None, g.path.clone(), 28.0, false)) }
+                    Line::U(i) => {
+                        let (name, sid, _) = &st.users[*i];
+                        let mine: Vec<&Proc> = st.procs.iter().filter(|p| p.session == *sid).collect();
+                        Some((format!("user:{sid}"), None, format!("{name} ({})", mine.len()), Some(mine.iter().map(|p| p.cpu).sum()), Some(mine.iter().map(|p| p.mem).sum()), String::new(), 28.0, false))
+                    }
+                    Line::O(k) => {
+                        let (label, value) = match k {
+                            0 => ("Real-time update speed", SPEEDS[st.speed as usize].0.to_string()),
+                            _ => ("Always on top", if st.on_top { "On".to_string() } else { "Off".to_string() }),
+                        };
+                        let r2 = rect(x0 + 12.0, y + 2.0, w - 24.0, y + ROW - 2.0);
+                        if st.hover == Some(Act::Opt(*k)) { rt.FillRoundedRectangle(&rrect(r2, 4.0), &b(0x2A2A2A)?); }
+                        txt(label, &left, rect(x0 + 28.0, y, w - 200.0, y + ROW), &white);
+                        txt(&format!("{value}  \u{203A}"), &right, rect(w - 220.0, y, w - 36.0, y + ROW), &soft);
+                        hits.push((r2, Act::Opt(*k)));
+                        continue;
+                    }
                 };
                 let Some((key, pid, label, cpu, mem, path, indent, chev)) = row else { continue };
                 let selected = st.sel.as_ref() == Some(&(key.clone(), pid));
@@ -626,8 +801,18 @@ unsafe fn draw(st: &mut State, w: f32, h: f32) -> windows::core::Result<()> {
                 }
                 if let Line::S(i) = line {
                     let it = &st.startup[*i];
-                    txt(if it.on { "Enabled" } else { "Disabled" }, &right, rect(mx - 180.0, y, mx - 8.0, y + ROW), &white);
-                    txt(&it.sub, &small_l, rect(cx - 280.0, y, mx - 200.0, y + ROW), &soft);
+                    txt(if it.on { "Enabled" } else { "Disabled" }, &right, rect(mx - 310.0, y, mx - 200.0, y + ROW), &white);
+                    txt("Not measured", &right, rect(mx - 180.0, y, mx - 8.0, y + ROW), &soft);
+                    let pubr = st.publishers.entry(path.to_lowercase()).or_insert_with(|| version_string(&path, "CompanyName").unwrap_or_default()).clone();
+                    txt(&pubr, &small_l, rect(cx - 280.0, y, mx - 320.0, y + ROW), &soft);
+                }
+                if let Line::A(i) = line {
+                    let g = &st.groups[*i];
+                    txt(&cpu_time_text(g.procs.iter().map(|p| p.cpu_time).sum()), &right, rect(cx - 110.0, y, cx - 8.0, y + ROW), &white);
+                    txt(&size_text(g.procs.iter().map(|p| p.io_total).sum()), &right, rect(mx - 180.0, y, mx - 8.0, y + ROW), &white);
+                }
+                if let Line::U(i) = line {
+                    txt(if st.users[*i].2 { "Active" } else { "Disconnected" }, &small_l, rect(cx - 280.0, y, cx - 120.0, y + ROW), &soft);
                 }
                 if chev {
                     let cr = rect(x0 + 13.0, y, x0 + 31.0, y + ROW);
@@ -672,7 +857,9 @@ unsafe fn draw_perf(st: &State, rt: &ID2D1DCRenderTarget, dw: &IDWriteFactory, x
         format!("{:.1}/{:.1} GB ({}%)", p.ram_used_gb, p.ram_total_gb, st.mem_load),
         p.disk_active.map_or("\u{2013}".into(), |v| format!("{v:.0}%")),
         p.gpu.map_or("\u{2013}".into(), |v| format!("{v:.0}%")),
+        format!("S: {} R: {}", bits_text(st.net.1), bits_text(st.net.2)),
     ];
+    let net_name = if st.net.0.is_empty() { "Network".to_string() } else { st.net.0.clone() };
     // a line graph with its area filled, newest at the right
     let graph = |r: D2D_RECT_F, data: &[f32], colour: u32, grid: bool| -> windows::core::Result<()> {
         rt.FillRectangle(&r, &b(0x161616)?);
@@ -718,29 +905,42 @@ unsafe fn draw_perf(st: &State, rt: &ID2D1DCRenderTarget, dw: &IDWriteFactory, x
             rt.FillRoundedRectangle(&rrect(r, 4.0), &b(if on { 0x2D2D2D } else { 0x262626 })?);
         }
         graph(rect(r.left + 8.0, r.top + 10.0, r.left + 80.0, r.bottom - 10.0), &st.hist[k], *colour, false)?;
-        txt(name, &name_f, rect(r.left + 92.0, r.top + 10.0, r.right - 6.0, r.top + 34.0), &white);
+        txt(if k == 4 { &net_name } else { name }, &name_f, rect(r.left + 92.0, r.top + 10.0, r.right - 6.0, r.top + 34.0), &white);
         txt(&values[k], &val_f, rect(r.left + 92.0, r.top + 34.0, r.right - 6.0, r.bottom - 10.0), &soft);
         hits.push((r, Act::Metric(k as u8)));
     }
     // the chosen one, large
     let m = st.metric as usize;
     let gx = x0 + 280.0;
-    txt(METRIC[m].0, &font(24.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?, rect(gx, 60.0, w - 24.0, 96.0), &white);
-    txt("% Utilization over 60 seconds", &val_f, rect(gx, 98.0, w - 24.0, 118.0), &soft);
-    let gr = rect(gx, 122.0, w - 24.0, (h - 170.0).max(200.0));
+    txt(if m == 4 { &net_name } else { METRIC[m].0 }, &font(24.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?, rect(gx, 60.0, w - 24.0, 96.0), &white);
+    // what it is, at the right of the title (the processor's name, the memory total, the link speed)
+    let mc = &st.machine;
+    let what = match m { 0 => mc.cpu_name.clone(), 1 => format!("{:.1} GB", p.ram_total_gb), 4 if st.net.3 > 0 => format!("Link speed {}", bits_text(st.net.3 as f64)), _ => String::new() };
+    txt(&what, &font(16.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING)?, rect(gx, 64.0, w - 24.0, 92.0), &white);
+    txt(if m == 4 { "Throughput over 60 seconds" } else if m == 1 { "Memory usage over 60 seconds" } else { "% Utilization over 60 seconds" }, &val_f, rect(gx, 98.0, w - 24.0, 118.0), &soft);
+    let gr = rect(gx, 122.0, w - 24.0, (h - 230.0).max(200.0));
     graph(gr, &st.hist[m], METRIC[m].1, true)?;
     // figures under the graph
     let up = GetTickCount64() / 1000;
+    let gb = |b: u64| format!("{:.1} GB", b as f64 / 1073741824.0);
     let facts: Vec<(&str, String)> = match m {
-        0 => vec![("Utilization", values[0].clone()), ("Processes", st.procs.len().to_string()), ("Up time", format!("{}:{:02}:{:02}:{:02}", up / 86400, up / 3600 % 24, up / 60 % 60, up % 60)), ("Temperature", p.cpu_temp.map_or("\u{2013}".into(), |t| format!("{t:.0} \u{00B0}C")))],
-        1 => vec![("In use", format!("{:.1} GB", p.ram_used_gb)), ("Available", format!("{:.1} GB", (p.ram_total_gb - p.ram_used_gb).max(0.0))), ("Total", format!("{:.1} GB", p.ram_total_gb)), ("Load", format!("{}%", st.mem_load))],
+        0 => vec![
+            ("Utilization", values[0].clone()), ("Base speed", format!("{:.2} GHz", mc.base_mhz as f64 / 1000.0)), ("Processes", st.procs.len().to_string()), ("Threads", mc.threads.to_string()),
+            ("Handles", mc.handles.to_string()), ("Cores", mc.cores.to_string()), ("Logical processors", mc.logical.to_string()), ("Up time", format!("{}:{:02}:{:02}:{:02}", up / 86400, up / 3600 % 24, up / 60 % 60, up % 60)),
+        ],
+        1 => vec![
+            ("In use", format!("{:.1} GB", p.ram_used_gb)), ("Available", format!("{:.1} GB", (p.ram_total_gb - p.ram_used_gb).max(0.0))), ("Committed", format!("{}/{}", gb(mc.commit.0), gb(mc.commit.1))), ("Cached", gb(mc.cached)),
+            ("Paged pool", format!("{:.0} MB", mc.paged as f64 / 1048576.0)), ("Non-paged pool", format!("{:.0} MB", mc.nonpaged as f64 / 1048576.0)), ("Load", format!("{}%", st.mem_load)),
+        ],
         2 => vec![("Active time", values[2].clone()), ("Free on C:", p.disk_free_gb.map_or("\u{2013}".into(), |v| format!("{v:.0} GB")))],
-        _ => vec![("Utilization", values[3].clone()), ("Temperature", p.gpu_temp.map_or("\u{2013}".into(), |t| format!("{t:.0} \u{00B0}C")))],
+        3 => vec![("Utilization", values[3].clone()), ("Temperature", p.gpu_temp.map_or("\u{2013}".into(), |t| format!("{t:.0} \u{00B0}C")))],
+        _ => vec![("Send", bits_text(st.net.1)), ("Receive", bits_text(st.net.2)), ("Adapter", net_name.clone())],
     };
     for (k, (label, v)) in facts.iter().enumerate() {
-        let fx = gx + (k % 4) as f32 * 170.0;
-        txt(label, &val_f, rect(fx, gr.bottom + 14.0, fx + 160.0, gr.bottom + 32.0), &soft);
-        txt(v, &font(18.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)?, rect(fx, gr.bottom + 32.0, fx + 160.0, gr.bottom + 60.0), &white);
+        let cw = ((w - 24.0 - gx) / 4.0).min(170.0);
+        let (fx, fy) = (gx + (k % 4) as f32 * cw, gr.bottom + (k / 4) as f32 * 56.0);
+        txt(label, &val_f, rect(fx, fy + 14.0, fx + cw - 8.0, fy + 32.0), &soft);
+        txt(v, &font(18.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)?, rect(fx, fy + 32.0, fx + cw - 8.0, fy + 60.0), &white);
     }
     Ok(())
 }
@@ -807,8 +1007,22 @@ unsafe fn click(st: &mut State, a: Act) -> bool {
                 Line::D(i) => st.sel = Some((st.procs[i].exe.to_lowercase(), Some(st.procs[i].pid))),
                 Line::S(i) => st.sel = Some((st.startup[i].key.clone(), None)),
                 Line::V(i) => st.sel = Some((st.services[i].name.clone(), None)),
-                Line::Head(_) => {}
+                Line::A(i) => st.sel = Some((st.groups[i].key.clone(), None)),
+                Line::U(i) => st.sel = Some((format!("user:{}", st.users[i].1), None)),
+                Line::Head(_) | Line::O(_) => {}
             }
+            false
+        }
+        Act::Opt(k) => {
+            let h = HWND(WIN.load(Relaxed) as *mut c_void);
+            if k == 0 {
+                st.speed = (st.speed + 1) % SPEEDS.len() as u8;
+                apply_speed(h, st.speed);
+            } else {
+                st.on_top = !st.on_top;
+                let _ = SetWindowPos(h, Some(if st.on_top { HWND_TOPMOST } else { HWND_NOTOPMOST }), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            save_prefs(st);
             false
         }
         Act::Sort(s) => {
@@ -830,6 +1044,9 @@ unsafe fn click(st: &mut State, a: Act) -> bool {
             }
             if p == 4 {
                 st.services = services();
+            }
+            if p == 6 {
+                st.users = users();
             }
             let _ = ShowWindow(st.search, if p == 0 || p == 3 || p == 4 { SW_SHOW } else { SW_HIDE });
             save_prefs(st);
@@ -899,6 +1116,37 @@ unsafe fn row_menu(hwnd: HWND, x: i32, y: i32) {
         }
         _ => {}
     }
+}
+
+/// Refresh as often as the chosen update speed says (Paused: not at all).
+unsafe fn apply_speed(h: HWND, speed: u8) {
+    let _ = KillTimer(Some(h), 1);
+    let ms = SPEEDS[speed as usize % SPEEDS.len()].1;
+    if ms > 0 {
+        SetTimer(Some(h), 1, ms, None);
+    }
+}
+
+/// Right-click a service: Start / Stop / Restart. Changing a service needs an administrator, so Windows
+/// asks (its prompt) and sc.exe does it.
+unsafe fn service_menu(hwnd: HWND, x: i32, y: i32) {
+    let Some(svc) = ST.with(|s| { let st = s.borrow(); st.sel.as_ref().and_then(|k| st.services.iter().find(|v| v.name == k.0)).cloned() }) else { return };
+    let items = vec![
+        crate::menu::Item { enabled: !svc.running, ..crate::menu::Item::new(1, 0xE768, "Start") },
+        crate::menu::Item { enabled: svc.running, ..crate::menu::Item::new(2, 0xE71A, "Stop") },
+        crate::menu::Item { enabled: svc.running, ..crate::menu::Item::new(3, 0xE72C, "Restart") },
+    ];
+    let mut pt = POINT { x, y };
+    let _ = ClientToScreen(hwnd, &mut pt);
+    let args = match crate::menu::pick(hwnd, items, pt.x, pt.y) {
+        Some(1) => format!("/c sc start \"{}\"", svc.name),
+        Some(2) => format!("/c sc stop \"{}\"", svc.name),
+        Some(3) => format!("/c sc stop \"{0}\" & timeout /t 2 >nul & sc start \"{0}\"", svc.name),
+        _ => return,
+    };
+    windows::Win32::UI::Shell::ShellExecuteW(Some(hwnd), w!("runas"), w!("cmd.exe"), &HSTRING::from(args), PCWSTR::null(), SW_HIDE);
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    ST.with(|s| s.borrow_mut().services = services());
 }
 
 fn perf_ping() {
@@ -1003,6 +1251,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if page == 0 || page == 3 {
                     row_menu(hwnd, x as i32, y as i32);
                     repaint();
+                } else if page == 4 {
+                    service_menu(hwnd, x as i32, y as i32);
+                    repaint();
                 }
             }
             LRESULT(0)
@@ -1072,7 +1323,14 @@ pub unsafe fn show(inst: HINSTANCE) {
         });
         ST.with(|s| { click(&mut s.borrow_mut(), Act::Page(page)); });
         crate::perf::start(perf_ping); // disk / GPU / temperature figures for the Performance page
-        SetTimer(Some(h), 1, 1000, None); // Task Manager's normal update speed
+        let prefs = std::fs::read_to_string(prefs_file()).unwrap_or_default();
+        let opt = |k: &str| prefs.lines().find_map(|l| l.strip_prefix(k)).and_then(|v| v.trim().parse::<u8>().ok());
+        let (speed, top) = (opt("speed=").unwrap_or(0).min(3), opt("top=") == Some(1));
+        ST.with(|s| { let mut st = s.borrow_mut(); st.speed = speed; st.on_top = top; st.machine = machine(); });
+        apply_speed(h, speed);
+        if top {
+            let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
         let mut rc = RECT::default();
         let _ = GetClientRect(h, &mut rc);
         SendMessageW(h, WM_SIZE, None, Some(LPARAM(((rc.bottom as isize) << 16) | rc.right as isize)));
@@ -1108,6 +1366,10 @@ pub unsafe fn snapshot(out: &str, sort: &str, page: &str) -> windows::core::Resu
         if page == 4 {
             st.services = services();
         }
+        if page == 6 {
+            st.users = users();
+        }
+        st.machine = machine();
         if page == 0 {
             if let Some(g) = st.groups.iter().find(|g| g.procs.len() > 1).map(|g| g.key.clone()) {
                 st.open.insert(g.clone()); // one group open, to show the process rows
@@ -1132,7 +1394,15 @@ pub unsafe fn snapshot(out: &str, sort: &str, page: &str) -> windows::core::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn p(pid: u32, exe: &str, cpu: f32, mem: u64) -> Proc { Proc { pid, exe: exe.into(), path: String::new(), cpu, mem, disk: 0.0 } }
+    #[test]
+    fn new_page_texts() {
+        assert_eq!(super::cpu_time_text(3_723 * 10_000_000), "1:02:03");
+        assert_eq!(super::size_text(1536 * 1048576), "1.5 GB");
+        assert_eq!(super::size_text(5 * 1048576), "5.0 MB");
+        assert_eq!(super::bits_text(8_000.0), "8.0 Kbps");
+        assert_eq!(super::bits_text(2_500_000.0), "2.5 Mbps");
+    }
+    fn p(pid: u32, exe: &str, cpu: f32, mem: u64) -> Proc { Proc { pid, exe: exe.into(), path: String::new(), cpu, mem, disk: 0.0, threads: 1, cpu_time: 0, io_total: 0, session: 1 } }
 
     #[test]
     fn groups_by_program() {
@@ -1157,6 +1427,6 @@ mod tests {
         assert!(!matches("zzz", "Google Chrome", "chrome.exe", 5));
         assert!(matches("", "a", "a", 1));
         assert_eq!(parse_prefs("page=2\nsort=mem\n"), (2, Some(Sort::Mem)));
-        assert_eq!(parse_prefs("page=9"), (4, None));
+        assert_eq!(parse_prefs("page=9"), (7, None)); // 7 pages since App history, Users and Settings
     }
 }
