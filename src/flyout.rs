@@ -780,24 +780,45 @@ pub fn close_offset(ms: f32) -> f32 {
 /// Slide panels that are already shown at their resting place: up into it (`open`) or down out of it.
 /// The part that would cover the taskbar is cut off, as in Windows (panels rise from behind it).
 // ponytail: runs on the caller's thread for 126-280 ms; move to a timer if input ever feels held up
+/// Make a panel invisible (an empty window region) before it is placed and shown, so it cannot flash
+/// at its resting place for a moment before the slide starts; the slide's first step gives it a region.
+pub unsafe fn before_slide(h: windows::Win32::Foundation::HWND) {
+    use windows::Win32::Graphics::Gdi::{CreateRectRgn, SetWindowRgn};
+    if !h.is_invalid() {
+        let _ = SetWindowRgn(h, Some(CreateRectRgn(0, 0, 0, 0)), false);
+    }
+}
+
 pub unsafe fn slide(wins: &[windows::Win32::Foundation::HWND], open: bool) {
     use windows::Win32::Foundation::RECT;
-    use windows::Win32::Graphics::Gdi::{CreateRectRgn, SetWindowRgn};
+    use windows::Win32::Graphics::Gdi::{InvalidateRect, SetWindowRgn, UpdateWindow};
     use windows::Win32::UI::WindowsAndMessaging::*;
-    let mut wa = RECT::default();
-    let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut wa as *mut _ as *mut std::ffi::c_void), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
     let rest: Vec<(windows::Win32::Foundation::HWND, RECT)> = wins.iter().filter(|h| IsWindowVisible(**h).as_bool()).map(|h| { let mut r = RECT::default(); let _ = GetWindowRect(*h, &mut r); (*h, r) }).collect();
     let Some(first) = rest.first() else { return };
     let scale = windows::Win32::UI::HiDpi::GetDpiForWindow(first.0) as f32 / 96.0;
     let total = if open { OPEN_MS } else { CLOSE_MS };
+    // Like Windows: the panel slides from (or into) BEHIND the taskbar. It goes just under the taskbar
+    // in the z-order, whole (no clipping region), and is painted once; the steps then only move it.
+    // (Clipping it with a region every step left newly uncovered parts unpainted: a grey block.)
+    let tray = FindWindowW(windows::core::w!("Shell_TrayWnd"), None).ok();
+    let off0 = ((if open { open_offset(0.0) } else { close_offset(0.0) }) * scale).round() as i32;
+    for (h, r) in &rest {
+        let _ = SetWindowRgn(*h, None, false);
+        let _ = SetWindowPos(*h, tray, r.left, r.top + off0, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+        let _ = InvalidateRect(Some(*h), None, false);
+        let _ = UpdateWindow(*h);
+    }
     let t0 = std::time::Instant::now();
     loop {
         let ms = t0.elapsed().as_secs_f32() * 1000.0;
         let off = ((if open { open_offset(ms) } else { close_offset(ms) }) * scale).round() as i32;
         for (h, r) in &rest {
-            let (w, hgt) = (r.right - r.left, r.bottom - r.top);
-            let _ = SetWindowRgn(*h, Some(CreateRectRgn(0, 0, w, (wa.bottom - (r.top + off)).clamp(0, hgt))), false);
             let _ = SetWindowPos(*h, None, r.left, r.top + off, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            if open {
+                // the part that started below the screen's edge was never painted: paint as it comes into view
+                let _ = InvalidateRect(Some(*h), None, false);
+                let _ = UpdateWindow(*h);
+            }
         }
         let _ = windows::Win32::Graphics::Dwm::DwmFlush();
         if ms >= total {
@@ -806,13 +827,12 @@ pub unsafe fn slide(wins: &[windows::Win32::Foundation::HWND], open: bool) {
     }
     for (h, r) in &rest {
         if open {
-            let _ = SetWindowPos(*h, None, r.left, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-            let _ = SetWindowRgn(*h, None, true);
+            // at rest: back on top of everything, as a flyout is
+            let _ = SetWindowPos(*h, Some(HWND_TOPMOST), r.left, r.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
         } else {
-            // leave it hidden at its resting place, whole again, for the next time it opens
+            // leave it hidden at its resting place for the next time it opens
             let _ = ShowWindow(*h, SW_HIDE);
-            let _ = SetWindowRgn(*h, None, false);
-            let _ = SetWindowPos(*h, None, r.left, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ = SetWindowPos(*h, Some(HWND_TOPMOST), r.left, r.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
         }
     }
 }

@@ -172,6 +172,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let s = GetDpiForWindow(hwnd) as f32 / 96.0;
             let (w_, h) = ((W * s) as i32, (H * s) as i32);
             let m = (16.0 * s) as i32;
+            crate::flyout::before_slide(hwnd);
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), wa.right - w_ - m, wa.bottom - h - m, w_, h, SWP_SHOWWINDOW | SWP_NOACTIVATE);
             let _ = UpdateWindow(hwnd);
             crate::flyout::slide(&[hwnd], true); // rises in like Windows' banners

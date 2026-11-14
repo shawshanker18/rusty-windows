@@ -839,11 +839,14 @@ pub unsafe fn toggle(nc: HWND) {
     let t0 = std::time::Instant::now();
     ST.with(|s| { let mut st = s.borrow_mut(); st.scroll = 0.0; st.month_off = 0; refresh_local(&mut st); });
     let t1 = t0.elapsed().as_millis();
+    crate::flyout::before_slide(nc);
+    crate::flyout::before_slide(HWND(CAL.load(Relaxed) as *mut c_void));
     place();
     let t2 = t0.elapsed().as_millis();
     SHOWN_AT.with(|t| t.set(Some(std::time::Instant::now())));
     crate::flyout::force_foreground(nc);
     let _ = UpdateWindow(nc);
+    let _ = UpdateWindow(HWND(CAL.load(Relaxed) as *mut c_void)); // the calendar too, or it slides in stale
     crate::flyout::slide(&[nc, HWND(CAL.load(Relaxed) as *mut c_void)], true);
     fetch_async();
     // how long opening took on the UI thread (it also serves the taskbar): keep an eye on it

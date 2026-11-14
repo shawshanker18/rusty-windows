@@ -547,6 +547,9 @@ fn main() -> windows::core::Result<()> {
         launcher::PILL.store(pill.0 as isize, Relaxed);
         // Quick Settings + the media card above it
         let qs = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, w!("shellbits_qs"), w!("Quick settings"), WS_POPUP, 0, 0, 356, 386, None, None, Some(inst), None)?;
+        // the radios, Wi-Fi name, brightness and media, read once now: the first open shows the right
+        // tile states instead of all-off until the read finishes
+        quick::collect_async();
         quick::QS.store(qs.0 as isize, Relaxed);
         fluent_window(qs)?;
         let media = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, w!("shellbits_media"), w!("Media"), WS_POPUP, 0, 0, 356, 176, None, None, Some(inst), None)?;

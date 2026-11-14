@@ -344,7 +344,7 @@ fn collect() -> Sys {
 
 static COLLECTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn collect_async() {
+pub fn collect_async() {
     // one at a time: a Windows query that stalls must not pile up a new thread on every open
     if COLLECTING.swap(true, Relaxed) {
         return;
@@ -692,10 +692,16 @@ unsafe fn paint(hwnd: HWND, media: bool) {
                 g.rt.BindDC(mem, &rc)?;
                 g.rt.SetDpi(dpi, dpi);
                 g.rt.BeginDraw();
-                if media { draw_media(&st, g)?; } else { draw_qs(&st, g)?; }
-                g.rt.EndDraw(None, None)
+                let drawn = if media { draw_media(&st, g) } else { draw_qs(&st, g) };
+                let ended = g.rt.EndDraw(None, None); // always finish the frame, even after a failed step
+                drawn.and(ended)
             })();
-            if ok.is_err() {
+            if let Err(e) = &ok {
+                // a step that failed used to leave half a panel on screen: note which error it was
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("shellbits-qs-errors.txt")) {
+                    let _ = writeln!(f, "{} media={media}: {e:?}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+                }
                 st.gfx = None;
             }
         });
@@ -750,10 +756,13 @@ pub unsafe fn toggle(qs: HWND) {
         return;
     }
     ST.with(|s| refresh_local(&mut s.borrow_mut()));
+    crate::flyout::before_slide(qs);
+    crate::flyout::before_slide(HWND(MEDIA.load(Relaxed) as *mut c_void));
     place(qs);
     SHOWN_AT.with(|t| t.set(Some(std::time::Instant::now())));
     crate::flyout::force_foreground(qs);
     let _ = UpdateWindow(qs);
+    let _ = UpdateWindow(HWND(MEDIA.load(Relaxed) as *mut c_void)); // the media card too, or it slides in stale
     crate::flyout::slide(&[qs, HWND(MEDIA.load(Relaxed) as *mut c_void)], true);
     collect_async(); // radios, Wi-Fi name, Bluetooth device, brightness, media: arrive in a moment
     crate::perf::start(post_qs);
