@@ -62,6 +62,7 @@ enum Hit {
     TabX(usize),
     NewTab,
     Twist(usize), // a left-pane chevron: open / fold that row (index into Ui::nav)
+    CrumbMenu(usize), // the chevron before breadcrumb i: the folders of the crumb before it
     Rec(usize),     // a Recommended card on Home (index into RECENT)
     HomeTab(usize), // Home's chips: Recent, Favorites, Shared
 }
@@ -1122,7 +1123,13 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         ico(if ui.path == HOME { 0xE80F } else { 0xE7F4 }, &icons, rect(crumb_box.left + 8.0, 48.0, crumb_box.left + 36.0, 80.0), &white);
         let mut x = crumb_box.left + 44.0;
         for (i, (label, _)) in crumbs(&ui.path, drive_label).iter().enumerate() {
+            // the chevron before each name opens a list of the folders in the one before it, as in Windows
+            let cr = rect(x - 3.0, 52.0, x + 19.0, 76.0);
+            if hover == Some(Hit::CrumbMenu(i)) {
+                rt.FillRoundedRectangle(&rrect(cr, 4.0), &b(0x383838)?);
+            }
             ico(0xE76C, &icons10, rect(x, 48.0, x + 16.0, 80.0), &white);
+            hits.push((cr, Hit::CrumbMenu(i)));
             x += 24.0;
             let w_ = width(label, &body14);
             if x + w_ > crumb_box.right - 30.0 {
@@ -1135,6 +1142,16 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             txt(label, &body14, rect(x, 48.0, x + w_ + 2.0, 80.0), &white);
             hits.push((r, Hit::Crumb(i)));
             x += w_ + 14.0;
+        }
+        // and one after the last name: the folders inside the folder you are in
+        let n = crumbs(&ui.path, drive_label).len();
+        if n > 0 && ui.path != HOME && x + 20.0 < crumb_box.right - 10.0 {
+            let cr = rect(x - 3.0, 52.0, x + 19.0, 76.0);
+            if hover == Some(Hit::CrumbMenu(n)) {
+                rt.FillRoundedRectangle(&rrect(cr, 4.0), &b(0x383838)?);
+            }
+            ico(0xE76C, &icons10, rect(x, 48.0, x + 16.0, 80.0), &white);
+            hits.push((cr, Hit::CrumbMenu(n)));
         }
     }
     let search_box = rect(cw - 265.0, 48.0, cw - 15.0, 80.0);
@@ -1747,6 +1764,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             UI.with(|u| {
                 let mut ui = u.borrow_mut();
                 match h0 {
+                    Some(Hit::CrumbMenu(i)) => after = Some(Hit::CrumbMenu(i)),
                     Some(Hit::Crumb(i)) => {
                         if let Some((_, p)) = crumbs(&ui.path, drive_label).get(i).cloned() {
                             go(&mut ui, p, true);
@@ -2053,6 +2071,34 @@ unsafe fn command(hwnd: HWND, h: Hit, s: f32) {
             let _ = SetWindowTextW(edit, &HSTRING::from(folder.as_str()));
             let _ = SetFocus(Some(edit));
             SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+        }
+        Hit::CrumbMenu(i) => {
+            // what that chevron lists: the first one lists the top places, the others the folders inside
+            // the crumb before them
+            let parent = if i == 0 { None } else { crumbs(&folder, drive_label).get(i - 1).map(|c| c.1.clone()) };
+            let targets: Vec<(String, String)> = match parent.as_deref() {
+                None => {
+                    let mut v = vec![(HOME.to_string(), HOME.to_string()), (THIS_PC.to_string(), THIS_PC.to_string())];
+                    v.extend(drives().into_iter().map(|d| { let p = d.name[d.name.len() - 3..d.name.len() - 1].to_string() + "\\"; (d.name, p) }));
+                    v
+                }
+                Some(p) if p == THIS_PC => drives().into_iter().map(|d| { let p = d.name[d.name.len() - 3..d.name.len() - 1].to_string() + "\\"; (d.name, p) }).collect(),
+                Some(p) => subfolders(p).into_iter().take(40).collect(),
+            };
+            if targets.is_empty() {
+                return;
+            }
+            let here = crumbs(&folder, drive_label).get(i).map(|c| c.1.clone()).unwrap_or_default();
+            let items: Vec<crate::menu::Item> = targets.iter().enumerate().map(|(k, (name, p))| crate::menu::Item::new(k as u32 + 1, 0xE8B7, name).checked(*p == here)).collect();
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let mut under = POINT { x: 0, y: (80.0 * s) as i32 };
+            let _ = ClientToScreen(hwnd, &mut under);
+            if let Some(k) = crate::menu::pick(hwnd, items, pt.x - 12, under.y + 2) {
+                if let Some((_, p)) = targets.get(k as usize - 1).cloned() {
+                    UI.with(|u| go(&mut u.borrow_mut(), p, true));
+                }
+            }
         }
         Hit::Search => {
             UI.with(|u| u.borrow_mut().searching = true);
