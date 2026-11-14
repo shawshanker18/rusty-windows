@@ -417,6 +417,48 @@ fn endpoints(capture: bool) -> Vec<Item> {
     .unwrap_or_default()
 }
 
+/// Connect or disconnect a paired Bluetooth audio device (headphones, earbuds, speakers) - the call Windows'
+/// own Sound settings make: a one-shot reconnect/disconnect on the device's Bluetooth audio driver, found
+/// through each of its sound endpoints. `key` is the device's id from bt_devices (it holds the Bluetooth
+/// address, which the driver's id carries too). Returns whether any driver took it.
+pub fn bt_audio(key: &str, connect: bool) -> bool {
+    let up = key.to_uppercase();
+    let Some(addr) = up.find("DEV_").and_then(|i| up.get(i + 4..i + 16)).map(str::to_string) else { return false };
+    use windows::core::Interface;
+    use windows::Win32::Media::Audio::*;
+    use windows::Win32::Media::KernelStreaming::*;
+    const BT_AUDIO: GUID = GUID::from_u128(0x7fa06c40_b8f6_4c7e_8556_e8c33a12e54d); // KSPROPSETID_BtAudio
+    let mut done = std::collections::HashSet::new();
+    unsafe {
+        let Ok(e) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return false };
+        let Ok(all) = e.EnumAudioEndpoints(eAll, DEVICE_STATE(DEVICE_STATEMASK_ALL)) else { return false };
+        for i in 0..all.GetCount().unwrap_or(0) {
+            let Ok(d) = all.Item(i) else { continue };
+            // endpoint -> the driver (KS filter) it is connected to
+            let filter = (|| -> windows::core::Result<IMMDevice> {
+                let topo: IDeviceTopology = d.Activate(CLSCTX_ALL, None)?;
+                let part: IPart = topo.GetConnector(0)?.GetConnectedTo()?.cast()?;
+                let id = part.GetTopologyObject()?.GetDeviceId()?;
+                let f = e.GetDevice(PCWSTR(id.0));
+                windows::Win32::System::Com::CoTaskMemFree(Some(id.0 as *const c_void));
+                f
+            })();
+            let Ok(f) = filter else { continue };
+            let fid = f.GetId().map(|p| p.to_string().unwrap_or_default()).unwrap_or_default();
+            if !fid.to_uppercase().contains(&addr) || !done.insert(fid) {
+                continue;
+            }
+            let Ok(ks) = f.Activate::<IKsControl>(CLSCTX_ALL, None) else { continue };
+            let p = KSIDENTIFIER { Anonymous: KSIDENTIFIER_0 { Anonymous: KSIDENTIFIER_0_0 { Set: BT_AUDIO, Id: if connect { 0 } else { 1 }, Flags: KSPROPERTY_TYPE_GET } } };
+            let mut ret = 0u32;
+            if ks.KsProperty(&p, size_of::<KSIDENTIFIER>() as u32, std::ptr::null_mut(), 0, &mut ret).is_err() {
+                done.remove(&f.GetId().map(|p| p.to_string().unwrap_or_default()).unwrap_or_default());
+            }
+        }
+    }
+    !done.is_empty()
+}
+
 pub fn set_output(id: &str) {
     unsafe {
         if let Ok(pc) = CoCreateInstance::<_, IPolicyConfig>(&CLSID_POLICY_CONFIG, None, CLSCTX_ALL) {
@@ -431,6 +473,16 @@ pub fn set_output(id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Live: SHELLBITS_BT_DEVICE="<paired audio device>" cargo test bt_reconnect -- --ignored
+    /// (a reconnect of a device that is already connected changes nothing)
+    #[test]
+    #[ignore]
+    fn bt_reconnect() {
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+        let name = std::env::var("SHELLBITS_BT_DEVICE").expect("set SHELLBITS_BT_DEVICE");
+        let d = bt_devices().into_iter().find(|d| d.name == name).expect("no paired device of that name");
+        assert!(bt_audio(&d.key, true), "no Bluetooth audio driver took the reconnect");
+    }
     #[test]
     fn exe_names_are_tidied() {
         assert_eq!(tidy_exe("audiodg.exe"), "Audiodg");

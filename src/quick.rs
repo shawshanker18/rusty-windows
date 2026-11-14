@@ -1254,9 +1254,15 @@ unsafe fn page_click(hwnd: HWND, hit: Option<Hit>) {
                     crate::qsx::wifi_connect(&it);
                     load_page(Page::Wifi, 3000);
                 } else {
-                    // ponytail: Windows has no public connect/disconnect call for paired audio/input devices; Settings does it
-                    hide(hwnd);
-                    open("ms-settings:bluetooth");
+                    // audio devices connect here (the call Windows' Sound settings make); others go to Settings
+                    let (key, on) = (it.key.clone(), it.on);
+                    std::thread::spawn(move || {
+                        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+                        if !crate::qsx::bt_audio(&key, !on) {
+                            crate::quick::open("ms-settings:bluetooth");
+                        }
+                    });
+                    load_page(Page::Bt, 4000);
                 }
             }
         }

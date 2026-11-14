@@ -745,10 +745,17 @@ fn lock_background() -> String {
 fn bt_list() -> Vec<crate::qsx::Item> {
     crate::qsx::bt_devices().into_iter().map(|mut d| { d.key = format!("wifi\t{}", d.key); d }).collect() // "wifi" = no app icon
 }
-/// Connecting and removing a paired device go through Windows' own Bluetooth page.
-// ponytail: connect/remove need the Bluetooth pairing API per device; until then the button opens Windows' page
-fn bt_manage(_id: &str, _name: &str) {
-    crate::quick::open("ms-settings:bluetooth");
+/// Connect / disconnect a paired audio device here (Windows' Sound settings call); anything else (a mouse,
+/// a keyboard) goes to Windows' Bluetooth page.
+fn bt_manage(_id: &str, name: &str) {
+    let Some(d) = crate::qsx::bt_devices().into_iter().find(|d| d.name == name) else { return };
+    let (key, on) = (d.key, d.on);
+    std::thread::spawn(move || {
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+        if !crate::qsx::bt_audio(&key, !on) {
+            crate::quick::open("ms-settings:bluetooth");
+        }
+    });
 }
 
 // Printers
@@ -3282,7 +3289,7 @@ fn pages() -> Vec<Page> {
         ]),
         sub("Devices", "Bluetooth & devices", vec![
             r(0, "Bluetooth devices", "", Header),
-            r(0, "", "", Actions(bt_list, "Manage", bt_manage)),
+            r(0, "", "", Actions(bt_list, "Connect", bt_manage)),
             r(0xE710, "Add device", "Pair a new Bluetooth or other device, in Windows' own page", Link("ms-settings-connectabledevices:devicediscovery")),
         ]),
         sub("Printers & scanners", "Bluetooth & devices", vec![
