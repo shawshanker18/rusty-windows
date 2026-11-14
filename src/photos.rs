@@ -480,7 +480,7 @@ unsafe fn more_menu(hwnd: HWND, x: i32, y: i32) {
     }
     let mut pt = POINT { x, y };
     let _ = ClientToScreen(hwnd, &mut pt);
-    let pick = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_RIGHTALIGN, pt.x, pt.y, None, hwnd, None).0 as usize;
+    let pick = crate::menu::track(m, hwnd, pt.x, pt.y, None) as i32 as usize;
     let _ = DestroyMenu(m);
     command(hwnd, pick);
 }

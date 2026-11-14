@@ -1019,7 +1019,7 @@ unsafe fn context_menu(hwnd: HWND, folder: &str, item: Option<&str>, pt: POINT) 
     };
     if let (Some(cm), Ok(m)) = (menu, CreatePopupMenu()) {
         if cm.QueryContextMenu(m, 0, 1, 0x7FFF, CMF_NORMAL | CMF_EXPLORE).is_ok() {
-            let cmd = TrackPopupMenuEx(m, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, pt.x, pt.y, hwnd, None).0;
+            let cmd = crate::menu::track(m, hwnd, pt.x, pt.y, Some(&|sub| unsafe { crate::menu::shell_sub(&cm, sub) })) as i32;
             if cmd > 0 {
                 let ici = CMINVOKECOMMANDINFOEX {
                     cbSize: size_of::<CMINVOKECOMMANDINFOEX>() as u32,
@@ -2136,7 +2136,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         let _ = AppendMenuW(m, MF_STRING, 4, w!("Show more options"));
                         let mut pt = POINT::default();
                         let _ = GetCursorPos(&mut pt);
-                        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, None, hwnd, None).0;
+                        let cmd = crate::menu::track(m, hwnd, pt.x, pt.y, None) as i32;
                         let _ = DestroyMenu(m);
                         match cmd {
                             1 => {

@@ -712,7 +712,7 @@ unsafe fn menu(hwnd: HWND, s: f32, x: f32, y: f32, items: &[&str], checked: Opti
     }
     let mut pt = POINT { x: (x * s) as i32, y: (y * s) as i32 };
     let _ = ClientToScreen(hwnd, &mut pt);
-    let pick = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, None, hwnd, None).0;
+    let pick = crate::menu::track(m, hwnd, pt.x, pt.y, None) as i32;
     let _ = DestroyMenu(m);
     (pick > 0).then(|| pick as usize - 1)
 }

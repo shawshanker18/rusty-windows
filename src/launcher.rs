@@ -1053,7 +1053,7 @@ unsafe fn launch(hwnd: HWND, i: usize, verb: PCWSTR) {
     }
 }
 
-unsafe fn entry_menu(hwnd: HWND, i: usize, at_button: bool) {
+unsafe fn entry_menu(hwnd: HWND, i: usize) {
     let (pinned, target, cat) = ST.with(|s| {
         let st = s.borrow();
         let e = &st.entries[i];
@@ -1070,8 +1070,7 @@ unsafe fn entry_menu(hwnd: HWND, i: usize, at_button: bool) {
     }
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
-    let flags = if at_button { TPM_RETURNCMD | TPM_LEFTALIGN } else { TPM_RETURNCMD | TPM_RIGHTBUTTON };
-    let cmd = TrackPopupMenu(m, flags, pt.x, pt.y, None, hwnd, None).0;
+    let cmd = crate::menu::track(m, hwnd, pt.x, pt.y, None) as i32;
     let _ = DestroyMenu(m);
     match cmd {
         1 => launch(hwnd, i, w!("open")),
@@ -1388,7 +1387,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 Some(Hit::Power) => power_menu(hwnd),
                 Some(Hit::User) => user_menu(hwnd),
                 Some(Hit::Open) => { if let Some(i) = sel { launch(hwnd, i, w!("open")); } }
-                Some(Hit::Options) => { if let Some(i) = sel { entry_menu(hwnd, i, true); } }
+                Some(Hit::Options) => { if let Some(i) = sel { entry_menu(hwnd, i); } }
                 Some(Hit::Back) => ST.with(|s| { let mut st = s.borrow_mut(); st.query.clear(); st.chip = 0; refilter(&mut st); }),
                 Some(Hit::Chip(c)) => ST.with(|s| { let mut st = s.borrow_mut(); st.chip = c; refilter(&mut st); }),
                 Some(Hit::ShowAll) => ST.with(|s| { let mut st = s.borrow_mut(); st.show_all_recent = !st.show_all_recent; layout(&mut st); }),
@@ -1399,7 +1398,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_RBUTTONUP => {
             let (x, y) = dips(lp);
             if let Some(Hit::Entry(i)) = ST.with(|s| hit_test(&s.borrow(), x, y)) {
-                entry_menu(hwnd, i, false);
+                entry_menu(hwnd, i);
             }
         }
         WM_MOUSEWHEEL => {
@@ -2248,7 +2247,7 @@ pub unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> L
         if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
             dismiss_outside(m.pt);
         }
-        if msg == WM_LBUTTONDOWN {
+        if msg == WM_LBUTTONDOWN && m.dwExtraInfo != MARK {
             for (n, z) in ZONES.iter().enumerate() {
                 let r = [0, 1, 2, 3].map(|i| z[i].load(Relaxed));
                 if r[2] > r[0] && (r[0]..r[2]).contains(&m.pt.x) && (r[1]..r[3]).contains(&m.pt.y) {
@@ -2270,15 +2269,30 @@ pub unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> L
             crate::winx::post(crate::winx::WM_WINX_TOGGLE, 1);
             return LRESULT(1);
         }
-        if msg == WM_LBUTTONUP {
+        if msg == WM_LBUTTONUP && m.dwExtraInfo != MARK {
             let z = CLICK_ZONE.swap(0, Relaxed);
             if z != 0 {
-                inject(&[(0xE8, false), (0xE8, true)]); // earns us the right to take focus
-                match z {
-                    1 | 2 => post_toggle(z == 2),
-                    3 => post_panel(1),
-                    _ => post_panel(2),
-                }
+                // the zones are where those buttons were when last looked (every 2 s); the taskbar's
+                // centred icons move as apps open and close. So check what is really under the pointer
+                // (off the hook: UI Automation takes a few ms) and hand the click back to Windows if it
+                // is something else - an app's icon now sits where Start was.
+                let pt = m.pt;
+                std::thread::spawn(move || {
+                    let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+                    // (asked twice: the first question after a while can come back empty)
+                    let real = zone_at(pt).or_else(|| { std::thread::sleep(std::time::Duration::from_millis(30)); zone_at(pt) });
+                    if real == Some(z - 1) {
+                        inject(&[(0xE8, false), (0xE8, true)]); // earns us the right to take focus
+                        match z {
+                            1 | 2 => post_toggle(z == 2),
+                            3 => post_panel(1),
+                            _ => post_panel(2),
+                        }
+                    } else {
+                        click_through();
+                        update_search_rect();
+                    }
+                });
                 return LRESULT(1);
             }
         }
@@ -2309,16 +2323,45 @@ pub unsafe fn zone_report() -> String {
     out
 }
 
+/// What identifies each zone's taskbar button: (property, values) - Start, search, tray icons, clock.
+const ZONE_IDS: [(windows::Win32::UI::Accessibility::UIA_PROPERTY_ID, &[&str]); 4] = [
+    (windows::Win32::UI::Accessibility::UIA_AutomationIdPropertyId, &["StartButton"]),
+    (windows::Win32::UI::Accessibility::UIA_AutomationIdPropertyId, &["SearchButton"]),
+    (windows::Win32::UI::Accessibility::UIA_ClassNamePropertyId, &["SystemTray.AccentButton", "SystemTray.OmniButtonCenter"]),
+    (windows::Win32::UI::Accessibility::UIA_ClassNamePropertyId, &["SystemTray.OmniButtonLeft", "SystemTray.OmniButtonRight"]),
+];
+
+/// Which zone's button is really at screen point `pt` now (the element there or one of its parents).
+unsafe fn zone_at(pt: POINT) -> Option<u8> {
+    use windows::Win32::UI::Accessibility::*;
+    let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+    let walker = uia.ControlViewWalker().ok()?;
+    let mut el = uia.ElementFromPoint(pt).ok();
+    for _ in 0..4 {
+        let e = el?;
+        let id = e.CurrentAutomationId().map(|b| b.to_string()).unwrap_or_default();
+        let class = e.CurrentClassName().map(|b| b.to_string()).unwrap_or_default();
+        for (n, (prop, vals)) in ZONE_IDS.iter().enumerate() {
+            let v = if *prop == UIA_AutomationIdPropertyId { &id } else { &class };
+            if vals.contains(&v.as_str()) {
+                return Some(n as u8);
+            }
+        }
+        el = walker.GetParentElement(&e).ok();
+    }
+    None
+}
+
+/// Give a swallowed left click back to Windows, where the pointer is (marked so the hook lets it by).
+unsafe fn click_through() {
+    let one = |f: MOUSE_EVENT_FLAGS| INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: f, dwExtraInfo: MARK, ..Default::default() } } };
+    SendInput(&[one(MOUSEEVENTF_LEFTDOWN), one(MOUSEEVENTF_LEFTUP)], size_of::<INPUT>() as i32);
+}
+
 /// Where the taskbar Start button, search box, tray status icons and clock are now (they move).
 pub unsafe fn update_search_rect() {
     use windows::Win32::UI::Accessibility::*;
-    // (property, values): a zone is the union of every element matching one of the values
-    let zones: [(UIA_PROPERTY_ID, &[&str]); 4] = [
-        (UIA_AutomationIdPropertyId, &["StartButton"]),
-        (UIA_AutomationIdPropertyId, &["SearchButton"]),
-        (UIA_ClassNamePropertyId, &["SystemTray.AccentButton", "SystemTray.OmniButtonCenter"]),
-        (UIA_ClassNamePropertyId, &["SystemTray.OmniButtonLeft", "SystemTray.OmniButtonRight"]),
-    ];
+    let zones = ZONE_IDS;
     for (zone, (prop, vals)) in ZONES.iter().zip(zones) {
         let r = UIA.with(|c| -> windows::core::Result<RECT> {
             let mut c = c.borrow_mut();
@@ -2350,6 +2393,20 @@ pub unsafe fn update_search_rect() {
 
 #[cfg(test)]
 mod tests {
+    /// Live: cargo test zone_check -- --ignored (needs Explorer's taskbar)
+    #[test]
+    #[ignore]
+    fn zone_check() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            let line = crate::launcher::zone_report();
+            let v: Vec<i32> = line.lines().next().unwrap().split(' ').skip(1).map(|n| n.parse().unwrap()).collect();
+            let start = windows::Win32::Foundation::POINT { x: (v[0] + v[2]) / 2, y: (v[1] + v[3]) / 2 };
+            assert_eq!(crate::launcher::zone_at(start), Some(0), "Start button at {start:?}");
+            assert_eq!(crate::launcher::zone_at(windows::Win32::Foundation::POINT { x: v[0] - 400, y: start.y }), None, "an empty part of the taskbar");
+        }
+    }
+
     #[test]
     fn marks_the_match() {
         assert_eq!(super::match_range("Notepad", "note"), Some((0, 4)));

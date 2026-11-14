@@ -516,7 +516,7 @@ unsafe fn spell_menu(edit: HWND, lp: LPARAM) -> bool {
     for (t, id) in [("Undo", UNDO), ("Cut", CUT), ("Copy", COPY), ("Paste", PASTE), ("Delete", DELETE), ("Select all", SELECT_ALL)] {
         let _ = AppendMenuW(m, MF_STRING, id, &HSTRING::from(t));
     }
-    let pick = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, screen.x, screen.y, None, edit, None).0 as usize;
+    let pick = crate::menu::track(m, edit, screen.x, screen.y, None) as i32 as usize;
     let _ = DestroyMenu(m);
     let w16 = String::from_utf16_lossy(word);
     match pick {
@@ -954,7 +954,7 @@ unsafe fn open_menu(hwnd: HWND, which: usize) {
     }
     let mut pt = POINT { x: (MENUS[which].1 * s) as i32, y: ((TABS + MENU - 2.0) * s) as i32 };
     let _ = ClientToScreen(hwnd, &mut pt);
-    let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, None, hwnd, None).0;
+    let id = crate::menu::track(m, hwnd, pt.x, pt.y, None) as i32;
     let _ = DestroyMenu(m);
     if id > 0 {
         command(hwnd, id as usize);

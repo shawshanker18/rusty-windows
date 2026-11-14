@@ -870,7 +870,7 @@ unsafe fn row_menu(hwnd: HWND, x: i32, y: i32) {
     let _ = AppendMenuW(m, MF_STRING, 4, w!("Efficiency mode"));
     let mut pt = POINT { x, y };
     let _ = ClientToScreen(hwnd, &mut pt);
-    let pick = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, None, hwnd, None).0;
+    let pick = crate::menu::track(m, hwnd, pt.x, pt.y, None) as i32;
     let _ = DestroyMenu(m);
     match pick {
         1 => {

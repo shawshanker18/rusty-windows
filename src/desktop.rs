@@ -326,7 +326,7 @@ unsafe fn context_menu(hwnd: HWND, items: &[Item], pt: POINT) {
     let Ok(m) = CreatePopupMenu() else { return };
     if cm.QueryContextMenu(m, 0, 1, 0x7FFF, CMF_NORMAL | if items.is_empty() { CMF_NODEFAULT } else { CMF_EXPLORE }).is_ok() {
         crate::flyout::force_foreground(hwnd);
-        let cmd = TrackPopupMenuEx(m, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, pt.x, pt.y, hwnd, None).0;
+        let cmd = crate::menu::track(m, hwnd, pt.x, pt.y, Some(&|sub| unsafe { crate::menu::shell_sub(&cm, sub) })) as i32;
         // the background menu's Display settings / Personalize open the Rust Settings pages
         let mut label = [0u16; 128];
         let n = if cmd > 0 { GetMenuStringW(m, cmd as u32, Some(&mut label), MF_BYCOMMAND) } else { 0 };
