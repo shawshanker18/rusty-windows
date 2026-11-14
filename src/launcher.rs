@@ -385,6 +385,10 @@ unsafe fn load_all(notify: Option<HWND>) {
         }
     };
     let mut entries = enumerate_apps().unwrap_or_default();
+    // your Windows Start pins, read once (until you pin or unpin here, the list Start shows is theirs)
+    if load_pins().is_empty() && WIN_PINS.lock().unwrap().is_none() {
+        *WIN_PINS.lock().unwrap() = Some(windows_pins());
+    }
     for (name, uri) in SETTINGS {
         entries.push(Entry { name: name.into(), key: name.to_lowercase(), target: uri.into(), icon: String::new(), glyph: G_GEAR, sub: "Settings", cat: Cat::Setting });
     }
@@ -547,9 +551,56 @@ fn save_pins(p: &[String]) {
     let _ = std::fs::write(data_file("pins2.txt"), p.join("\n"));
 }
 
-/// Your current Windows Start pins (read off your Start menu), then common apps.
+/// Windows' own Start pins, in order: an app id ("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App") or a
+/// shortcut's path. Read with Windows' Export-StartLayout (its layout file is not readable directly).
+static WIN_PINS: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
+
+fn windows_pins() -> Vec<String> {
+    use std::os::windows::process::CommandExt;
+    let file = std::env::temp_dir().join("shellbits-startlayout.json");
+    let _ = std::fs::remove_file(&file);
+    let ok = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &format!("Export-StartLayout -Path '{}'", file.display())])
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+        .creation_flags(0x0800_0000) // no console window
+        .status().is_ok_and(|s| s.success());
+    let text = if ok { std::fs::read_to_string(&file).unwrap_or_default() } else { String::new() };
+    let _ = std::fs::remove_file(&file);
+    parse_layout(&text)
+}
+
+/// The pinned list of an exported Start layout, in order (JSON: {"pinnedList":[{"packagedAppId":".."},
+/// {"desktopAppLink":".."}]}); paths keep their %VARIABLES%.
+pub fn parse_layout(json: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = json;
+    while let Some(i) = rest.find("AppId\":\"").map(|i| (i, 8)).into_iter().chain(rest.find("AppLink\":\"").map(|i| (i, 10))).min_by_key(|x| x.0) {
+        let from = &rest[i.0 + i.1..];
+        let end = from.find('"').unwrap_or(from.len());
+        out.push(from[..end].replace("\\\\", "\\"));
+        rest = &from[end..];
+    }
+    out
+}
+
+/// Your current Windows Start pins, else common apps.
 fn default_pins(entries: &[Entry]) -> Vec<String> {
     let mut pins = Vec::new();
+    for want in WIN_PINS.lock().unwrap().clone().unwrap_or_default() {
+        let want = if want.contains('%') { crate::session::expand(&want) } else { want };
+        let lw = want.to_lowercase();
+        let stem = std::path::Path::new(&lw).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let hit = entries.iter().filter(|e| e.cat == Cat::App).find(|e| {
+            let t = e.target.to_lowercase();
+            t == lw || t.ends_with(&format!("\\{lw}")) || (lw.ends_with(".lnk") && e.key == stem)
+        });
+        if let Some(e) = hit.filter(|e| !pins.contains(&e.target)) {
+            pins.push(e.target.clone());
+        }
+    }
+    if !pins.is_empty() {
+        return pins;
+    }
     for want in ["microsoft edge", "microsoft store", "photos", "settings", "calculator", "notepad", "snipping tool", "onenote", "file explorer"] {
         if let Some(e) = entries.iter().find(|e| e.cat == Cat::App && e.key == want) {
             pins.push(e.target.clone());
@@ -2438,6 +2489,8 @@ mod tests {
         assert_eq!(rust_app("Microsoft.Windows.Explorer"), Some(crate::FILES_ID));
         assert_eq!(rust_app(r"C:\Windows\explorer.exe"), None); // a full path is left to Windows
         assert_eq!(rust_app("ms-settings:display"), Some(crate::SETTINGS_ID)); // a page we have opens ours
+        let layout = r#"{"pinnedList":[{"desktopAppLink":"%ALLUSERSPROFILE%\\Microsoft\\Edge.lnk"},{"packagedAppId":"Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"}]}"#;
+        assert_eq!(crate::launcher::parse_layout(layout), vec![r"%ALLUSERSPROFILE%\Microsoft\Edge.lnk".to_string(), "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".to_string()]);
         for page in ["ms-settings:easeofaccess", "ms-settings:accounts", "ms-settings:batterysaver", "ms-settings:clipboard", "ms-settings:notifications", "ms-settings:network-mobilehotspot"] {
             assert_eq!(rust_app(page), Some(crate::SETTINGS_ID), "{page}"); // Quick Settings, notifications, Win+I land here
         }

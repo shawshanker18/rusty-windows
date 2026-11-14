@@ -111,7 +111,7 @@ fn reg_string(data: &[u8]) -> String {
     String::from_utf16_lossy(&w)
 }
 
-fn expand(s: &str) -> String {
+pub fn expand(s: &str) -> String {
     let src = HSTRING::from(s);
     let mut buf = vec![0u16; 4096];
     let n = unsafe { windows::Win32::System::Environment::ExpandEnvironmentStringsW(&src, Some(&mut buf)) } as usize;
