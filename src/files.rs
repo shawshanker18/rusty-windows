@@ -84,6 +84,7 @@ struct Ui {
     places: Vec<(String, String, u32)>, // label, path, glyph
     nav: Vec<(String, String, u32, u32)>, // the left pane as drawn: label, path, kind, depth (7 = a folder in the tree)
     tree_open: Vec<String>,          // drives / folders opened in the left pane's tree
+    col_drag: Option<usize>,         // a column divider being dragged (1..=4)
     pc_shut: bool,                   // This PC folded (its drives hidden)
     tree_kids: HashMap<String, Vec<(String, String)>>, // a tree folder's subfolders (name, path), read once
     sort: (usize, bool),               // column, ascending
@@ -121,6 +122,13 @@ static RECENT: std::sync::Mutex<Vec<(String, String, u64, u64)>> = std::sync::Mu
 
 /// The files you opened most recently, newest first: Windows keeps a shortcut per opened item in its
 /// Recent folder; each one is resolved to its target and kept if that is a file that still exists.
+/// Take a file off Windows' Recent list (its shortcut in the Recent folder, "<name>.lnk"); the file stays.
+fn remove_recent(path: &str) {
+    let Some(name) = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()) else { return };
+    let lnk = std::path::PathBuf::from(std::env::var("APPDATA").unwrap_or_default()).join(r"Microsoft\Windows\Recent").join(format!("{name}.lnk"));
+    let _ = std::fs::remove_file(lnk);
+}
+
 unsafe fn recent_files(max: usize) -> Vec<(String, String, u64, u64)> {
     use windows::Win32::System::Com::{IPersistFile, STGM_READ};
     use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
@@ -235,7 +243,7 @@ fn eff_view(ui: &Ui) -> u8 {
 }
 
 fn list_width(ui: &Ui, cw: f32) -> f32 {
-    if eff_view(ui) == 0 { COLS_END - 4.0 - COLS[0].1 } else { (if ui.no_preview { cw - 14.0 } else { cw - 290.0 }) - COLS[0].1 }
+    if eff_view(ui) == 0 { cols_end() - 4.0 - cols()[0].1 } else { (if ui.no_preview { cw - 14.0 } else { cw - 290.0 }) - cols()[0].1 }
 }
 
 /// Your pinned folders: Windows' own Quick access list (name, path).
@@ -343,6 +351,28 @@ fn places() -> Vec<(String, String, u32)> {
         v.push((d.name.clone(), d.name[d.name.len() - 3..d.name.len() - 1].to_string() + "\\", 2));
     }
     v
+}
+
+/// What Ctrl+Z can take back: a rename (from, to) or an item this window made.
+#[derive(Debug, PartialEq)]
+pub enum Undo { Rename(String, String), Created(String) }
+static UNDO: std::sync::Mutex<Vec<Undo>> = std::sync::Mutex::new(Vec::new());
+
+/// Undo one step. A made item is only removed while it is still empty (a folder with nothing in it, a
+/// file no longer than the template it was made from) - anything you put in it is never thrown away.
+pub fn undo(op: &Undo) -> bool {
+    match op {
+        Undo::Rename(from, to) => !std::path::Path::new(from).exists() && std::fs::rename(to, from).is_ok(),
+        Undo::Created(p) => {
+            let path = std::path::Path::new(p);
+            if path.is_dir() {
+                std::fs::remove_dir(path).is_ok() // fails, and keeps it, when it is not empty
+            } else {
+                let small = std::fs::metadata(path).map(|m| m.len() <= 64).unwrap_or(false);
+                small && std::fs::remove_file(path).is_ok()
+            }
+        }
+    }
 }
 
 /// The left pane as shown: the places, with This PC's drives (unless folded) and every opened drive or
@@ -769,8 +799,33 @@ const NAVW: f32 = 158.0;
 const LIST_TOP: f32 = 165.0;
 const STATUS: f32 = 24.0;
 // column left edges and the right edge of the last one, like Explorer's defaults
-const COLS: [(&str, f32); 4] = [("Name", 174.0), ("Date modified", 432.0), ("Type", 576.0), ("Size", 696.0)];
-const COLS_END: f32 = 776.0;
+/// Column left edges (Name, Date modified, Type, Size) and the right edge of the last: Explorer's
+/// defaults, changed by dragging a divider in the header.
+static COLX: std::sync::Mutex<[f32; 5]> = std::sync::Mutex::new([174.0, 432.0, 576.0, 696.0, 776.0]);
+const COL_NAMES: [&str; 4] = ["Name", "Date modified", "Type", "Size"];
+fn cols() -> [(&'static str, f32); 4] {
+    let c = *COLX.lock().unwrap();
+    [(COL_NAMES[0], c[0]), (COL_NAMES[1], c[1]), (COL_NAMES[2], c[2]), (COL_NAMES[3], c[3])]
+}
+fn cols_end() -> f32 {
+    COLX.lock().unwrap()[4]
+}
+
+/// Drag divider `k` (1..=4: the right edge of column k-1) to `x`: that column takes the width it is
+/// given (never under 50) and every column after it moves along, as in Windows.
+pub fn resize_col(c: &mut [f32; 5], k: usize, x: f32) {
+    let new = x.max(c[k - 1] + 50.0);
+    let d = new - c[k];
+    for v in c.iter_mut().skip(k) {
+        *v += d;
+    }
+}
+
+/// The header divider within 5 px of `x`, if any.
+fn divider_at(x: f32) -> Option<usize> {
+    let c = *COLX.lock().unwrap();
+    (1..=4).find(|&k| (x - c[k]).abs() <= 5.0)
+}
 
 /// "C:\Users\me" -> [("This PC", "This PC"), ("Windows (C:)", "C:\"), ("Users", "C:\Users"), ("me", "C:\Users\me")]
 pub fn crumbs(path: &str, drive_label: impl Fn(&str) -> String) -> Vec<(String, String)> {
@@ -1089,16 +1144,21 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         rt.FillRectangle(&rect(NAVW - 11.0, t0 + at, NAVW - 9.0, t0 + at + len), &bar);
     }
 
+    // the list's own area: it stops where the preview pane starts (columns wider than that are cut, as in Explorer)
+    let list_r = if ui.no_preview { cw } else { cw - 278.0 };
+    rt.PushAxisAlignedClip(&rect(NAVW + 1.0, CMD, list_r, ch), D2D1_ANTIALIAS_MODE_ALIASED);
     // ---- column headers (details view only, as in Explorer) ----
-    for (i, (name, x0)) in COLS.iter().enumerate().filter(|_| eff_view(ui) == 0) {
-        let x1 = if i + 1 < COLS.len() { COLS[i + 1].1 } else { COLS_END };
+    for (i, (name, x0)) in cols().iter().enumerate().filter(|_| eff_view(ui) == 0) {
+        let x1 = if i + 1 < 4 { cols()[i + 1].1 } else { cols_end() };
         let r = rect(*x0, CMD + 1.0, x1, LIST_TOP - 4.0);
         gtxt(name, &ui9, rect(x0 + if i == 0 { 16.0 } else { 6.0 }, CMD + 1.0, x1 - 4.0, LIST_TOP - 5.0), &b(if hover == Some(Hit::Column(i)) { 0xFFFFFF } else { 0xDEDEDE })?);
         if ui.sort.0 == i {
             ico(if ui.sort.1 { 0xE70E } else { 0xE70D }, &icons10, rect((x0 + x1) / 2.0 - 8.0, CMD - 2.0, (x0 + x1) / 2.0 + 8.0, CMD + 8.0), &dim);
         }
         rt.FillRectangle(&rect(x1 - 1.0, CMD + 2.0, x1, LIST_TOP - 6.0), &b(0x3A3A3A)?);
-        hits.push((r, Hit::Column(i)));
+        if r.left < list_r {
+            hits.push((rect(r.left, r.top, r.right.min(list_r), r.bottom), Hit::Column(i)));
+        }
     }
 
     // ---- rows ----
@@ -1113,16 +1173,16 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     name_mid.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
     // This PC's group heading, above the tiles
     if eff_view(ui) == 3 {
-        ico(0xE70D, &icons10, rect(COLS[0].1 - 10.0, CMD + 8.0, COLS[0].1 + 4.0, CMD + 30.0), &dim);
-        txt("Devices and drives", &fmt(14.0, w!("Segoe UI Variable Text"))?, rect(COLS[0].1 + 7.0, CMD + 8.0, cw, CMD + 30.0), &white);
+        ico(0xE70D, &icons10, rect(cols()[0].1 - 10.0, CMD + 8.0, cols()[0].1 + 4.0, CMD + 30.0), &dim);
+        txt("Devices and drives", &fmt(14.0, w!("Segoe UI Variable Text"))?, rect(cols()[0].1 + 7.0, CMD + 8.0, cw, CMD + 30.0), &white);
     }
-    rt.PushAxisAlignedClip(&rect(NAVW + 1.0, LIST_TOP, cw, view_bot), D2D1_ANTIALIAS_MODE_ALIASED);
+    rt.PushAxisAlignedClip(&rect(NAVW + 1.0, LIST_TOP, list_r, view_bot), D2D1_ANTIALIAS_MODE_ALIASED);
     if ui.entries.is_empty() {
-        txt(if ui.filter.is_empty() { "This folder is empty." } else { "No items match your search." }, &ui9, rect(COLS[0].1 + 16.0, LIST_TOP + 8.0, cw - 12.0, LIST_TOP + 36.0), &dim);
+        txt(if ui.filter.is_empty() { "This folder is empty." } else { "No items match your search." }, &ui9, rect(cols()[0].1 + 16.0, LIST_TOP + 8.0, cw - 12.0, LIST_TOP + 36.0), &dim);
     }
     for i in 0..ui.entries.len() {
         let ((cx, cy, cwid, chgt), _) = cell(eff_view(&ui), i, n_items, lw);
-        let (x, y) = (COLS[0].1 + cx, LIST_TOP + cy - ui.scroll);
+        let (x, y) = (cols()[0].1 + cx, LIST_TOP + cy - ui.scroll);
         if y + chgt < LIST_TOP || y > view_bot {
             continue;
         }
@@ -1193,22 +1253,23 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             hits.push((r, Hit::Row(i)));
             continue;
         }
-        icon16(ui, &key, &p, COLS[0].1 + 4.0, y + 6.0);
-        gtxt(&shown, &ui9, rect(COLS[0].1 + 24.0, y, COLS[1].1 - 8.0, y + ROW), &white);
-        gtxt(&date_text(e.modified), &ui9, rect(COLS[1].1 + 6.0, y, COLS[2].1 - 8.0, y + ROW), &dim);
-        gtxt(&e.kind, &ui9, rect(COLS[2].1 + 6.0, y, COLS[3].1 - 8.0, y + ROW), &dim);
+        icon16(ui, &key, &p, cols()[0].1 + 4.0, y + 6.0);
+        gtxt(&shown, &ui9, rect(cols()[0].1 + 24.0, y, cols()[1].1 - 8.0, y + ROW), &white);
+        gtxt(&date_text(e.modified), &ui9, rect(cols()[1].1 + 6.0, y, cols()[2].1 - 8.0, y + ROW), &dim);
+        gtxt(&e.kind, &ui9, rect(cols()[2].1 + 6.0, y, cols()[3].1 - 8.0, y + ROW), &dim);
         if !e.dir {
-            gtxt(&size_text(e.size), &right, rect(COLS[3].1, y, COLS_END - 12.0, y + ROW), &dim);
+            gtxt(&size_text(e.size), &right, rect(cols()[3].1, y, cols_end() - 12.0, y + ROW), &dim);
         }
         hits.push((r, Hit::Row(i)));
     }
     rt.PopAxisAlignedClip();
+    rt.PopAxisAlignedClip(); // the list area
 
     if max > 0.0 {
         let all = total;
         let (t0, t1) = (CMD + 17.0, view_bot - 12.0);
         let (len, at) = ((t1 - t0) * (view_bot - LIST_TOP) / all, (t1 - t0) * ui.scroll / all);
-        let x = if ui.no_preview { cw - 10.0 } else { cw - 286.0 };
+        let x = list_r - 10.0;
         rt.FillRectangle(&rect(x, t0 + at, x + 2.0, t0 + at + len), &bar);
     }
 
@@ -1304,7 +1365,10 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 Some(i) => {
                     if let Some(e) = ui.entries.get(i).cloned() {
                         if !p.is_empty() && p != e.name {
-                            let _ = std::fs::rename(full(&ui.path, &e), std::path::Path::new(&ui.path).join(&p));
+                            let (from, to) = (full(&ui.path, &e), std::path::Path::new(&ui.path).join(&p).display().to_string());
+                            if std::fs::rename(&from, &to).is_ok() {
+                                UNDO.lock().unwrap().push(Undo::Rename(from, to));
+                            }
                         }
                     }
                     load(&mut ui);
@@ -1450,6 +1514,11 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_MOUSEMOVE => {
             let (x, y) = dips(lp);
+            if let Some(k) = UI.with(|u| u.borrow().col_drag) {
+                resize_col(&mut COLX.lock().unwrap(), k, x);
+                redraw();
+                return LRESULT(0);
+            }
             let h = hit(x, y);
             if UI.with(|u| std::mem::replace(&mut u.borrow_mut().hover, h) != h) {
                 let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
@@ -1477,6 +1546,33 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 }
             });
             SetTimer(Some(hwnd), T_GLIDE, 8, None);
+            redraw();
+        }
+        WM_SETCURSOR if (lp.0 & 0xFFFF) as u32 == HTCLIENT => {
+            // the resize arrows over a column divider, as in Explorer
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let _ = ScreenToClient(hwnd, &mut pt);
+            let (x, y) = (pt.x as f32 / s, pt.y as f32 / s);
+            let details = UI.with(|u| u.try_borrow().map(|ui| eff_view(&ui) == 0).unwrap_or(false));
+            if details && (CMD..LIST_TOP).contains(&y) && divider_at(x).is_some() {
+                let _ = SetCursor(LoadCursorW(None, IDC_SIZEWE).ok());
+                return LRESULT(1);
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        WM_LBUTTONDOWN if {
+            let (x, y) = dips(lp);
+            UI.with(|u| u.try_borrow().map(|ui| eff_view(&ui) == 0).unwrap_or(false)) && (CMD..LIST_TOP).contains(&y) && divider_at(x).is_some()
+        } => {
+            let (x, _) = dips(lp);
+            let k = divider_at(x);
+            UI.with(|u| u.borrow_mut().col_drag = k);
+            SetCapture(hwnd);
+        }
+        WM_LBUTTONUP if UI.with(|u| u.try_borrow().map(|ui| ui.col_drag.is_some()).unwrap_or(false)) => {
+            UI.with(|u| u.borrow_mut().col_drag = None);
+            let _ = ReleaseCapture();
             redraw();
         }
         WM_LBUTTONDOWN => {
@@ -1578,6 +1674,54 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 (ui.path.clone(), item)
             });
             redraw();
+            // a recent file on Home: Windows' short menu first (Open, Open file location, Remove from Recent)
+            if folder == HOME {
+                if let Some(path) = item.clone().filter(|p| std::path::Path::new(p).is_file()) {
+                    if let Ok(m) = CreatePopupMenu() {
+                        let _ = AppendMenuW(m, MF_STRING, 1, w!("Open"));
+                        let _ = AppendMenuW(m, MF_STRING, 2, w!("Open file location"));
+                        let _ = AppendMenuW(m, MF_STRING, 3, w!("Remove from Recent"));
+                        let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+                        let _ = AppendMenuW(m, MF_STRING, 4, w!("Show more options"));
+                        let mut pt = POINT::default();
+                        let _ = GetCursorPos(&mut pt);
+                        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, None, hwnd, None).0;
+                        let _ = DestroyMenu(m);
+                        match cmd {
+                            1 => {
+                                let p = path.clone();
+                                std::thread::spawn(move || {
+                                    let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+                                    ShellExecuteW(None, w!("open"), &HSTRING::from(p), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+                                });
+                            }
+                            2 => {
+                                let dir = std::path::Path::new(&path).parent().map(|d| d.display().to_string()).unwrap_or_default();
+                                let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                                UI.with(|u| {
+                                    let mut ui = u.borrow_mut();
+                                    go(&mut ui, dir, true);
+                                    ui.sel = ui.entries.iter().position(|e| e.name == name);
+                                });
+                            }
+                            3 => {
+                                remove_recent(&path);
+                                *RECENT.lock().unwrap() = recent_files(20);
+                                UI.with(|u| load(&mut u.borrow_mut()));
+                            }
+                            4 => {
+                                let mut pt = POINT::default();
+                                let _ = GetCursorPos(&mut pt);
+                                context_menu(hwnd, &folder, Some(&path), pt);
+                                UI.with(|u| load(&mut u.borrow_mut()));
+                            }
+                            _ => {}
+                        }
+                        redraw();
+                        return LRESULT(0);
+                    }
+                }
+            }
             if (folder != THIS_PC && folder != HOME) || item.is_some() {
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
@@ -1593,6 +1737,13 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
                 match VIRTUAL_KEY(wp.0 as u16) {
                     VIRTUAL_KEY(0x54) if ctrl => new_tab(&mut ui), // Ctrl+T
+                    VIRTUAL_KEY(0x5A) if ctrl => {
+                        // Ctrl+Z: take back the last rename or new item made in this window
+                        if let Some(op) = UNDO.lock().unwrap().pop() {
+                            undo(&op);
+                        }
+                        load(&mut ui);
+                    }
                     VIRTUAL_KEY(0x4E) if ctrl && GetKeyState(VK_SHIFT.0 as i32) < 0 => {
                         // Ctrl+Shift+N: new folder, straight into renaming it
                         drop(ui);
@@ -1751,7 +1902,9 @@ unsafe fn command(hwnd: HWND, h: Hit, s: f32) {
             let Some((_, base, ext, bytes)) = (cmd as usize).checked_sub(1).and_then(|k| NEW_KINDS.get(k)) else { return };
             let name = new_name(&folder, base, ext);
             let path = std::path::Path::new(&folder).join(&name);
-            let _ = if ext.is_empty() { std::fs::create_dir(&path) } else { std::fs::write(&path, bytes) };
+            if (if ext.is_empty() { std::fs::create_dir(&path) } else { std::fs::write(&path, bytes) }).is_ok() {
+                UNDO.lock().unwrap().push(Undo::Created(path.display().to_string()));
+            }
             UI.with(|u| {
                 let mut ui = u.borrow_mut();
                 load(&mut ui);
@@ -1775,11 +1928,11 @@ unsafe fn command(hwnd: HWND, h: Hit, s: f32) {
                 let (ex, ey, ew) = UI.with(|u| {
                     let ui = u.borrow();
                     let ((cx, cy, cwid, chgt), _) = cell(eff_view(&ui), i, ui.entries.len(), list_width(&ui, rc.right as f32 / s));
-                    let (x, y) = (COLS[0].1 + cx, LIST_TOP + cy - ui.scroll);
+                    let (x, y) = (cols()[0].1 + cx, LIST_TOP + cy - ui.scroll);
                     match ui.view {
                         1 => (x + 4.0, y + chgt - 28.0, cwid - 8.0),
                         2 => (x + 24.0, y + 2.0, cwid - 30.0),
-                        _ => (COLS[0].1 + 24.0, y + 4.0, COLS[1].1 - COLS[0].1 - 32.0),
+                        _ => (cols()[0].1 + 24.0, y + 4.0, cols()[1].1 - cols()[0].1 - 32.0),
                     }
                 });
                 UI.with(|u| u.borrow_mut().renaming = Some(i));
@@ -1796,7 +1949,7 @@ unsafe fn command(hwnd: HWND, h: Hit, s: f32) {
         Hit::Cmd(6) => {
             if let Ok(m) = CreatePopupMenu() {
                 let (col, asc) = UI.with(|u| u.borrow().sort);
-                for (k, (name, _)) in COLS.iter().enumerate() {
+                for (k, (name, _)) in cols().iter().enumerate() {
                     let _ = AppendMenuW(m, if k == col { MF_STRING | MF_CHECKED } else { MF_STRING }, k + 1, &HSTRING::from(*name));
                 }
                 let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
@@ -2030,6 +2183,35 @@ pub fn take_request() -> Option<String> {
 
 #[cfg(test)]
 mod drive_tests {
+    #[test]
+    fn undo_rename_and_new_folder() {
+        let root = std::env::temp_dir().join(format!("sb-undo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let (a, b) = (root.join("a.txt"), root.join("b.txt"));
+        std::fs::write(&a, "x").unwrap();
+        std::fs::rename(&a, &b).unwrap();
+        assert!(super::undo(&super::Undo::Rename(a.display().to_string(), b.display().to_string())));
+        assert!(a.exists() && !b.exists());
+        let f = root.join("New folder");
+        std::fs::create_dir(&f).unwrap();
+        std::fs::write(f.join("kept.txt"), "data").unwrap();
+        assert!(!super::undo(&super::Undo::Created(f.display().to_string()))); // not empty: kept
+        std::fs::remove_file(f.join("kept.txt")).unwrap();
+        assert!(super::undo(&super::Undo::Created(f.display().to_string())));
+        assert!(!f.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn column_resize_moves_the_rest() {
+        let mut c = [174.0, 432.0, 576.0, 696.0, 776.0];
+        super::resize_col(&mut c, 1, 300.0); // Name narrower: the others follow
+        assert_eq!(c, [174.0, 300.0, 444.0, 564.0, 644.0]);
+        super::resize_col(&mut c, 2, 310.0); // never under 50 wide
+        assert_eq!(c[2], 350.0);
+    }
+
     #[test]
     fn subfolders_lists_dirs_only() {
         let root = std::env::temp_dir().join(format!("sb-tree-{}", std::process::id()));
