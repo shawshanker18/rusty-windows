@@ -377,8 +377,12 @@ fn media_cmd(id: i32) {
     });
 }
 
+/// Open a page, app or link: ours when we have one (Settings pages, Calculator, ...), else Windows'.
 pub(crate) fn open(uri: &str) {
     unsafe {
+        if crate::launcher::open_rust(uri) {
+            return;
+        }
         ShellExecuteW(None, w!("open"), &HSTRING::from(uri), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
     }
 }

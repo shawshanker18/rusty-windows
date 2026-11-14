@@ -425,7 +425,7 @@ unsafe fn other_monitor(h: HWND, right: bool) {
 
 pub fn hotkey(vk: u32, shift: bool) -> bool {
     let open = |s: PCWSTR| unsafe {
-        ShellExecuteW(None, w!("open"), s, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+        crate::quick::open(&s.to_string().unwrap_or_default()); // ours when we have it (Win+I: our Settings)
     };
     unsafe {
         match (vk as u8, shift) {

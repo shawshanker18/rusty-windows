@@ -2420,6 +2420,8 @@ pub fn page_for_uri(uri: &str) -> Option<&'static str> {
         "privacy" => "Privacy & security", "privacy-webcam" => "Camera", "privacy-microphone" => "Microphone", "privacy-location" => "Location",
         "privacy-speech" => "Speech privacy", "privacy-feedback" => "Diagnostics & feedback", "privacy-speechtyping" => "Inking & typing personalization",
         "developers" => "For developers", "windowsupdate" => "Windows Update", "windowsupdate-history" => "Update history",
+        "system" => "System", "apps" => "Apps", "accounts" => "Accounts", "time-language" => "Time & language", "gaming" => "Gaming",
+        "easeofaccess" | "accessibility" => "Accessibility", "focus" => "Focus", "home" => "Home",
         "datausage" => "Data usage", "videoplayback" => "Video playback", "backup" => "Windows backup", "storagerecommendations" => "Cleanup recommendations",
         "maps" => "Offline maps", "findmydevice" => "Find my device", "network-dialup" => "Dial-up", "energyrecommendations" => "Energy recommendations",
         "network-mobilehotspot" => "Mobile hotspot", "savedpasskeys" => "Passkeys", "crossdevice" => "Resume", "mobile-devices" => "Mobile devices",

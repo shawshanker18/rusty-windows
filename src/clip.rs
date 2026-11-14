@@ -354,7 +354,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             if st.off && y > HEAD {
                 drop(st);
                 hide(hwnd);
-                windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), w!("ms-settings:clipboard"), None, None, SW_SHOWNORMAL);
+                crate::quick::open("ms-settings:clipboard");
             } else if let Some(i) = row_at(&st, y) {
                 let pick = (st.items[i].0.clone(), st.target);
                 drop(st);

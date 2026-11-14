@@ -2381,6 +2381,9 @@ mod tests {
         assert_eq!(rust_app("Microsoft.Windows.Explorer"), Some(crate::FILES_ID));
         assert_eq!(rust_app(r"C:\Windows\explorer.exe"), None); // a full path is left to Windows
         assert_eq!(rust_app("ms-settings:display"), Some(crate::SETTINGS_ID)); // a page we have opens ours
+        for page in ["ms-settings:easeofaccess", "ms-settings:accounts", "ms-settings:batterysaver", "ms-settings:clipboard", "ms-settings:notifications", "ms-settings:network-mobilehotspot"] {
+            assert_eq!(rust_app(page), Some(crate::SETTINGS_ID), "{page}"); // Quick Settings, notifications, Win+I land here
+        }
         assert_eq!(rust_app("ms-settings:windowsdefender"), None); // one we don't goes to Windows
         assert_eq!(rust_app("chrome"), None);
     }
