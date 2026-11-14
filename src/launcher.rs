@@ -928,8 +928,9 @@ unsafe fn toggle(hwnd: HWND, mode: Mode) {
 }
 
 unsafe fn hide(hwnd: HWND) {
-    let _ = ShowWindow(hwnd, SW_HIDE);
     let _ = ShowWindow(pill(), SW_HIDE);
+    crate::flyout::slide(&[hwnd], false); // drops back behind the taskbar, like Windows' Start, then hides
+    let _ = ShowWindow(hwnd, SW_HIDE);
     crate::flyout::give_back();
     let _ = windows::Win32::System::ProcessStatus::K32EmptyWorkingSet(windows::Win32::System::Threading::GetCurrentProcess());
 }
