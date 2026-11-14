@@ -3792,6 +3792,7 @@ struct Ui {
     drag: Option<usize>,
     drag_vol: Option<(usize, usize)>, // a mixer slider being dragged: row, app
     drop: Option<(usize, Vec<String>, usize)>, // an open drop-down: its row, the options, the chosen one
+    focus: Option<usize>, // the row the keyboard is on (drawn with Windows' focus ring; a click hides it)
     vals: Vec<Val>,
     query: String,
     hits: Vec<(D2D_RECT_F, Hit)>,
@@ -3944,6 +3945,18 @@ thread_local! {
 }
 fn set_counts(vals: &[Val]) {
     COUNTS.with(|c| *c.borrow_mut() = vals.iter().map(|v| v.list.len() + v.list.iter().map(|l| l.1.matches('\n').count()).sum::<usize>()).collect());
+}
+
+/// The next row the keyboard can land on (things you can click), from `now` forward or back.
+pub fn next_focus(rows: &[Kind], now: Option<usize>, back: bool) -> Option<usize> {
+    let can = |k: &Kind| matches!(k, Kind::Link(_) | Kind::LinkBtn(..) | Kind::Expand(_) | Kind::Sub(_) | Kind::Choice(..) | Kind::Flat(..) | Kind::State(..) | Kind::Toggle(..) | Kind::ToggleMore(..));
+    let idx: Vec<usize> = rows.iter().enumerate().filter(|(_, k)| can(k)).map(|(i, _)| i).collect();
+    match (now, back) {
+        (None, false) => idx.first().copied(),
+        (None, true) => idx.last().copied(),
+        (Some(n), false) => idx.iter().copied().find(|&i| i > n).or(Some(n)),
+        (Some(n), true) => idx.iter().rev().copied().find(|&i| i < n).or(Some(n)),
+    }
 }
 
 fn row_rect(page: &Page, i: usize, cw: f32) -> D2D_RECT_F {
@@ -4628,6 +4641,11 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             }
             hits.push((r, Hit::Row(i)));
         }
+        if let Some(f) = ui.focus {
+            // Windows' keyboard focus ring: 2px white, rounded, just outside the card
+            let r = row_rect(page, f, cw);
+            rt.DrawRoundedRectangle(&rrect(rect(r.left - 3.0, r.top - 3.0, r.right + 3.0, r.bottom + 3.0), 7.0), &white, 2.0, None);
+        }
         rt.PopAxisAlignedClip();
         if enter < 1.0 {
             rt.SetTransform(&windows_numerics::Matrix3x2::identity());
@@ -4811,6 +4829,7 @@ fn go(page: usize) {
         ui.vals.clear();
         ui.query.clear();
         ui.drop = None;
+        ui.focus = None;
     });
     SCROLL.with(|sc| sc.set(0.0));
     GOAL.with(|g| g.set(None));
@@ -4937,6 +4956,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_LBUTTONDOWN => {
             let (x, y) = dips(lp);
             let _ = SetFocus(Some(hwnd));
+            UI.with(|u| u.borrow_mut().focus = None);
             if let Some(Hit::Vol(i, k)) = hit(x, y) {
                 SetCapture(hwnd);
                 UI.with(|u| u.borrow_mut().drag_vol = Some((i, k)));
@@ -5164,6 +5184,50 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 None => {}
             }
             redraw();
+        }
+        WM_KEYDOWN => {
+            let vk = wp.0 as u16;
+            let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+            match vk {
+                0x1B => {
+                    // Esc: an open list closes; else back to the parent page
+                    let had = UI.with(|u| u.borrow_mut().drop.take().is_some());
+                    if !had {
+                        let parent = UI.with(|u| pages().get(u.borrow().page).map(|p| p.parent).unwrap_or(""));
+                        if let Some(p) = page_index(parent) { go(p); }
+                    }
+                    redraw();
+                }
+                0x28 | 0x26 | 0x09 => {
+                    // Down / Up / Tab / Shift+Tab: to the next row you can act on, kept in view
+                    let back = vk == 0x26 || (vk == 0x09 && shift);
+                    let next = UI.with(|u| {
+                        let ui = u.borrow();
+                        let rows: Vec<Kind> = pages().get(ui.page).map(|p| p.rows.iter().map(|r| r.kind).collect()).unwrap_or_default();
+                        next_focus(&rows, ui.focus, back)
+                    });
+                    if let Some(f) = next {
+                        UI.with(|u| u.borrow_mut().focus = Some(f));
+                        let r = row_at(f);
+                        let mut rc = RECT::default();
+                        let _ = GetClientRect(hwnd, &mut rc);
+                        let view = rc.bottom as f32 / s;
+                        if r.top < 110.0 { SCROLL.with(|sc| sc.set((sc.get() - (110.0 - r.top)).max(0.0))); }
+                        if r.bottom > view - 16.0 { SCROLL.with(|sc| sc.set(sc.get() + (r.bottom - (view - 16.0)))); }
+                    }
+                    redraw();
+                }
+                0x0D | 0x20 => {
+                    // Enter / Space: what a click on that row does
+                    if let Some(f) = UI.with(|u| u.borrow().focus) {
+                        let r = row_at(f);
+                        let (x, y) = (((r.left + 40.0) * s) as isize, (((r.top + r.bottom) / 2.0) * s) as isize);
+                        let _ = PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), LPARAM((y << 16) | (x & 0xFFFF)));
+                    }
+                }
+                _ => return DefWindowProcW(hwnd, msg, wp, lp),
+            }
+            return LRESULT(0);
         }
         WM_MOUSEWHEEL => {
             let d = ((wp.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
@@ -5555,5 +5619,19 @@ mod apps_sort_tests {
         assert_eq!(v.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["A", "b", "c"]);
         super::sort_apps(&mut v, 1);
         assert_eq!(v[0].name, "c");
+    }
+}
+
+#[cfg(test)]
+mod focus_tests {
+    use super::Kind;
+    #[test]
+    fn keyboard_moves_between_actionable_rows() {
+        let rows = [Kind::Header, Kind::Sub("A"), Kind::Header, Kind::Sub("B"), Kind::Sub("C")];
+        assert_eq!(super::next_focus(&rows, None, false), Some(1));
+        assert_eq!(super::next_focus(&rows, Some(1), false), Some(3));
+        assert_eq!(super::next_focus(&rows, Some(4), false), Some(4));
+        assert_eq!(super::next_focus(&rows, Some(3), true), Some(1));
+        assert_eq!(super::next_focus(&rows, None, true), Some(4));
     }
 }
