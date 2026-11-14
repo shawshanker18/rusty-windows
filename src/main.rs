@@ -19,6 +19,7 @@ mod notepad;
 mod photos;
 mod taskmgr;
 mod terminal;
+mod menu;
 mod clock;
 mod notify;
 mod peek;

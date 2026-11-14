@@ -470,6 +470,16 @@ unsafe fn draw_home_top(ui: &mut Ui, rt: &ID2D1DCRenderTarget, dw: &IDWriteFacto
     Ok(())
 }
 
+/// Where a command-bar menu opens: at the pointer's x, just under the command bar (Windows drops these
+/// menus from their button).
+unsafe fn below_button(hwnd: HWND) -> (i32, i32) {
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let mut wr = POINT { x: 0, y: (CMD * GetDpiForWindow(hwnd) as f32 / 96.0) as i32 };
+    let _ = ClientToScreen(hwnd, &mut wr);
+    (pt.x - 16, wr.y + 2)
+}
+
 /// The left pane as shown: the places, with This PC's drives (unless folded) and every opened drive or
 /// folder followed by its subfolders, one level deeper each time.
 fn nav_rows(ui: &mut Ui) -> Vec<(String, String, u32, u32)> {
@@ -2052,17 +2062,15 @@ unsafe fn command(hwnd: HWND, h: Hit, s: f32) {
         }
         Hit::Cmd(0) if folder != THIS_PC && folder != HOME => {
             // like Windows: a menu of what can be made, then the new item's name is ready to type over
-            let Ok(m) = CreatePopupMenu() else { return };
-            for (k, (label, ..)) in NEW_KINDS.iter().enumerate() {
-                let _ = AppendMenuW(m, MF_STRING, k + 1, &HSTRING::from(*label));
+            let mut items: Vec<crate::menu::Item> = Vec::new();
+            for (k, (label, _, ext, _)) in NEW_KINDS.iter().enumerate() {
+                items.push(crate::menu::Item::new(k as u32 + 1, if ext.is_empty() { 0xE8B7 } else if *ext == ".zip" { 0xF012 } else { 0xE8A5 }, label));
                 if k == 0 {
-                    let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+                    items.push(crate::menu::Item::sep());
                 }
             }
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let cmd = TrackPopupMenu(m, TPM_RETURNCMD, pt.x, pt.y, None, hwnd, None).0;
-            let _ = DestroyMenu(m);
+            let (mx, my) = below_button(hwnd);
+            let cmd = crate::menu::pick(hwnd, items, mx, my).unwrap_or(0);
             let Some((_, base, ext, bytes)) = (cmd as usize).checked_sub(1).and_then(|k| NEW_KINDS.get(k)) else { return };
             let name = new_name(&folder, base, ext);
             let path = std::path::Path::new(&folder).join(&name);
@@ -2111,18 +2119,14 @@ unsafe fn command(hwnd: HWND, h: Hit, s: f32) {
             UI.with(|u| load(&mut u.borrow_mut()));
         }
         Hit::Cmd(6) => {
-            if let Ok(m) = CreatePopupMenu() {
+            {
                 let (col, asc) = UI.with(|u| u.borrow().sort);
-                for (k, (name, _)) in cols().iter().enumerate() {
-                    let _ = AppendMenuW(m, if k == col { MF_STRING | MF_CHECKED } else { MF_STRING }, k + 1, &HSTRING::from(*name));
-                }
-                let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
-                let _ = AppendMenuW(m, if asc { MF_STRING | MF_CHECKED } else { MF_STRING }, 10, w!("Ascending"));
-                let _ = AppendMenuW(m, if !asc { MF_STRING | MF_CHECKED } else { MF_STRING }, 11, w!("Descending"));
-                let mut pt = POINT::default();
-                let _ = GetCursorPos(&mut pt);
-                let cmd = TrackPopupMenu(m, TPM_RETURNCMD, pt.x, pt.y, None, hwnd, None).0;
-                let _ = DestroyMenu(m);
+                let mut items: Vec<crate::menu::Item> = cols().iter().enumerate().filter(|(_, c)| !c.0.is_empty()).map(|(k, (name, _))| crate::menu::Item::new(k as u32 + 1, 0, name).checked(k == col)).collect();
+                items.push(crate::menu::Item::sep());
+                items.push(crate::menu::Item::new(10, 0, "Ascending").checked(asc));
+                items.push(crate::menu::Item::new(11, 0, "Descending").checked(!asc));
+                let (mx, my) = below_button(hwnd);
+                let cmd = crate::menu::pick(hwnd, items, mx, my).unwrap_or(0) as i32;
                 UI.with(|u| {
                     let mut ui = u.borrow_mut();
                     match cmd {
@@ -2147,16 +2151,16 @@ unsafe fn command(hwnd: HWND, h: Hit, s: f32) {
             ui.no_preview = !ui.no_preview;
         }),
         Hit::Cmd(9) => {
-            if let Ok(m) = CreatePopupMenu() {
-                let _ = AppendMenuW(m, MF_STRING, 1, w!("Select all"));
-                let _ = AppendMenuW(m, MF_STRING, 2, w!("Select none"));
-                let _ = AppendMenuW(m, MF_STRING, 3, w!("Invert selection"));
-                let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
-                let _ = AppendMenuW(m, MF_STRING, 4, w!("Properties"));
-                let mut pt = POINT::default();
-                let _ = GetCursorPos(&mut pt);
-                let cmd = TrackPopupMenu(m, TPM_RETURNCMD, pt.x, pt.y, None, hwnd, None).0;
-                let _ = DestroyMenu(m);
+            {
+                let entries = vec![
+                    crate::menu::Item::new(1, 0xE8B3, "Select all"),
+                    crate::menu::Item::new(2, 0xE8E6, "Select none"),
+                    crate::menu::Item::new(3, 0xE746, "Invert selection"),
+                    crate::menu::Item::sep(),
+                    crate::menu::Item::new(4, 0xE946, "Properties"),
+                ];
+                let (mx, my) = below_button(hwnd);
+                let cmd = crate::menu::pick(hwnd, entries, mx, my).unwrap_or(0) as i32;
                 if cmd == 4 {
                     shell_verb(hwnd, &folder, &items, b"properties ");
                 }
@@ -2176,19 +2180,16 @@ unsafe fn command(hwnd: HWND, h: Hit, s: f32) {
             }
         }
         Hit::Cmd(7) => {
-            if let Ok(m) = CreatePopupMenu() {
+            {
                 let (hid, ext) = (show_hidden(), !hide_ext());
                 let view = UI.with(|u| u.borrow().view);
-                for (id, v, label) in [(11usize, 1u8, w!("Large icons")), (12, 2, w!("List")), (10, 0, w!("Details"))] {
-                    let _ = AppendMenuW(m, if view == v { MF_STRING | MF_CHECKED } else { MF_STRING }, id, label);
-                }
-                let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
-                let _ = AppendMenuW(m, if ext { MF_STRING | MF_CHECKED } else { MF_STRING }, 1, w!("File name extensions"));
-                let _ = AppendMenuW(m, if hid { MF_STRING | MF_CHECKED } else { MF_STRING }, 2, w!("Hidden items"));
-                let mut pt = POINT::default();
-                let _ = GetCursorPos(&mut pt);
-                let cmd = TrackPopupMenu(m, TPM_RETURNCMD, pt.x, pt.y, None, hwnd, None).0;
-                let _ = DestroyMenu(m);
+                let mut items: Vec<crate::menu::Item> = [(11u32, 1u8, 0xE739u32, "Large icons"), (12, 2, 0xE8FD, "List"), (10, 0, 0xE8EF, "Details")]
+                    .iter().map(|(id, v, g, label)| crate::menu::Item::new(*id, *g, label).checked(view == *v)).collect();
+                items.push(crate::menu::Item::sep());
+                items.push(crate::menu::Item::new(1, 0, "File name extensions").checked(ext));
+                items.push(crate::menu::Item::new(2, 0, "Hidden items").checked(hid));
+                let (mx, my) = below_button(hwnd);
+                let cmd = crate::menu::pick(hwnd, items, mx, my).unwrap_or(0) as i32;
                 match cmd {
                     1 => crate::qsx::set_reg_dword(ADVANCED, w!("HideFileExt"), ext as u32),
                     2 => crate::qsx::set_reg_dword(ADVANCED, w!("Hidden"), if hid { 2 } else { 1 }),

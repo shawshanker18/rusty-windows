@@ -1108,14 +1108,14 @@ unsafe fn entry_menu(hwnd: HWND, i: usize, at_button: bool) {
 
 /// Start's account menu, as Windows 11 has it: Change account settings, Lock, Sign out.
 unsafe fn user_menu(hwnd: HWND) {
-    let Ok(m) = CreatePopupMenu() else { return };
-    let _ = AppendMenuW(m, MF_STRING, 1, w!("Change account settings"));
-    let _ = AppendMenuW(m, MF_STRING, 2, w!("Lock"));
-    let _ = AppendMenuW(m, MF_STRING, 3, w!("Sign out"));
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
-    let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, None, hwnd, None).0;
-    let _ = DestroyMenu(m);
+    let items = vec![
+        crate::menu::Item::new(1, 0xE713, "Change account settings"),
+        crate::menu::Item::new(2, 0xE72E, "Lock"),
+        crate::menu::Item::new(3, 0xF3B1, "Sign out"),
+    ];
+    let cmd = crate::menu::pick_up(hwnd, items, pt.x, pt.y).unwrap_or(0);
     if cmd == 0 {
         return;
     }
@@ -1133,15 +1133,15 @@ unsafe fn user_menu(hwnd: HWND) {
 }
 
 unsafe fn power_menu(hwnd: HWND) {
-    let Ok(m) = CreatePopupMenu() else { return };
     // Windows 11's power menu: Sleep, Shut down, Restart (Lock is in the account menu)
-    let _ = AppendMenuW(m, MF_STRING, 2, w!("Sleep"));
-    let _ = AppendMenuW(m, MF_STRING, 3, w!("Shut down"));
-    let _ = AppendMenuW(m, MF_STRING, 4, w!("Restart"));
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
-    let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_RIGHTALIGN, pt.x, pt.y, None, hwnd, None).0;
-    let _ = DestroyMenu(m);
+    let items = vec![
+        crate::menu::Item::new(2, 0xE708, "Sleep"),
+        crate::menu::Item::new(3, 0xE7E8, "Shut down"),
+        crate::menu::Item::new(4, 0xE777, "Restart"),
+    ];
+    let cmd = crate::menu::pick_up(hwnd, items, pt.x - 120, pt.y).unwrap_or(0);
     if cmd == 0 {
         return;
     }
