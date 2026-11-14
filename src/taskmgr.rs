@@ -47,6 +47,27 @@ pub struct Proc {
     pub cpu_time: u64, // CPU time used since it started (100 ns)
     pub io_total: u64, // bytes read + written since it started
     pub session: u32,  // the sign-in session it runs in (Users page)
+    pub parent: u32,   // the process that started it
+    pub started: u64,  // when it started (100 ns since 1601; 0 unknown)
+}
+
+/// Processes that start everything (the shell, the service host...): a program they start is its own
+/// app, not part of theirs.
+const LAUNCHERS: [&str; 16] = ["explorer.exe", "svchost.exe", "services.exe", "wininit.exe", "winlogon.exe", "smss.exe", "csrss.exe", "sihost.exe",
+    "userinit.exe", "taskhostw.exe", "runtimebroker.exe", "dllhost.exe", "shellbits.exe", "system", "registry", "startmenuexperiencehost.exe"];
+
+/// The program a process belongs to, as Windows' Task Manager counts it: the oldest ancestor that is not
+/// a launcher (a game Lunar Client started belongs to Lunar Client; an app Explorer started to itself).
+pub fn owner_key(pid: u32, by_pid: &HashMap<u32, &Proc>) -> String {
+    let mut cur = by_pid[&pid];
+    for _ in 0..12 {
+        match by_pid.get(&cur.parent) {
+            // (a parent that started after its child is a newer process that got a dead one's id)
+            Some(up) if up.pid != cur.pid && (up.started == 0 || cur.started == 0 || up.started <= cur.started) && !LAUNCHERS.contains(&up.exe.to_lowercase().as_str()) => cur = up,
+            _ => break,
+        }
+    }
+    cur.exe.to_lowercase()
 }
 
 /// One row of the list: a program and its processes.
@@ -68,10 +89,13 @@ pub enum Sort { Name, Cpu, Mem }
 /// Group processes by program; `windowed` are pids that own a visible window (their program is an app).
 pub fn group(procs: &[Proc], windowed: &HashSet<u32>, names: &HashMap<String, String>, sort: Sort) -> Vec<Group> {
     let mut map: HashMap<String, Group> = HashMap::new();
+    let by_pid: HashMap<u32, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
+    let exe_of: HashMap<String, String> = procs.iter().map(|p| (p.exe.to_lowercase(), p.exe.clone())).collect();
     for p in procs {
-        let key = p.exe.to_lowercase();
+        let key = owner_key(p.pid, &by_pid);
+        let shown = exe_of.get(&key).cloned().unwrap_or_else(|| p.exe.clone());
         let g = map.entry(key.clone()).or_insert_with(|| Group {
-            name: names.get(&key).cloned().unwrap_or_else(|| p.exe.trim_end_matches(".exe").trim_end_matches(".EXE").to_string()),
+            name: names.get(&key).cloned().unwrap_or_else(|| shown.trim_end_matches(".exe").trim_end_matches(".EXE").to_string()),
             key,
             path: String::new(),
             app: false,
@@ -80,8 +104,10 @@ pub fn group(procs: &[Proc], windowed: &HashSet<u32>, names: &HashMap<String, St
             disk: 0.0,
             procs: Vec::new(),
         });
-        if g.path.is_empty() {
-            g.path = p.path.clone();
+        if g.path.is_empty() || p.exe.to_lowercase() == g.key {
+            if !p.path.is_empty() {
+                g.path = p.path.clone();
+            }
         }
         g.app |= windowed.contains(&p.pid);
         g.cpu += p.cpu;
@@ -155,19 +181,22 @@ impl Sampler {
                 let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(260);
                 let exe = String::from_utf16_lossy(&e.szExeFile[..n]);
                 if pid != 0 {
-                    let (mut cpu_t, mut mem, mut path, mut io) = (None, 0u64, String::new(), None);
+                    let (mut cpu_t, mut mem, mut path, mut io, mut started) = (None, 0u64, String::new(), None, 0u64);
                     if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
                         let (mut c, mut x, mut k, mut u) = Default::default();
                         if GetProcessTimes(h, &mut c, &mut x, &mut k, &mut u).is_ok() {
                             cpu_t = Some(ft(k) + ft(u));
+                            started = ft(c);
                         }
                         let mut ioc = IO_COUNTERS::default();
                         if GetProcessIoCounters(h, &mut ioc).is_ok() {
                             io = Some(ioc.ReadTransferCount + ioc.WriteTransferCount);
                         }
-                        let mut pmc = PROCESS_MEMORY_COUNTERS_EX::default();
-                        if GetProcessMemoryInfo(h, &mut pmc as *mut _ as *mut PROCESS_MEMORY_COUNTERS, std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32).is_ok() {
-                            mem = pmc.PrivateUsage as u64;
+                        // Windows' Memory column is the private working set (what is in RAM and only this
+                        // process's), not the larger commit charge
+                        let mut pmc = PROCESS_MEMORY_COUNTERS_EX2 { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32, ..Default::default() };
+                        if GetProcessMemoryInfo(h, &mut pmc as *mut _ as *mut PROCESS_MEMORY_COUNTERS, pmc.cb).is_ok() {
+                            mem = if pmc.PrivateWorkingSetSize > 0 { pmc.PrivateWorkingSetSize } else { pmc.PrivateUsage } as u64;
                         }
                         let mut buf = [0u16; 1024];
                         let mut len = buf.len() as u32;
@@ -196,7 +225,7 @@ impl Sampler {
                     }
                     let mut session = 0;
                     let _ = windows::Win32::System::RemoteDesktop::ProcessIdToSessionId(pid, &mut session);
-                    out.push(Proc { pid, exe, path, cpu, mem, disk, threads: e.cntThreads, cpu_time: cpu_t.unwrap_or(0), io_total: io.unwrap_or(0), session });
+                    out.push(Proc { pid, exe, path, cpu, mem, disk, threads: e.cntThreads, cpu_time: cpu_t.unwrap_or(0), io_total: io.unwrap_or(0), session, parent: e.th32ParentProcessID, started });
                 }
                 ok = Process32NextW(snap, &mut e).is_ok();
             }
@@ -1395,6 +1424,19 @@ pub unsafe fn snapshot(out: &str, sort: &str, page: &str) -> windows::core::Resu
 mod tests {
     use super::*;
     #[test]
+    fn children_count_with_the_app_that_started_them() {
+        let mut v = vec![p(10, "explorer.exe", 0.0, 1), p(20, "Lunar Client.exe", 0.2, 1), p(30, "javaw.exe", 37.5, 1), p(40, "notepad.exe", 1.0, 1)];
+        v[1].parent = 10; // Explorer started Lunar Client
+        v[2].parent = 20; // Lunar Client started the game
+        v[3].parent = 10;
+        let g = group(&v, &HashSet::new(), &HashMap::new(), Sort::Cpu);
+        let lunar = g.iter().find(|g| g.key == "lunar client.exe").unwrap();
+        assert_eq!(lunar.procs.len(), 2);
+        assert!((lunar.cpu - 37.7).abs() < 0.01);
+        assert!(g.iter().any(|g| g.key == "notepad.exe")); // Explorer's children stay their own
+        assert!(!g.iter().any(|g| g.key == "javaw.exe"));
+    }
+    #[test]
     fn new_page_texts() {
         assert_eq!(super::cpu_time_text(3_723 * 10_000_000), "1:02:03");
         assert_eq!(super::size_text(1536 * 1048576), "1.5 GB");
@@ -1402,7 +1444,7 @@ mod tests {
         assert_eq!(super::bits_text(8_000.0), "8.0 Kbps");
         assert_eq!(super::bits_text(2_500_000.0), "2.5 Mbps");
     }
-    fn p(pid: u32, exe: &str, cpu: f32, mem: u64) -> Proc { Proc { pid, exe: exe.into(), path: String::new(), cpu, mem, disk: 0.0, threads: 1, cpu_time: 0, io_total: 0, session: 1 } }
+    fn p(pid: u32, exe: &str, cpu: f32, mem: u64) -> Proc { Proc { pid, exe: exe.into(), path: String::new(), cpu, mem, disk: 0.0, threads: 1, cpu_time: 0, io_total: 0, session: 1, parent: 0, started: 0 } }
 
     #[test]
     fn groups_by_program() {

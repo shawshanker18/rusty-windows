@@ -490,6 +490,40 @@ fn uninstall_app(id: &str, name: &str) {
     }
 }
 
+/// "Download and install": Windows' update service does it (as Settings' button does); it needs an
+/// administrator, so Windows asks first.
+fn wu_install_item() -> Vec<crate::qsx::Item> {
+    vec![crate::qsx::Item { key: "wu-install".into(), name: "Download and install".into(), sub: "Windows Update downloads and installs what it found, in the background".into(), ..Default::default() }]
+}
+fn wu_install(_: &str, _: &str) {
+    unsafe { windows::Win32::UI::Shell::ShellExecuteW(None, w!("runas"), w!("UsoClient.exe"), w!("StartInteractiveScan"), PCWSTR::null(), SW_HIDE); }
+}
+
+/// Energy recommendations' "Apply all": screen off after 10 minutes and sleep after 30 at most (plugged
+/// in), dark mode, no screen saver - what Windows' button applies.
+fn energy_item() -> Vec<crate::qsx::Item> {
+    vec![crate::qsx::Item { key: "energy".into(), name: "Apply all recommendations".into(), sub: "Screen off after 10 minutes, sleep after 30, dark mode, no screen saver".into(), ..Default::default() }]
+}
+fn energy_apply(_: &str, _: &str) {
+    let screen = power_value(SUB_VIDEO, VIDEOIDLE, false).unwrap_or(0);
+    if screen == 0 || screen > 600 {
+        set_power_value(SUB_VIDEO, VIDEOIDLE, false, 600);
+    }
+    let sleep = power_value(SUB_SLEEP, STANDBYIDLE, false).unwrap_or(0);
+    if sleep == 0 || sleep > 1800 {
+        set_power_value(SUB_SLEEP, STANDBYIDLE, false, 1800);
+    }
+    let theme = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+    set_hkcu_u32(theme, "AppsUseLightTheme", 0);
+    set_hkcu_u32(theme, "SystemUsesLightTheme", 0);
+    unsafe {
+        let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, w!("Control Panel\\Desktop"), w!("SCRNSAVE.EXE"));
+        let _ = SystemParametersInfoW(SPI_SETSCREENSAVEACTIVE, 0, None, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+        // apps follow the new colours
+        let _ = SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, WPARAM(0), LPARAM(w!("ImmersiveColorSet").as_ptr() as isize), SMTO_ABORTIFHUNG, 200, None);
+    }
+}
+
 fn set_sender(id: &str, on: bool) {
     let v = on as u32;
     unsafe {
@@ -1440,9 +1474,19 @@ fn set_location_ok(on: bool) { set_consent("location", on) }
 // Accessibility > Text size: Windows' text scale (100-225%); apps pick it up when they next start
 reg_choice!(text_size, text_sizes, set_text_size, r"Software\Microsoft\Accessibility", "TextScaleFactor",
     [("100%", 100), ("110%", 110), ("125%", 125), ("150%", 150), ("175%", 175), ("200%", 200), ("225%", 225)], missing = 0);
-// Accessibility > Mouse pointer: read only (Windows applies a new pointer size through a private call)
+// Accessibility > Mouse pointer size, 1 to 15: the base size Windows draws cursors at (32 px plus 16 a
+// step), then the cursors reloaded so it shows at once
 fn pointer_size() -> String {
     format!("{}", hkcu_u32(r"Software\Microsoft\Accessibility", "CursorSize").unwrap_or(1))
+}
+fn pointer_size_v() -> f32 {
+    (hkcu_u32(r"Software\Microsoft\Accessibility", "CursorSize").unwrap_or(1).clamp(1, 15) - 1) as f32 / 14.0
+}
+fn set_pointer_size_v(v: f32) {
+    let n = (1.0 + v.clamp(0.0, 1.0) * 14.0).round() as u32;
+    set_hkcu_u32(r"Software\Microsoft\Accessibility", "CursorSize", n);
+    set_hkcu_u32(r"Control Panel\Cursors", "CursorBaseSize", 32 + (n - 1) * 16);
+    unsafe { let _ = SystemParametersInfoW(SPI_SETCURSORS, 0, None, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE); }
 }
 fn pointer_style() -> String {
     match hkcu_u32(r"Software\Microsoft\Accessibility", "CursorType").unwrap_or(0) { 1 => "Black", 2 => "Inverted", 6 => "Custom", _ => "White" }.into()
@@ -2479,6 +2523,7 @@ pub fn page_for_uri(uri: &str) -> Option<&'static str> {
         "developers" => "For developers", "windowsupdate" => "Windows Update", "windowsupdate-history" => "Update history",
         "system" => "System", "apps" => "Apps", "accounts" => "Accounts", "time-language" => "Time & language", "gaming" => "Gaming",
         "easeofaccess" | "accessibility" => "Accessibility", "focus" => "Focus", "home" => "Home",
+        "windowsupdate-action" => "Check for updates",
         "datausage" => "Data usage", "videoplayback" => "Video playback", "backup" => "Windows backup", "storagerecommendations" => "Cleanup recommendations",
         "maps" => "Offline maps", "findmydevice" => "Find my device", "network-dialup" => "Dial-up", "energyrecommendations" => "Energy recommendations",
         "network-mobilehotspot" => "Mobile hotspot", "savedpasskeys" => "Passkeys", "crossdevice" => "Resume", "mobile-devices" => "Mobile devices",
@@ -3795,7 +3840,7 @@ fn pages() -> Vec<Page> {
         ]),
         sub("Energy recommendations", "Power & battery", vec![
             r(0xE8BE, "Recommendations", "", Facts(energy_facts)),
-            r(0xE713, "Apply all", "In Windows' own page", Link("ms-settings:energyrecommendations")),
+            r(0, "", "", Actions(energy_item, "Apply all", energy_apply)),
         ]),
         sub("Troubleshoot", "System", vec![
             r(0, "", "", Actions(troubleshooters, "Run", run_troubleshooter)),
@@ -3863,8 +3908,8 @@ fn pages() -> Vec<Page> {
         ]),
         sub("Mouse pointer and touch", "Accessibility", vec![
             r(0xE7C9, "Mouse pointer style", "", Info(pointer_style)),
-            r(0xE7C9, "Size", "1 to 15", Info(pointer_size)),
-            r(0xE713, "Change the pointer's style and size", "In Windows' own page, which applies them straight away", Link("ms-settings:easeofaccess-mousepointer")),
+            r(0xE7C9, "Size", "1 to 15", Slider(pointer_size_v, set_pointer_size_v)),
+            r(0xE713, "Change the pointer's style", "In Windows' own page", Link("ms-settings:easeofaccess-mousepointer")),
         ]),
         sub("Contrast themes", "Accessibility", vec![
             r(0xE7A1, "Contrast themes", "Left Alt + left Shift + Print Screen turns them on and off", Info(contrast_text)),
@@ -3948,7 +3993,7 @@ fn pages() -> Vec<Page> {
         ]),
         sub("Check for updates", "Windows Update", vec![
             r(0, "", "", Actions(wu_available, "Check again", wu_check)),
-            r(0xE895, "Download and install", "In Windows' own page (installing needs an administrator)", Link("ms-settings:windowsupdate-action")),
+            r(0, "", "", Actions(wu_install_item, "Install", wu_install)),
         ]),
         sub("Windows Insider Program", "Windows Update", vec![
             r(0xF1AD, "Insider channel", "", Info(insider)),
@@ -4698,7 +4743,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                 let mut m = DWRITE_TEXT_METRICS::default();
                 l.GetMetrics(&mut m)?;
                 let br = rect(r.right - m.width.ceil() - 24.0, r.top + 27.0, r.right, r.top + 59.0);
-                // ponytail: the button opens Windows' own Update page; restarting or scanning from here comes later
+                // goes to our Check for updates page (its address maps there)
                 rt.FillRoundedRectangle(&rrect(br, 4.0), &b(if hover == Some(Hit::Open("ms-settings:windowsupdate-action")) { 0x47B1E8 } else { 0x4CC2FF })?);
                 let centered = fmt(14.0, n, ui_font)?;
                 centered.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
