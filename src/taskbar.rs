@@ -862,15 +862,13 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let on = ST.with(|s| hit_test(&s.borrow(), w, x, y));
             if on.is_none() {
                 // an empty part of the bar: Windows' own short menu
-                if let Ok(m) = CreatePopupMenu() {
-                    let _ = AppendMenuW(m, MF_STRING, 1, w!("Task Manager"));
-                    let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
-                    let _ = AppendMenuW(m, MF_STRING, 2, w!("Taskbar settings"));
+                {
                     let mut pt = POINT::default();
                     let _ = GetCursorPos(&mut pt);
-                    crate::flyout::force_foreground(hwnd);
-                    let pick = TrackPopupMenu(m, TPM_RETURNCMD | TPM_BOTTOMALIGN, pt.x, pt.y, None, hwnd, None).0;
-                    let _ = DestroyMenu(m);
+                    let mut bar = RECT::default();
+                    let _ = GetWindowRect(hwnd, &mut bar);
+                    let items = vec![crate::menu::Item::new(1, 0xE9D9, "Task Manager"), crate::menu::Item::sep(), crate::menu::Item::new(2, 0xE713, "Taskbar settings")];
+                    let pick = crate::menu::pick_up(hwnd, items, pt.x, bar.top - 4).unwrap_or(0);
                     match pick {
                         1 => { crate::launcher::open_rust("taskmgr"); }
                         2 => { crate::launcher::open_rust("ms-settings:taskbar"); }
@@ -885,31 +883,33 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     st.apps.get(i).map(|a| (a.windows.clone(), a.icon.clone(), a.key.clone(), st.pins.iter().flatten().any(|p| p.0 == a.key))).unwrap_or_default()
                 });
                 crate::peek::hover(None);
-                if let Ok(m) = CreatePopupMenu() {
+                {
                     // like Windows' jump list: the app's recent items, the app itself (opens a new window), then Close
+                    let mut items: Vec<crate::menu::Item> = Vec::new();
                     let recent = wins.first().map(|h| jump_list(&app_id(*h, &launch), 8)).unwrap_or_default();
                     if !recent.is_empty() {
-                        let _ = AppendMenuW(m, MF_STRING | MF_GRAYED, 0, w!("Recent"));
+                        items.push(crate::menu::Item { enabled: false, ..crate::menu::Item::new(9999, 0, "Recent") });
                         for (k, (label, _)) in recent.iter().enumerate() {
-                            let _ = AppendMenuW(m, MF_STRING, 100 + k, &windows::core::HSTRING::from(label.as_str()));
+                            items.push(crate::menu::Item::new(100 + k as u32, 0xE8A5, label));
                         }
-                        let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+                        items.push(crate::menu::Item::sep());
                     }
                     let name = wins.first().map(|h| app_name(*h, &launch)).unwrap_or_default();
                     if !launch.is_empty() && !name.is_empty() {
-                        let _ = AppendMenuW(m, MF_STRING, 2, &windows::core::HSTRING::from(name));
-                        let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+                        items.push(crate::menu::Item::new(2, 0xE8A7, &name));
+                        items.push(crate::menu::Item::sep());
                     }
                     if !launch.is_empty() {
-                        let _ = AppendMenuW(m, MF_STRING, 3, if pinned { w!("Unpin from taskbar") } else { w!("Pin to taskbar") });
+                        items.push(crate::menu::Item::new(3, if pinned { 0xE77A } else { 0xE718 }, if pinned { "Unpin from taskbar" } else { "Pin to taskbar" }));
                     }
                     if !wins.is_empty() {
-                        let _ = AppendMenuW(m, MF_STRING, 1, if wins.len() > 1 { w!("Close all windows") } else { w!("Close window") });
+                        items.push(crate::menu::Item::new(1, 0xE711, if wins.len() > 1 { "Close all windows" } else { "Close window" }));
                     }
                     let mut pt = POINT::default();
                     let _ = GetCursorPos(&mut pt);
-                    crate::flyout::force_foreground(hwnd); // menus need a foreground owner to close properly
-                    match TrackPopupMenu(m, TPM_RETURNCMD | TPM_BOTTOMALIGN, pt.x, pt.y, None, hwnd, None).0 {
+                    let mut bar = RECT::default();
+                    let _ = GetWindowRect(hwnd, &mut bar);
+                    match crate::menu::pick_up(hwnd, items, pt.x - 40, bar.top - 4).unwrap_or(0) {
                         1 => {
                             for h in wins {
                                 let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -933,7 +933,6 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         }
                         _ => {}
                     }
-                    let _ = DestroyMenu(m);
                 }
             }
         }
