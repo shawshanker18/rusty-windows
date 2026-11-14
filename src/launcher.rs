@@ -203,7 +203,6 @@ struct State {
 thread_local! {
     static ST: RefCell<State> = RefCell::new(State::default());
     static SHOWN_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
-    static OPEN_ANIM: std::cell::Cell<Option<(Instant, i32)>> = const { std::cell::Cell::new(None) };
 }
 
 fn now() -> u64 {
@@ -910,12 +909,10 @@ unsafe fn toggle(hwnd: HWND, mode: Mode) {
         (wa.left + wa.right - w) / 2
     };
     let rest = wa.bottom - h - (GAP * s).round() as i32;
-    // rises from behind the taskbar like Windows' Start (curve measured from film: crate::flyout::open_offset)
-    let first = (crate::flyout::open_offset(0.0) * s).round() as i32;
-    let _ = SetWindowRgn(hwnd, Some(CreateRectRgn(0, 0, w, (wa.bottom - rest - first).clamp(0, h))), false);
-    let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, rest + first, w, h, SWP_SHOWWINDOW);
-    OPEN_ANIM.with(|a| a.set(Some((Instant::now(), rest))));
-    SetTimer(Some(hwnd), T_OPEN, 8, None);
+    // placed at its resting place, invisible until the slide (which paints it whole, then raises it from
+    // behind the taskbar, frame-paced: the curve measured from film, crate::flyout::open_offset)
+    crate::flyout::before_slide(hwnd);
+    let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, rest, w, h, SWP_SHOWWINDOW);
     SHOWN_AT.with(|t| t.set(Some(Instant::now())));
     if mode == Mode::Search && sb[2] > sb[0] {
         // our pill sits exactly on the taskbar search box: you type there, like Windows
@@ -924,7 +921,7 @@ unsafe fn toggle(hwnd: HWND, mode: Mode) {
     }
     crate::flyout::force_foreground(hwnd);
     let _ = SetFocus(Some(hwnd));
-    let _ = InvalidateRect(Some(hwnd), None, false);
+    crate::flyout::slide(&[hwnd], true);
     if stale {
         spawn_loader(Some(hwnd));
     }
@@ -1249,26 +1246,6 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     let _ = KillTimer(Some(hwnd), T_SCROLL);
                 }
                 redraw();
-            }
-            T_OPEN => {
-                let Some((t0, rest)) = OPEN_ANIM.with(|a| a.get()) else {
-                    let _ = KillTimer(Some(hwnd), T_OPEN);
-                    return LRESULT(0);
-                };
-                let s = GetDpiForWindow(hwnd) as f32 / 96.0;
-                let off = (crate::flyout::open_offset(t0.elapsed().as_secs_f32() * 1000.0) * s).round() as i32;
-                let mut r = RECT::default();
-                let _ = GetWindowRect(hwnd, &mut r);
-                let mut wa = RECT::default();
-                let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut wa as *mut _ as *mut c_void), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
-                let (w, h) = (r.right - r.left, r.bottom - r.top);
-                // the part below the top of the taskbar is cut off while it rises
-                let _ = SetWindowRgn(hwnd, if off > 0 { Some(CreateRectRgn(0, 0, w, (wa.bottom - rest - off).clamp(0, h))) } else { None }, true);
-                let _ = SetWindowPos(hwnd, None, r.left, rest + off, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-                if off == 0 {
-                    OPEN_ANIM.with(|a| a.set(None));
-                    let _ = KillTimer(Some(hwnd), T_OPEN);
-                }
             }
             _ => {}
         },

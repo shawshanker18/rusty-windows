@@ -789,6 +789,13 @@ pub unsafe fn before_slide(h: windows::Win32::Foundation::HWND) {
     }
 }
 
+/// Hide a window from view without hiding it (DWM cloak): it is still laid out and painted, so it can be
+/// drawn whole before it appears.
+pub unsafe fn cloak(h: windows::Win32::Foundation::HWND, on: bool) {
+    let v = windows::core::BOOL::from(on);
+    let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(h, windows::Win32::Graphics::Dwm::DWMWA_CLOAK, &v as *const _ as *const c_void, 4);
+}
+
 pub unsafe fn slide(wins: &[windows::Win32::Foundation::HWND], open: bool) {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Gdi::{InvalidateRect, SetWindowRgn, UpdateWindow};
@@ -803,22 +810,26 @@ pub unsafe fn slide(wins: &[windows::Win32::Foundation::HWND], open: bool) {
     let tray = FindWindowW(windows::core::w!("Shell_TrayWnd"), None).ok();
     let off0 = ((if open { open_offset(0.0) } else { close_offset(0.0) }) * scale).round() as i32;
     for (h, r) in &rest {
+        // painted whole once, at its resting place and hidden from view (cloaked: DWM still keeps what it
+        // paints); the slide then only moves it - no paint per step, so no step can stall
         let _ = SetWindowRgn(*h, None, false);
+        if open {
+            cloak(*h, true);
+            let _ = SetWindowPos(*h, tray, r.left, r.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+            let _ = InvalidateRect(Some(*h), None, false);
+            let _ = UpdateWindow(*h);
+        }
         let _ = SetWindowPos(*h, tray, r.left, r.top + off0, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
-        let _ = InvalidateRect(Some(*h), None, false);
-        let _ = UpdateWindow(*h);
+        if open {
+            cloak(*h, false);
+        }
     }
     let t0 = std::time::Instant::now();
     loop {
         let ms = t0.elapsed().as_secs_f32() * 1000.0;
         let off = ((if open { open_offset(ms) } else { close_offset(ms) }) * scale).round() as i32;
         for (h, r) in &rest {
-            let _ = SetWindowPos(*h, None, r.left, r.top + off, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-            if open {
-                // the part that started below the screen's edge was never painted: paint as it comes into view
-                let _ = InvalidateRect(Some(*h), None, false);
-                let _ = UpdateWindow(*h);
-            }
+            let _ = SetWindowPos(*h, None, r.left, r.top + off, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
         }
         let _ = windows::Win32::Graphics::Dwm::DwmFlush();
         if ms >= total {
