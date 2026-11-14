@@ -221,6 +221,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     if let Ok(f) = D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) {
                         let props = D2D1_RENDER_TARGET_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE }, r#type: crate::flyout::rt_type(), ..Default::default() };
                         st.rt = f.CreateDCRenderTarget(&props).ok();
+                        if let Some(rt) = &st.rt { crate::flyout::crisp_text(rt); }
                         if let Some(rt) = &st.rt { rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE); }
                         st.dw = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok();
                     }

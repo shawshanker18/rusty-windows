@@ -372,6 +372,7 @@ unsafe fn make_gfx() -> windows::core::Result<Gfx> {
         ..Default::default()
     };
     let rt = f.CreateDCRenderTarget(&props)?;
+    crate::flyout::crisp_text(&rt);
     rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
     let fmt = |name, size, weight, center: bool| -> windows::core::Result<IDWriteTextFormat> {
@@ -911,5 +912,20 @@ pub(crate) unsafe fn tooltip(bar: HWND, text: Option<String>, above: bool) {
         None => {
             SendMessageW(tip, TTM_TRACKACTIVATE, Some(WPARAM(0)), Some(LPARAM(&ti as *const _ as isize)));
         }
+    }
+}
+
+/// Text the way Windows' own shell draws it: grayscale, but snapped to the pixel grid (hinted), so stems
+/// are one sharp pixel instead of a soft two-pixel smear. Unhinted DirectWrite text read as "blurry".
+pub(crate) unsafe fn crisp_text(rt: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget) {
+    use windows::Win32::Graphics::DirectWrite::*;
+    let Ok(dw) = DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) else { return };
+    let mode = match std::env::var("SHELLBITS_TEXT_MODE").ok().as_deref() {
+        Some("natural") => DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+        Some("classic") => DWRITE_RENDERING_MODE_GDI_CLASSIC,
+        _ => DWRITE_RENDERING_MODE_GDI_NATURAL,
+    };
+    if let Ok(p) = dw.CreateCustomRenderingParams(1.8, 1.0, 0.0, DWRITE_PIXEL_GEOMETRY_FLAT, mode) {
+        rt.SetTextRenderingParams(&p);
     }
 }

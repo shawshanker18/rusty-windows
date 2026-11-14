@@ -169,6 +169,7 @@ unsafe fn render(st: &State, w: i32, h: i32, opaque_bg: bool) -> windows::core::
         ..Default::default()
     };
     let rt = f.CreateDCRenderTarget(&props)?;
+    crate::flyout::crisp_text(&rt);
     rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
     let fmt = dw.CreateTextFormat(w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12.0, w!("en-us"))?;

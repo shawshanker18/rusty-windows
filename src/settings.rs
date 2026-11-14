@@ -4724,6 +4724,7 @@ unsafe fn make_gfx() -> windows::core::Result<(ID2D1DCRenderTarget, IDWriteFacto
         ..Default::default()
     };
     let rt = f.CreateDCRenderTarget(&props)?;
+    crate::flyout::crisp_text(&rt);
     rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     Ok((rt, DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?))
 }

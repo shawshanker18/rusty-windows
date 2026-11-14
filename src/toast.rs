@@ -207,6 +207,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         ..Default::default()
                     };
                     let rt = f.CreateDCRenderTarget(&props)?;
+                    crate::flyout::crisp_text(&rt);
                     rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                     rt.BindDC(mem, &rc)?;
                     let dpi = GetDpiForWindow(hwnd) as f32;

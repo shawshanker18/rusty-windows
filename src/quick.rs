@@ -464,6 +464,7 @@ unsafe fn make_gfx() -> windows::core::Result<Gfx> {
         ..Default::default()
     };
     let rt = f.CreateDCRenderTarget(&props)?;
+    crate::flyout::crisp_text(&rt);
     rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
     let fmt = |name, size, weight, align| -> windows::core::Result<IDWriteTextFormat> {

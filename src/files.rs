@@ -62,6 +62,8 @@ enum Hit {
     TabX(usize),
     NewTab,
     Twist(usize), // a left-pane chevron: open / fold that row (index into Ui::nav)
+    Rec(usize),     // a Recommended card on Home (index into RECENT)
+    HomeTab(usize), // Home's chips: Recent, Favorites, Shared
 }
 
 #[derive(Default)]
@@ -205,7 +207,9 @@ fn want_thumb(key: String, path: String) {
             let next = THUMB_QUEUE.lock().unwrap().pop(); // newest first: what is on screen now
             let Some((key, path)) = next else { break };
             // "i16:" keys are the 16px list icons, the rest 48px icons / thumbnails
-            let im = if key.starts_with("i16:") {
+            let im = if key.starts_with("i32:") {
+                image(&path, 32, SIIGBF_ICONONLY).unwrap_or((0, 0, Vec::new()))
+            } else if key.starts_with("i16:") {
                 image(&path, 16, SIIGBF_ICONONLY).filter(|i| i.0 == 16 && i.1 == 16).unwrap_or((0, 0, Vec::new()))
             } else {
                 image(&path, 48, SIIGBF_RESIZETOFIT).unwrap_or((0, 0, Vec::new()))
@@ -230,6 +234,7 @@ pub fn cell(view: u8, i: usize, n: usize, width: f32) -> ((f32, f32, f32, f32), 
         1 => (104.0, 112.0),
         2 => (260.0, 24.0),
         3 => (254.0, 56.0), // This PC's drive tiles: 250x52 with 4 between (measured from Windows' own)
+        _ if ON_HOME.load(Relaxed) => (width, 44.0), // Home's rows: a 32px icon, name over folder
         _ => (width, ROW),
     };
     let cols = if view == 0 { 1 } else { ((width / w).floor() as usize).max(1) };
@@ -375,6 +380,96 @@ pub fn undo(op: &Undo) -> bool {
     }
 }
 
+/// Home's top part, measured from Windows 11's: a folding "Recommended" heading, cards for the files
+/// you opened most recently (228x190, 240 apart: a light band with why it is there and when, the
+/// file's picture, a band with its name and folder), then the Recent / Favorites / Shared chips.
+unsafe fn draw_home_top(ui: &mut Ui, rt: &ID2D1DCRenderTarget, dw: &IDWriteFactory, hover: Option<Hit>, list_r: f32, hits: &mut Vec<(D2D_RECT_F, Hit)>) -> windows::core::Result<()> {
+    struct F { icons10: IDWriteTextFormat, icons16: IDWriteTextFormat, semi: IDWriteTextFormat, semi_small: IDWriteTextFormat, small: IDWriteTextFormat, ui9: IDWriteTextFormat }
+    let mk = |family: windows::core::PCWSTR, size: f32, weight: DWRITE_FONT_WEIGHT| -> windows::core::Result<IDWriteTextFormat> {
+        let f = dw.CreateTextFormat(family, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"))?;
+        f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() };
+        f.SetTrimming(&trim, &dw.CreateEllipsisTrimmingSign(&f)?)?;
+        Ok(f)
+    };
+    let (ic, tx) = (w!("Segoe Fluent Icons"), w!("Segoe UI Variable Text"));
+    let g = F { icons10: mk(ic, 10.0, DWRITE_FONT_WEIGHT_NORMAL)?, icons16: mk(ic, 16.0, DWRITE_FONT_WEIGHT_NORMAL)?, semi: mk(tx, 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?, semi_small: mk(tx, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?, small: mk(tx, 12.0, DWRITE_FONT_WEIGHT_NORMAL)?, ui9: mk(tx, 12.0, DWRITE_FONT_WEIGHT_NORMAL)? };
+    let b = |c: u32| rt.CreateSolidColorBrush(&rgb(c), None);
+    let txt = |s: &str, f: &IDWriteTextFormat, r: D2D_RECT_F, br: &ID2D1SolidColorBrush| {
+        rt.DrawText(&utf16(s), f, &r, br, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+    };
+    let (white, dim) = (b(0xFFFFFF)?, b(0xC5C5C5)?);
+    let x0 = NAVW + 60.0;
+    rt.PushAxisAlignedClip(&rect(NAVW + 1.0, CMD, list_r, CMD + HOME_EXTRA + 8.0), D2D1_ANTIALIAS_MODE_ALIASED);
+    txt("\u{E70D}", &g.icons10, rect(x0 - 32.0, CMD + 12.0, x0 - 16.0, CMD + 38.0), &dim);
+    txt("Recommended", &g.semi, rect(x0, CMD + 12.0, x0 + 300.0, CMD + 38.0), &white);
+    let recent = RECENT.lock().unwrap().clone();
+    for (k, (name, path, _, when)) in recent.iter().take(4).enumerate() {
+        let c = rect(x0 + k as f32 * 240.0, CMD + 54.0, x0 + k as f32 * 240.0 + 228.0, CMD + 244.0);
+        if c.right > list_r - 8.0 {
+            break; // only whole cards, as Windows shows them
+        }
+        let on = hover == Some(Hit::Rec(k));
+        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: c, radiusX: 4.0, radiusY: 4.0 }, &b(if on { 0x2D2D2D } else { 0x252525 })?);
+        rt.FillRectangle(&rect(c.left, c.top + 47.0, c.right, c.top + 141.0), &b(if on { 0x313131 } else { 0x292929 })?);
+        txt("\u{E8A7}", &g.icons16, rect(c.left + 12.0, c.top + 8.0, c.left + 32.0, c.top + 40.0), &b(0x4CC2FF)?);
+        txt("You recently opened this", &g.small, rect(c.left + 44.0, c.top + 6.0, c.right - 8.0, c.top + 24.0), &white);
+        txt(&date_text(*when), &g.small, rect(c.left + 44.0, c.top + 23.0, c.right - 8.0, c.top + 41.0), &dim);
+        // the file's own big picture (or icon), made on the worker thread like the icons view's
+        let bk = format!("big:{path}");
+        take_done(ui);
+        if !ui.big.contains_key(&bk) {
+            ui.big.insert(bk.clone(), (0, 0, Vec::new()));
+            want_thumb(bk.clone(), path.clone());
+        }
+        if let Some((w_, h_, px)) = ui.big.get(&bk).filter(|x| x.0 > 0) {
+            let bp = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0 };
+            if let Ok(bm) = rt.CreateBitmap(D2D_SIZE_U { width: *w_, height: *h_ }, Some(px.as_ptr() as *const c_void), w_ * 4, &bp) {
+                let (cx, cy) = ((c.left + c.right) / 2.0, c.top + 94.0);
+                rt.DrawBitmap(&bm, Some(&rect(cx - *w_ as f32 / 2.0, cy - *h_ as f32 / 2.0, cx + *w_ as f32 / 2.0, cy + *h_ as f32 / 2.0)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+            }
+        }
+        let sk = format!("i16:{path}");
+        if !ui.icons.contains_key(path.as_str()) {
+            ui.icons.insert(path.clone(), Vec::new());
+            want_thumb(sk, path.clone());
+        }
+        if let Some(px) = ui.icons.get(path.as_str()).filter(|p| p.len() == 16 * 16 * 4) {
+            let bp = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0 };
+            if let Ok(bm) = rt.CreateBitmap(D2D_SIZE_U { width: 16, height: 16 }, Some(px.as_ptr() as *const c_void), 64, &bp) {
+                crate::flyout::draw_icon(rt, &bm, c.left + 14.0, c.top + 160.0, 16.0);
+            }
+        }
+        txt(name, &g.semi_small, rect(c.left + 44.0, c.top + 150.0, c.right - 10.0, c.top + 168.0), &white);
+        let folder = std::path::Path::new(path).parent().and_then(|d| d.file_name()).map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
+        txt(&folder, &g.small, rect(c.left + 44.0, c.top + 167.0, c.right - 10.0, c.top + 185.0), &dim);
+        hits.push((c, Hit::Rec(k)));
+    }
+    // the cards' scroll arrows, at the right of the heading
+    for (k, glyph) in ["\u{E76B}", "\u{E76C}"].iter().enumerate() {
+        let r = rect(list_r - 92.0 + k as f32 * 36.0, CMD + 9.0, list_r - 60.0 + k as f32 * 36.0, CMD + 41.0);
+        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 4.0, radiusY: 4.0 }, &b(0x2B2B2B)?);
+        txt(glyph, &g.icons10, r, &white);
+    }
+    // chips: Recent (on), Favorites, Shared
+    txt("\u{E70D}", &g.icons10, rect(x0 - 32.0, CMD + 271.0, x0 - 16.0, CMD + 301.0), &dim);
+    let tab = HOME_TAB.load(Relaxed);
+    let mut cx = x0;
+    for (k, (glyph, label, w)) in [("\u{E823}", "Recent", 90.0), ("\u{E734}", "Favorites", 101.0), ("\u{E716}", "Shared", 89.0)].iter().enumerate() {
+        let r = rect(cx, CMD + 271.0, cx + w, CMD + 301.0);
+        let on = tab == k;
+        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 15.0, radiusY: 15.0 }, &b(if on { 0x4CC2FF } else if hover == Some(Hit::HomeTab(k)) { 0x353535 } else { 0x2D2D2D })?);
+        let fg = b(if on { 0x000000 } else { 0xFFFFFF })?;
+        txt(glyph, &g.icons16, rect(r.left + 12.0, r.top, r.left + 32.0, r.bottom), &fg);
+        txt(label, &g.ui9, rect(r.left + 36.0, r.top, r.right - 6.0, r.bottom), &fg);
+        hits.push((r, Hit::HomeTab(k)));
+        cx += w + 9.0;
+    }
+    rt.PopAxisAlignedClip();
+    Ok(())
+}
+
 /// The left pane as shown: the places, with This PC's drives (unless folded) and every opened drive or
 /// folder followed by its subfolders, one level deeper each time.
 fn nav_rows(ui: &mut Ui) -> Vec<(String, String, u32, u32)> {
@@ -475,11 +570,18 @@ pub fn list(path: &str) -> Vec<Entry> {
         return drives();
     }
     if path == HOME {
-        // your pinned folders, then the files you opened most recently (like Windows' Home)
-        let mut v: Vec<Entry> = PINNED.lock().unwrap().iter().map(|(n, _)| Entry { name: n.clone(), dir: true, size: 0, modified: 0, kind: "File folder".into() }).collect();
-        let mut types = HashMap::new();
-        v.extend(RECENT.lock().unwrap().iter().map(|(n, p, size, when)| Entry { name: n.clone(), dir: false, size: *size, modified: *when, kind: type_name(p, false, &mut types) }));
-        return v;
+        // the files you opened most recently, newest first, with the folder each is in (Windows 11's Home;
+        // your pinned folders are in the left pane, as there)
+        if HOME_TAB.load(Relaxed) != 0 {
+            return Vec::new(); // Favorites / Shared: nothing kept on this PC for them
+        }
+        return RECENT.lock().unwrap().iter().map(|(n, p, size, when)| Entry {
+            name: n.clone(),
+            dir: false,
+            size: *size,
+            modified: *when,
+            kind: std::path::Path::new(p).parent().and_then(|d| d.file_name()).map(|d| d.to_string_lossy().to_string()).unwrap_or_default(),
+        }).collect();
     }
     let mut types = HashMap::new();
     let mut out = Vec::new();
@@ -568,6 +670,7 @@ pub fn parent(path: &str) -> String {
 // ======================= navigation =======================
 
 fn load(ui: &mut Ui) {
+    ON_HOME.store(ui.path == HOME, Relaxed);
     ui.all = list(&ui.path);
     refilter(ui);
     ui.scroll = 0.0;
@@ -802,13 +905,30 @@ const STATUS: f32 = 24.0;
 /// Column left edges (Name, Date modified, Type, Size) and the right edge of the last: Explorer's
 /// defaults, changed by dragging a divider in the header.
 static COLX: std::sync::Mutex<[f32; 5]> = std::sync::Mutex::new([174.0, 432.0, 576.0, 696.0, 776.0]);
+/// Home's columns, measured from Windows' (Name text at 251, Date accessed at 474).
+static HOME_COLX: std::sync::Mutex<[f32; 5]> = std::sync::Mutex::new([235.0, 462.0, 577.0, 693.0, 800.0]);
 const COL_NAMES: [&str; 4] = ["Name", "Date modified", "Type", "Size"];
+const HOME_COL_NAMES: [&str; 4] = ["Name", "Date accessed", "Account", "Activity"];
+/// The window is showing Home (set when a folder loads): Home's own columns and layout apply.
+static ON_HOME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Home's chips: 0 Recent, 1 Favorites, 2 Shared.
+static HOME_TAB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// How far Home's list sits below a folder's (the Recommended cards and the chips above it).
+const HOME_EXTRA: f32 = 322.0;
+fn colx() -> std::sync::MutexGuard<'static, [f32; 5]> {
+    if ON_HOME.load(Relaxed) { HOME_COLX.lock().unwrap() } else { COLX.lock().unwrap() }
+}
 fn cols() -> [(&'static str, f32); 4] {
-    let c = *COLX.lock().unwrap();
-    [(COL_NAMES[0], c[0]), (COL_NAMES[1], c[1]), (COL_NAMES[2], c[2]), (COL_NAMES[3], c[3])]
+    let c = *colx();
+    let n = if ON_HOME.load(Relaxed) { HOME_COL_NAMES } else { COL_NAMES };
+    [(n[0], c[0]), (n[1], c[1]), (n[2], c[2]), (n[3], c[3])]
 }
 fn cols_end() -> f32 {
-    COLX.lock().unwrap()[4]
+    colx()[4]
+}
+/// The extra drop of the list on Home in the details view (0 elsewhere).
+fn extra(ui: &Ui) -> f32 {
+    if ui.path == HOME && eff_view(ui) == 0 { HOME_EXTRA } else { 0.0 }
 }
 
 /// Drag divider `k` (1..=4: the right edge of column k-1) to `x`: that column takes the width it is
@@ -823,7 +943,7 @@ pub fn resize_col(c: &mut [f32; 5], k: usize, x: f32) {
 
 /// The header divider within 5 px of `x`, if any.
 fn divider_at(x: f32) -> Option<usize> {
-    let c = *COLX.lock().unwrap();
+    let c = *colx();
     (1..=4).find(|&k| (x - c[k]).abs() <= 5.0)
 }
 
@@ -989,7 +1109,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     rt.FillRoundedRectangle(&rrect(crumb_box, 4.0), &b(0x2C2C2C)?);
     hits.push((crumb_box, Hit::CrumbBox));
     if !ui.editing {
-        ico(0xE7F4, &icons, rect(crumb_box.left + 8.0, 48.0, crumb_box.left + 36.0, 80.0), &white);
+        ico(if ui.path == HOME { 0xE80F } else { 0xE7F4 }, &icons, rect(crumb_box.left + 8.0, 48.0, crumb_box.left + 36.0, 80.0), &white);
         let mut x = crumb_box.left + 44.0;
         for (i, (label, _)) in crumbs(&ui.path, drive_label).iter().enumerate() {
             ico(0xE76C, &icons10, rect(x, 48.0, x + 16.0, 80.0), &white);
@@ -1148,14 +1268,21 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     let list_r = if ui.no_preview { cw } else { cw - 278.0 };
     rt.PushAxisAlignedClip(&rect(NAVW + 1.0, CMD, list_r, ch), D2D1_ANTIALIAS_MODE_ALIASED);
     // ---- column headers (details view only, as in Explorer) ----
+    let ex = extra(ui);
+    if ex > 0.0 {
+        let dw = ui.gfx.as_ref().map(|g| g.1.clone()).unwrap();
+        draw_home_top(ui, &rt, &dw, hover, list_r, &mut hits)?;
+    }
     for (i, (name, x0)) in cols().iter().enumerate().filter(|_| eff_view(ui) == 0) {
         let x1 = if i + 1 < 4 { cols()[i + 1].1 } else { cols_end() };
-        let r = rect(*x0, CMD + 1.0, x1, LIST_TOP - 4.0);
-        gtxt(name, &ui9, rect(x0 + if i == 0 { 16.0 } else { 6.0 }, CMD + 1.0, x1 - 4.0, LIST_TOP - 5.0), &b(if hover == Some(Hit::Column(i)) { 0xFFFFFF } else { 0xDEDEDE })?);
+        let r = rect(*x0, CMD + ex + 1.0, x1, LIST_TOP + ex - 4.0);
+        gtxt(name, &ui9, rect(x0 + if i == 0 { 16.0 } else { 6.0 }, CMD + ex + 1.0, x1 - 4.0, LIST_TOP + ex - 5.0), &b(if hover == Some(Hit::Column(i)) { 0xFFFFFF } else { 0xDEDEDE })?);
         if ui.sort.0 == i {
-            ico(if ui.sort.1 { 0xE70E } else { 0xE70D }, &icons10, rect((x0 + x1) / 2.0 - 8.0, CMD - 2.0, (x0 + x1) / 2.0 + 8.0, CMD + 8.0), &dim);
+            if ex == 0.0 {
+                ico(if ui.sort.1 { 0xE70E } else { 0xE70D }, &icons10, rect((x0 + x1) / 2.0 - 8.0, CMD - 2.0, (x0 + x1) / 2.0 + 8.0, CMD + 8.0), &dim);
+            }
         }
-        rt.FillRectangle(&rect(x1 - 1.0, CMD + 2.0, x1, LIST_TOP - 6.0), &b(0x3A3A3A)?);
+        rt.FillRectangle(&rect(x1 - 1.0, CMD + ex + 2.0, x1, LIST_TOP + ex - 6.0), &b(0x3A3A3A)?);
         if r.left < list_r {
             hits.push((rect(r.left, r.top, r.right.min(list_r), r.bottom), Hit::Column(i)));
         }
@@ -1166,7 +1293,8 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     let no_ext = hide_ext();
     let (n_items, lw) = (ui.entries.len(), list_width(ui, cw));
     let total = cell(eff_view(&ui), 0, n_items, lw).1;
-    let max = (total - (view_bot - LIST_TOP)).max(0.0);
+    let lt = LIST_TOP + ex;
+    let max = (total - (view_bot - lt)).max(0.0);
     ui.scroll = ui.scroll.clamp(0.0, max);
     ui.scroll_max = max;
     let name_mid = fmt(12.0, w!("Segoe UI Variable Text"))?;
@@ -1176,14 +1304,15 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         ico(0xE70D, &icons10, rect(cols()[0].1 - 10.0, CMD + 8.0, cols()[0].1 + 4.0, CMD + 30.0), &dim);
         txt("Devices and drives", &fmt(14.0, w!("Segoe UI Variable Text"))?, rect(cols()[0].1 + 7.0, CMD + 8.0, cw, CMD + 30.0), &white);
     }
-    rt.PushAxisAlignedClip(&rect(NAVW + 1.0, LIST_TOP, list_r, view_bot), D2D1_ANTIALIAS_MODE_ALIASED);
+    rt.PushAxisAlignedClip(&rect(NAVW + 1.0, lt, list_r, view_bot), D2D1_ANTIALIAS_MODE_ALIASED);
     if ui.entries.is_empty() {
-        txt(if ui.filter.is_empty() { "This folder is empty." } else { "No items match your search." }, &ui9, rect(cols()[0].1 + 16.0, LIST_TOP + 8.0, cw - 12.0, LIST_TOP + 36.0), &dim);
+        let empty = if ex > 0.0 && HOME_TAB.load(Relaxed) == 1 { "After you've favorited some files, we'll show them here." } else if ex > 0.0 && HOME_TAB.load(Relaxed) == 2 { "Files people have shared with you will show up here." } else if ui.filter.is_empty() { "This folder is empty." } else { "No items match your search." };
+        txt(empty, &ui9, rect(cols()[0].1 + 16.0, lt + 8.0, cw - 12.0, lt + 36.0), &dim);
     }
     for i in 0..ui.entries.len() {
         let ((cx, cy, cwid, chgt), _) = cell(eff_view(&ui), i, n_items, lw);
-        let (x, y) = (cols()[0].1 + cx, LIST_TOP + cy - ui.scroll);
-        if y + chgt < LIST_TOP || y > view_bot {
+        let (x, y) = (cols()[0].1 + cx, lt + cy - ui.scroll);
+        if y + chgt < lt || y > view_bot {
             continue;
         }
         let e = ui.entries[i].clone();
@@ -1253,11 +1382,31 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             hits.push((r, Hit::Row(i)));
             continue;
         }
+        if ex > 0.0 {
+            // Home: the file's 32px icon, its name over its folder, when you opened it
+            let ik = format!("i32:{p}");
+            take_done(ui);
+            if !ui.big.contains_key(&ik) {
+                ui.big.insert(ik.clone(), (0, 0, Vec::new()));
+                want_thumb(ik.clone(), p.clone());
+            }
+            if let Some((w_, h_, px)) = ui.big.get(&ik).filter(|x| x.0 > 0) {
+                if let Ok(bm) = rt.CreateBitmap(D2D_SIZE_U { width: *w_, height: *h_ }, Some(px.as_ptr() as *const c_void), w_ * 4, &bp) {
+                    let (ix, iy) = ((cols()[0].1 + 20.0 + (32.0 - *w_ as f32) / 2.0).round(), (y + 6.0 + (32.0 - *h_ as f32) / 2.0).round());
+                    rt.DrawBitmap(&bm, Some(&rect(ix, iy, ix + *w_ as f32, iy + *h_ as f32)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
+                }
+            }
+            gtxt(&shown, &ui9, rect(cols()[0].1 + 60.0, y + 4.0, cols()[1].1 - 8.0, y + 22.0), &white);
+            gtxt(&e.kind, &ui9, rect(cols()[0].1 + 60.0, y + 21.0, cols()[1].1 - 8.0, y + 40.0), &dim);
+            gtxt(&date_text(e.modified), &ui9, rect(cols()[1].1 + 6.0, y, cols()[2].1 - 8.0, y + 44.0), &dim);
+            hits.push((r, Hit::Row(i)));
+            continue;
+        }
         icon16(ui, &key, &p, cols()[0].1 + 4.0, y + 6.0);
         gtxt(&shown, &ui9, rect(cols()[0].1 + 24.0, y, cols()[1].1 - 8.0, y + ROW), &white);
         gtxt(&date_text(e.modified), &ui9, rect(cols()[1].1 + 6.0, y, cols()[2].1 - 8.0, y + ROW), &dim);
         gtxt(&e.kind, &ui9, rect(cols()[2].1 + 6.0, y, cols()[3].1 - 8.0, y + ROW), &dim);
-        if !e.dir {
+        if !e.dir && ex == 0.0 {
             gtxt(&size_text(e.size), &right, rect(cols()[3].1, y, cols_end() - 12.0, y + ROW), &dim);
         }
         hits.push((r, Hit::Row(i)));
@@ -1267,8 +1416,8 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
 
     if max > 0.0 {
         let all = total;
-        let (t0, t1) = (CMD + 17.0, view_bot - 12.0);
-        let (len, at) = ((t1 - t0) * (view_bot - LIST_TOP) / all, (t1 - t0) * ui.scroll / all);
+        let (t0, t1) = (lt + 4.0, view_bot - 12.0);
+        let (len, at) = ((t1 - t0) * (view_bot - lt) / all, (t1 - t0) * ui.scroll / all);
         let x = list_r - 10.0;
         rt.FillRectangle(&rect(x, t0 + at, x + 2.0, t0 + at + len), &bar);
     }
@@ -1342,6 +1491,7 @@ unsafe fn make_gfx() -> windows::core::Result<(ID2D1DCRenderTarget, IDWriteFacto
         ..Default::default()
     };
     let rt = f.CreateDCRenderTarget(&props)?;
+    crate::flyout::crisp_text(&rt);
     rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE); // opaque window, so text can match Explorer's
     Ok((rt, DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?))
 }
@@ -1515,7 +1665,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_MOUSEMOVE => {
             let (x, y) = dips(lp);
             if let Some(k) = UI.with(|u| u.borrow().col_drag) {
-                resize_col(&mut COLX.lock().unwrap(), k, x);
+                resize_col(&mut colx(), k, x);
                 redraw();
                 return LRESULT(0);
             }
@@ -1555,7 +1705,8 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let _ = ScreenToClient(hwnd, &mut pt);
             let (x, y) = (pt.x as f32 / s, pt.y as f32 / s);
             let details = UI.with(|u| u.try_borrow().map(|ui| eff_view(&ui) == 0).unwrap_or(false));
-            if details && (CMD..LIST_TOP).contains(&y) && divider_at(x).is_some() {
+            let ex = UI.with(|u| u.try_borrow().map(|ui| extra(&ui)).unwrap_or(0.0));
+            if details && (CMD + ex..LIST_TOP + ex).contains(&y) && divider_at(x).is_some() {
                 let _ = SetCursor(LoadCursorW(None, IDC_SIZEWE).ok());
                 return LRESULT(1);
             }
@@ -1563,7 +1714,8 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_LBUTTONDOWN if {
             let (x, y) = dips(lp);
-            UI.with(|u| u.try_borrow().map(|ui| eff_view(&ui) == 0).unwrap_or(false)) && (CMD..LIST_TOP).contains(&y) && divider_at(x).is_some()
+            let ex = UI.with(|u| u.try_borrow().map(|ui| extra(&ui)).unwrap_or(0.0));
+            UI.with(|u| u.try_borrow().map(|ui| eff_view(&ui) == 0).unwrap_or(false)) && (CMD + ex..LIST_TOP + ex).contains(&y) && divider_at(x).is_some()
         } => {
             let (x, _) = dips(lp);
             let k = divider_at(x);
@@ -1621,6 +1773,18 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         if let Some(p) = ui.nav.get(i).map(|p| p.1.clone()) {
                             go(&mut ui, p, true);
                         }
+                    }
+                    Some(Hit::Rec(k)) => {
+                        if let Some(p) = RECENT.lock().unwrap().get(k).map(|r| r.1.clone()) {
+                            std::thread::spawn(move || {
+                                let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+                                ShellExecuteW(None, w!("open"), &HSTRING::from(p), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+                            });
+                        }
+                    }
+                    Some(Hit::HomeTab(k)) => {
+                        HOME_TAB.store(k, Relaxed);
+                        load(&mut ui);
                     }
                     Some(Hit::Twist(i)) => {
                         if let Some(p) = ui.nav.get(i).map(|p| p.1.clone()) {
@@ -1802,7 +1966,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 if let Some(i) = ui.sel {
                     let mut rc = RECT::default();
                     let _ = GetClientRect(hwnd, &mut rc);
-                    let view = rc.bottom as f32 / s - LIST_TOP - STATUS;
+                    let view = rc.bottom as f32 / s - LIST_TOP - extra(&ui) - STATUS;
                     let ((_, y, _, hgt), _) = cell(eff_view(&ui), i, ui.entries.len(), list_width(&ui, rc.right as f32 / s));
                     if y < ui.scroll {
                         ui.scroll = y;
@@ -1928,7 +2092,7 @@ unsafe fn command(hwnd: HWND, h: Hit, s: f32) {
                 let (ex, ey, ew) = UI.with(|u| {
                     let ui = u.borrow();
                     let ((cx, cy, cwid, chgt), _) = cell(eff_view(&ui), i, ui.entries.len(), list_width(&ui, rc.right as f32 / s));
-                    let (x, y) = (cols()[0].1 + cx, LIST_TOP + cy - ui.scroll);
+                    let (x, y) = (cols()[0].1 + cx, LIST_TOP + extra(&ui) + cy - ui.scroll);
                     match ui.view {
                         1 => (x + 4.0, y + chgt - 28.0, cwid - 8.0),
                         2 => (x + 24.0, y + 2.0, cwid - 30.0),

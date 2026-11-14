@@ -1875,6 +1875,7 @@ unsafe fn make_gfx() -> windows::core::Result<Gfx> {
         ..Default::default()
     };
     let rt = f.CreateDCRenderTarget(&props)?;
+    crate::flyout::crisp_text(&rt);
     // an opaque window, so ClearType works here: the same crisp text Chromium draws in the real app
     rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
     let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;

@@ -511,7 +511,7 @@ unsafe fn flow_rt() -> Option<ID2D1DCRenderTarget> {
                 pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
                 ..Default::default()
             };
-            *r.borrow_mut() = f.CreateDCRenderTarget(&props).ok();
+            *r.borrow_mut() = f.CreateDCRenderTarget(&props).ok(); if let Some(rt) = r.borrow().as_ref() { crate::flyout::crisp_text(rt); }
         }
         r.borrow().clone()
     })
