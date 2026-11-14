@@ -88,6 +88,7 @@ struct Ui {
     nav: Vec<(String, String, u32, u32)>, // the left pane as drawn: label, path, kind, depth (7 = a folder in the tree)
     tree_open: Vec<String>,          // drives / folders opened in the left pane's tree
     col_drag: Option<usize>,         // a column divider being dragged (1..=4)
+    loading: bool,                   // the folder is still being read (a big or slow one)
     band: Option<(f32, f32, f32, f32)>, // the selection rectangle being dragged: start x, y, now x, y (window units)
     geom: (f32, f32, f32, f32),      // the list as last drawn: left, top, width, bottom
     pc_shut: bool,                   // This PC folded (its drives hidden)
@@ -700,9 +701,41 @@ pub fn parent(path: &str) -> String {
 
 // ======================= navigation =======================
 
+/// A folder read on the worker thread that took longer than the wait: (path, its items).
+static LATE: std::sync::Mutex<Option<(String, Vec<Entry>)>> = std::sync::Mutex::new(None);
+const WM_LISTED: u32 = WM_APP + 79;
+
 fn load(ui: &mut Ui) {
     ON_HOME.store(ui.path == HOME, Relaxed);
-    ui.all = list(&ui.path);
+    // read the folder on a worker thread; most folders come back within the wait and show at once, a big
+    // or slow one (System32: 150 ms, WinSxS: 600 ms, a network share) shows "Working on it..." instead
+    // of freezing the window, and fills in when it arrives
+    let path = ui.path.clone();
+    // shared: (the items when read, the window stopped waiting); both under one lock, so the hand-over
+    // cannot be lost between "it timed out" and "it just finished"
+    let slot = std::sync::Arc::new((std::sync::Mutex::new((None::<Vec<Entry>>, false)), std::sync::Condvar::new()));
+    let worker = slot.clone();
+    std::thread::spawn(move || {
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
+        let v = list(&path);
+        let (m, cv) = &*worker;
+        let mut g = m.lock().unwrap();
+        if g.1 {
+            *LATE.lock().unwrap() = Some((path, v));
+            unsafe { let _ = PostMessageW(Some(HWND(WIN.load(Relaxed) as *mut c_void)), WM_LISTED, WPARAM(0), LPARAM(0)); }
+        } else {
+            g.0 = Some(v);
+            cv.notify_one();
+        }
+    });
+    let (m, cv) = &*slot;
+    let g = m.lock().unwrap();
+    let (mut g, _) = cv.wait_timeout_while(g, std::time::Duration::from_millis(60), |g| g.0.is_none()).unwrap();
+    match g.0.take() {
+        Some(v) => { ui.all = v; ui.loading = false; }
+        None => { g.1 = true; ui.all = Vec::new(); ui.loading = true; }
+    }
+    drop(g);
     refilter(ui);
     ui.scroll = 0.0;
     ui.scroll_goal = None;
@@ -1354,7 +1387,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     }
     rt.PushAxisAlignedClip(&rect(NAVW + 1.0, lt, list_r, view_bot), D2D1_ANTIALIAS_MODE_ALIASED);
     if ui.entries.is_empty() {
-        let empty = if ex > 0.0 && HOME_TAB.load(Relaxed) == 1 { "After you've favorited some files, we'll show them here." } else if ex > 0.0 && HOME_TAB.load(Relaxed) == 2 { "Files people have shared with you will show up here." } else if ui.filter.is_empty() { "This folder is empty." } else { "No items match your search." };
+        let empty = if ui.loading { "Working on it..." } else if ex > 0.0 && HOME_TAB.load(Relaxed) == 1 { "After you've favorited some files, we'll show them here." } else if ex > 0.0 && HOME_TAB.load(Relaxed) == 2 { "Files people have shared with you will show up here." } else if ui.filter.is_empty() { "This folder is empty." } else { "No items match your search." };
         txt(empty, &ui9, rect(cols()[0].1 + 16.0, lt + 8.0, cw - 12.0, lt + 36.0), &dim);
     }
     for i in 0..ui.entries.len() {
@@ -2083,6 +2116,22 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_ERASEBKGND => return LRESULT(1),
         // for the checks: switch the view without opening the menu (wParam 0 details, 1 icons, 2 list)
+        WM_LISTED => {
+            // a slow folder's items arrived: show them if it is still the folder on screen
+            if let Some((p, v)) = LATE.lock().unwrap().take() {
+                UI.with(|u| {
+                    if let Ok(mut ui) = u.try_borrow_mut() {
+                        if ui.path == p {
+                            ui.all = v;
+                            ui.loading = false;
+                            refilter(&mut ui);
+                        }
+                    }
+                });
+                redraw();
+            }
+            return LRESULT(0);
+        }
         m if m == WM_APP + 78 => {
             // a thumbnail is ready
             UI.with(|u| { if let Ok(mut ui) = u.try_borrow_mut() { take_done(&mut ui); } });
@@ -2537,5 +2586,19 @@ mod drive_tests {
         eprintln!("{} -> {p:?} kind {}", d[0].name, d[0].kind);
         assert!(std::path::Path::new(&p).is_dir(), "{p}");
         assert!(!super::list(&p).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod big_folder_timing {
+    #[test]
+    #[ignore]
+    fn time_system32() {
+        let t = std::time::Instant::now();
+        let v = super::list(r"C:\Windows\System32");
+        eprintln!("System32: {} items in {} ms", v.len(), t.elapsed().as_millis());
+        let t = std::time::Instant::now();
+        let v = super::list(r"C:\Windows\WinSxS");
+        eprintln!("WinSxS: {} items in {} ms", v.len(), t.elapsed().as_millis());
     }
 }
