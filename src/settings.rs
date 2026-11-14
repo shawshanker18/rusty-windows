@@ -2392,6 +2392,8 @@ pub fn page_for_uri(uri: &str) -> Option<&'static str> {
         "privacy" => "Privacy & security", "privacy-webcam" => "Camera", "privacy-microphone" => "Microphone", "privacy-location" => "Location",
         "privacy-speech" => "Speech privacy", "privacy-feedback" => "Diagnostics & feedback", "privacy-speechtyping" => "Inking & typing personalization",
         "developers" => "For developers", "windowsupdate" => "Windows Update", "windowsupdate-history" => "Update history",
+        "datausage" => "Data usage", "videoplayback" => "Video playback", "backup" => "Windows backup", "storagerecommendations" => "Cleanup recommendations",
+        "maps" => "Offline maps", "findmydevice" => "Find my device", "network-dialup" => "Dial-up", "energyrecommendations" => "Energy recommendations",
         "windowsupdate-options" => "Advanced options", "windowsinsider" => "Windows Insider Program", "troubleshoot" => "Troubleshoot",
         _ => return None,
     })
@@ -2651,6 +2653,89 @@ fn set_mono(on: bool) {
 const CPU0: PCWSTR = w!("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0");
 const NT: PCWSTR = w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
 type Line = (String, String, bool, String);
+
+/// Data usage: what each network adapter has sent and received since the PC started.
+// ponytail: counters since start-up; Windows' 30-day totals live in its SRUM database
+fn data_usage() -> Vec<Line> {
+    use windows::Win32::NetworkManagement::IpHelper::*;
+    let mut v = Vec::new();
+    unsafe {
+        let mut t: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+        if GetIfTable2(&mut t).is_ok() && !t.is_null() {
+            let rows = std::slice::from_raw_parts((*t).Table.as_ptr(), (*t).NumEntries as usize);
+            for r in rows {
+                // real adapters only (not the filter layers stacked on each)
+                if r.InterfaceAndOperStatusFlags._bitfield & 1 == 0 || r.Type == 24 || r.InOctets + r.OutOctets == 0 {
+                    continue;
+                }
+                let n = r.Alias.iter().position(|&c| c == 0).unwrap_or(r.Alias.len());
+                v.push((String::from_utf16_lossy(&r.Alias[..n]), format!("{} received, {} sent", size_label(r.InOctets), size_label(r.OutOctets)), false, String::new()));
+            }
+            FreeMibTable(t as *const c_void);
+        }
+    }
+    if v.is_empty() {
+        v.push(("No network adapters have been used".into(), String::new(), false, String::new()));
+    }
+    v
+}
+
+reg_switch!(video_enhance, set_video_enhance, r"Software\Microsoft\Windows\CurrentVersion\VideoSettings", "EnableAutoEnhanceDuringPlayback", on = 1, off = 0, missing = false);
+reg_switch!(video_lowres, set_video_lowres, r"Software\Microsoft\Windows\CurrentVersion\VideoSettings", "AllowLowResolution", on = 1, off = 0, missing = false);
+
+/// Windows backup: which of your folders OneDrive keeps (a folder moved into OneDrive is backed up).
+fn backup_facts() -> Vec<Line> {
+    let od = std::env::var("OneDrive").unwrap_or_default();
+    let mut v: Vec<Line> = [("Desktop", "Desktop"), ("Documents", "Personal"), ("Pictures", "My Pictures"), ("Music", "My Music"), ("Videos", "My Video")].iter().map(|(label, name)| {
+        let path = reg_str(HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders"), PCWSTR(HSTRING::from(*name).as_ptr()));
+        let on = !od.is_empty() && path.to_lowercase().contains("onedrive");
+        (label.to_string(), if on { "Backed up to OneDrive" } else { "Not backed up" }.to_string(), false, String::new())
+    }).collect();
+    v.insert(0, ("OneDrive".into(), if od.is_empty() { "Not signed in".into() } else { "Signed in".into() }, false, String::new()));
+    v
+}
+
+/// Cleanup recommendations: what can go - temporary files, the Recycle Bin, big downloads.
+fn cleanup_facts() -> Vec<Line> {
+    fn size(dir: &std::path::Path, left: &mut u32) -> u64 {
+        let mut sum = 0;
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if *left == 0 { break; }
+            *left -= 1;
+            let Ok(m) = e.metadata() else { continue };
+            if m.is_dir() { sum += size(&e.path(), left); } else { sum += m.len(); }
+        }
+        sum
+    }
+    let mut left = 50_000u32; // ponytail: stops counting after 50,000 items so the page opens at once
+    let temp = size(&std::env::temp_dir(), &mut left);
+    let mut bin = windows::Win32::UI::Shell::SHQUERYRBINFO { cbSize: std::mem::size_of::<windows::Win32::UI::Shell::SHQUERYRBINFO>() as u32, ..Default::default() };
+    let _ = unsafe { windows::Win32::UI::Shell::SHQueryRecycleBinW(PCWSTR::null(), &mut bin) };
+    let big = big_downloads();
+    vec![
+        ("Temporary files".into(), format!("{}{}", size_label(temp), if left == 0 { "+" } else { "" }), false, String::new()),
+        ("Recycle Bin".into(), format!("{} ({} items)", size_label(bin.i64Size as u64), bin.i64NumItems), false, String::new()),
+        ("Large files in Downloads".into(), format!("{} files of 100 MB or more", big.len()), false, String::new()),
+    ]
+}
+
+/// Offline maps: where they are kept and whether they update themselves.
+fn maps_facts() -> Vec<Line> {
+    let dir = std::path::PathBuf::from(std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".into())).join("Microsoft\\MapData");
+    let n: u64 = std::fs::read_dir(&dir).into_iter().flatten().flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum();
+    let auto = reg_u32(HKEY_LOCAL_MACHINE, w!("SYSTEM\\Maps"), w!("AutoUpdateEnabled")).unwrap_or(1) != 0;
+    vec![
+        ("Storage location".into(), dir.display().to_string(), false, String::new()),
+        ("Maps downloaded".into(), if n == 0 { "None".into() } else { size_label(n) }, false, String::new()),
+        ("Update maps automatically".into(), if auto { "On".into() } else { "Off".into() }, false, String::new()),
+    ]
+}
+
+/// Find my device: on when Windows sends this PC's location.
+fn find_my_device() -> String {
+    let on = reg_u32(HKEY_LOCAL_MACHINE, w!("SOFTWARE\\Microsoft\\Settings\\FindMyDevice"), w!("LocationSyncEnabled")).unwrap_or(0) != 0;
+    if on { "On - Windows saves this device's location so you can find it from account.microsoft.com/devices".into() } else { "Off".into() }
+}
 
 fn cpu_speed() -> String {
     // Windows rounds to a tenth and prints two decimals ("3.20 GHz")
@@ -3253,6 +3338,33 @@ fn pages() -> Vec<Page> {
             r(0, "Apps", "", Header),
             r(0, "", "", Volumes(crate::qsx::mixer, crate::qsx::set_app_volume)),
             r(0xE713, "App input and output devices", "In Windows' own page", Link("ms-settings:apps-volume")),
+        ]),
+        sub("Data usage", "Network & internet", vec![
+            r(0, "Usage since start-up", "", Header),
+            r(0xEB05, "Adapters", "", Facts(data_usage)),
+        ]),
+        sub("Video playback", "Apps", vec![
+            r(0xE116, "Process video automatically to enhance it", "Depends on your device hardware", Toggle(video_enhance, set_video_enhance)),
+            r(0xE83F, "Play video at a lower resolution when on battery", "Saves battery", Toggle(video_lowres, set_video_lowres)),
+            r(0xE7F4, "HDR", "Stream HDR video and change display settings", Sub("Display")),
+        ]),
+        sub("Windows backup", "Accounts", vec![
+            r(0xE753, "OneDrive folder syncing", "", Facts(backup_facts)),
+        ]),
+        sub("Cleanup recommendations", "Storage", vec![
+            r(0xE9F5, "What can be removed", "", Facts(cleanup_facts)),
+            r(0, "Large files in Downloads", "", Header),
+            r(0, "", "", Actions(big_downloads, "Show", |_, n| unsafe {
+                let p = std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join("Downloads").join(n);
+                windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), w!("explorer.exe"), &HSTRING::from(format!("/select,\"{}\"", p.display())), PCWSTR::null(), SW_SHOWNORMAL);
+            })),
+        ]),
+        sub("Offline maps", "Apps", vec![
+            r(0xE826, "Maps", "", Facts(maps_facts)),
+        ]),
+        sub("Find my device", "Privacy & security", vec![
+            r(0xE707, "Find my device", "", Info(find_my_device)),
+            r(0xE81D, "Location", "Find my device needs location to be on", Sub("Location")),
         ]),
         sub("Dial-up", "Network & internet", vec![
             r(0, "Connections", "", Header),
