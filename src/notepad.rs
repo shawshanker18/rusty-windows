@@ -1612,7 +1612,7 @@ pub unsafe fn show(inst: HINSTANCE, path: Option<String>) {
             restore_session(h);
         }
     }
-    let _ = ShowWindow(h, if IsIconic(h).as_bool() { SW_RESTORE } else { SW_SHOW });
+    crate::flyout::show_painted(h, if IsIconic(h).as_bool() { SW_RESTORE } else { SW_SHOW }); // never an empty frame
     crate::flyout::force_foreground(h);
     if let Some(p) = path {
         open_file(h, &p);

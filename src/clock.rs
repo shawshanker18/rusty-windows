@@ -313,7 +313,7 @@ pub unsafe fn show(inst: HINSTANCE) {
         let dark = 1u32;
         let _ = DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const c_void, 4);
     }
-    let _ = ShowWindow(h, if IsIconic(h).as_bool() { SW_RESTORE } else { SW_SHOW });
+    crate::flyout::show_painted(h, if IsIconic(h).as_bool() { SW_RESTORE } else { SW_SHOW }); // never an empty frame
     crate::flyout::force_foreground(h);
 }
 

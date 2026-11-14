@@ -796,6 +796,22 @@ pub unsafe fn cloak(h: windows::Win32::Foundation::HWND, on: bool) {
     let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(h, windows::Win32::Graphics::Dwm::DWMWA_CLOAK, &v as *const _ as *const c_void, 4);
 }
 
+/// Show an app window already painted: shown while cloaked, painted, then uncloaked - so it never
+/// appears (or animates in) as an empty frame before its first paint.
+pub unsafe fn show_painted(h: windows::Win32::Foundation::HWND, cmd: windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD) {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let fresh = !IsWindowVisible(h).as_bool();
+    if fresh {
+        cloak(h, true);
+    }
+    let _ = ShowWindow(h, cmd);
+    if fresh {
+        let _ = windows::Win32::Graphics::Gdi::RedrawWindow(Some(h), None, None, windows::Win32::Graphics::Gdi::RDW_INVALIDATE | windows::Win32::Graphics::Gdi::RDW_UPDATENOW | windows::Win32::Graphics::Gdi::RDW_ALLCHILDREN);
+        let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+        cloak(h, false);
+    }
+}
+
 pub unsafe fn slide(wins: &[windows::Win32::Foundation::HWND], open: bool) {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Gdi::{InvalidateRect, SetWindowRgn, UpdateWindow};

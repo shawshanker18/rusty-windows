@@ -280,7 +280,7 @@ pub unsafe fn show(inst: HINSTANCE) {
         });
         let _ = SetWindowTextW(h, &HSTRING::from(if crate::term::uses_powershell() { "Terminal - Windows PowerShell" } else { "Terminal - Command Prompt" }));
     }
-    let _ = ShowWindow(h, if IsIconic(h).as_bool() { SW_RESTORE } else { SW_SHOW });
+    crate::flyout::show_painted(h, if IsIconic(h).as_bool() { SW_RESTORE } else { SW_SHOW }); // never an empty frame
     crate::flyout::force_foreground(h);
 }
 

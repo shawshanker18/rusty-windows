@@ -5677,7 +5677,7 @@ pub unsafe fn show(inst: HINSTANCE) {
         UI.with(|u| { let mut u = u.borrow_mut(); u.page = i; u.query.clear(); });
     }
     load(UI.with(|u| u.borrow().page));
-    let _ = ShowWindow(h, SW_SHOW);
+    crate::flyout::show_painted(h, SW_SHOW); // painted before it appears: never an empty frame
     crate::flyout::force_foreground(h);
 }
 

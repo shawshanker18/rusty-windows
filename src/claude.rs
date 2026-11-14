@@ -4631,7 +4631,7 @@ pub unsafe fn show(inst: HINSTANCE) {
         let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
         place_edit(h);
     }
-    let _ = ShowWindow(h, SW_SHOW);
+    crate::flyout::show_painted(h, SW_SHOW); // painted before it appears: never an empty frame
     crate::flyout::force_foreground(h);
     let _ = SetFocus(Some(HWND(EDIT.load(Relaxed) as *mut c_void)));
 }

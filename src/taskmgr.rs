@@ -1364,7 +1364,7 @@ pub unsafe fn show(inst: HINSTANCE) {
         let _ = GetClientRect(h, &mut rc);
         SendMessageW(h, WM_SIZE, None, Some(LPARAM(((rc.bottom as isize) << 16) | rc.right as isize)));
     }
-    let _ = ShowWindow(h, if IsIconic(h).as_bool() { SW_RESTORE } else { SW_SHOW });
+    crate::flyout::show_painted(h, if IsIconic(h).as_bool() { SW_RESTORE } else { SW_SHOW });
     crate::flyout::force_foreground(h);
 }
 

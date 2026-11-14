@@ -2575,7 +2575,7 @@ pub unsafe fn show(inst: HINSTANCE, path: Option<String>) {
         let start = path.or_else(|| (IsWindowVisible(h).as_bool() && !ui.path.is_empty()).then(|| ui.path.clone())).or(Some(HOME.to_string())).or_else(|| known(&FOLDERID_Profile)).unwrap_or_else(|| THIS_PC.into());
         go(&mut ui, start, false);
     });
-    let _ = ShowWindow(h, SW_SHOW);
+    crate::flyout::show_painted(h, SW_SHOW); // painted before it appears: never an empty frame
     crate::flyout::force_foreground(h);
     let _ = InvalidateRect(Some(h), None, false);
 }

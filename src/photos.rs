@@ -788,7 +788,7 @@ pub unsafe fn show(inst: HINSTANCE, path: Option<String>) {
     if let Some(p) = path {
         ST.with(|s| { let mut st = s.borrow_mut(); set_file(&mut st, &p); title(h, &st); });
     }
-    let _ = ShowWindow(h, if IsIconic(h).as_bool() { SW_RESTORE } else { SW_SHOW });
+    crate::flyout::show_painted(h, if IsIconic(h).as_bool() { SW_RESTORE } else { SW_SHOW }); // never an empty frame
     crate::flyout::force_foreground(h);
     let _ = InvalidateRect(Some(h), None, false);
 }
