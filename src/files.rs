@@ -90,6 +90,7 @@ struct Ui {
     col_drag: Option<usize>,         // a column divider being dragged (1..=4)
     loading: bool,                   // the folder is still being read (a big or slow one)
     band: Option<(f32, f32, f32, f32)>, // the selection rectangle being dragged: start x, y, now x, y (window units)
+    press: Option<(f32, f32)>,       // the left button went down on an item here: moving far enough drags it
     geom: (f32, f32, f32, f32),      // the list as last drawn: left, top, width, bottom
     pc_shut: bool,                   // This PC folded (its drives hidden)
     tree_kids: HashMap<String, Vec<(String, String)>>, // a tree folder's subfolders (name, path), read once
@@ -827,6 +828,86 @@ unsafe fn shell_verb(hwnd: HWND, folder: &str, items: &[String], verb: &'static 
     }
     for p in pidls {
         CoTaskMemFree(Some(p as *const c_void));
+    }
+}
+
+// ======================= drag and drop =======================
+
+/// The drag source Windows asks while one of our items is being dragged: carry on while the left button
+/// is held, drop when it is let go, stop on Esc; Windows draws the cursors.
+#[windows::core::implement(windows::Win32::System::Ole::IDropSource)]
+struct DragSource;
+impl windows::Win32::System::Ole::IDropSource_Impl for DragSource_Impl {
+    fn QueryContinueDrag(&self, escape: windows::core::BOOL, keys: windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS) -> windows::core::HRESULT {
+        if escape.as_bool() {
+            DRAGDROP_S_CANCEL
+        } else if keys.0 & windows::Win32::System::SystemServices::MK_LBUTTON.0 == 0 {
+            DRAGDROP_S_DROP
+        } else {
+            windows::core::HRESULT(0)
+        }
+    }
+    fn GiveFeedback(&self, _effect: windows::Win32::System::Ole::DROPEFFECT) -> windows::core::HRESULT {
+        DRAGDROP_S_USEDEFAULTCURSORS
+    }
+}
+
+/// Drag these items out: to another folder here, to Windows' Explorer, the desktop, or any app that
+/// takes files. The shell's own data object carries them, so every target understands it.
+unsafe fn drag_out(hwnd: HWND, paths: &[String]) {
+    let mut pidls = Vec::new();
+    for t in paths {
+        let mut pidl = std::ptr::null_mut();
+        if SHParseDisplayName(&HSTRING::from(t.as_str()), None, &mut pidl, 0, None).is_ok() {
+            pidls.push(pidl);
+        }
+    }
+    if let Some(first) = pidls.first().copied() {
+        let children: Vec<*const windows::Win32::UI::Shell::Common::ITEMIDLIST> = pidls.iter().map(|p| ILFindLastID(*p) as *const _).collect();
+        let data: Option<IDataObject> = SHBindToParent::<IShellFolder>(first, None).ok().and_then(|f| f.GetUIObjectOf(hwnd, &children, None).ok());
+        if let Some(data) = data {
+            use windows::Win32::System::Ole::*;
+            let src: IDropSource = DragSource.into();
+            let mut effect = DROPEFFECT(0);
+            let _ = DoDragDrop(&data, &src, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK, &mut effect);
+        }
+    }
+    for p in pidls {
+        CoTaskMemFree(Some(p as *const c_void));
+    }
+}
+
+/// Files dropped on the window: into the folder under the pointer, or the folder on screen. Same drive:
+/// moved; another drive: copied (Ctrl copies, Shift moves) - Windows' rules. Windows' own file
+/// operation does it, so it shows its progress window, asks about clashes and can be undone.
+pub fn drop_is_move(from: &str, to: &str, ctrl: bool, shift: bool) -> bool {
+    if ctrl {
+        return false;
+    }
+    if shift {
+        return true;
+    }
+    let root = |p: &str| p.get(..2).map(|r| r.to_ascii_uppercase()).unwrap_or_default();
+    root(from) == root(to)
+}
+
+unsafe fn drop_files(hwnd: HWND, files: &[String], dest: &str, ctrl: bool, shift: bool) {
+    let Ok(op) = CoCreateInstance::<_, IFileOperation>(&FileOperation, None, CLSCTX_ALL) else { return };
+    let _ = op.SetOwnerWindow(hwnd);
+    let Ok(to) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(dest), None) else { return };
+    let mut any = false;
+    for f in files {
+        let parent = std::path::Path::new(f).parent().map(|p| p.display().to_string()).unwrap_or_default();
+        if parent.eq_ignore_ascii_case(dest.trim_end_matches('\\')) || f.eq_ignore_ascii_case(dest) {
+            continue; // already there, or onto itself
+        }
+        if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(f.as_str()), None) {
+            let r = if drop_is_move(f, dest, ctrl, shift) { op.MoveItem(&item, &to, PCWSTR::null(), None) } else { op.CopyItem(&item, &to, PCWSTR::null(), None) };
+            any |= r.is_ok();
+        }
+    }
+    if any {
+        let _ = op.PerformOperations();
     }
 }
 
@@ -1774,6 +1855,25 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             redraw();
             return LRESULT(0);
         }
+        WM_MOUSEMOVE if wp.0 & 1 != 0 && UI.with(|u| u.try_borrow().map(|ui| ui.press.is_some()).unwrap_or(false)) => {
+            let (x, y) = dips(lp);
+            let start = UI.with(|u| u.borrow().press).unwrap();
+            if (x - start.0).abs() > 5.0 || (y - start.1).abs() > 5.0 {
+                // far enough: drag the selected items (worked out first - nothing may stay borrowed while
+                // Windows runs the drag)
+                let paths: Vec<String> = UI.with(|u| {
+                    let mut ui = u.borrow_mut();
+                    ui.press = None;
+                    selected(&ui).iter().filter_map(|&i| ui.entries.get(i).map(|e| full(&ui.path, e))).filter(|p| std::path::Path::new(p).exists()).collect()
+                });
+                if !paths.is_empty() {
+                    drag_out(hwnd, &paths);
+                    UI.with(|u| load(&mut u.borrow_mut()));
+                    redraw();
+                }
+            }
+            return LRESULT(0);
+        }
         WM_MOUSEMOVE => {
             let (x, y) = dips(lp);
             if let Some(k) = UI.with(|u| u.borrow().col_drag) {
@@ -1842,6 +1942,36 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             UI.with(|u| u.borrow_mut().col_drag = k);
             SetCapture(hwnd);
         }
+        WM_DROPFILES => {
+            let drop = HDROP(wp.0 as *mut c_void);
+            let n = DragQueryFileW(drop, u32::MAX, None);
+            let mut files = Vec::new();
+            for i in 0..n {
+                let mut buf = [0u16; 1024];
+                let len = DragQueryFileW(drop, i, Some(&mut buf)) as usize;
+                files.push(String::from_utf16_lossy(&buf[..len]));
+            }
+            let mut pt = POINT::default();
+            let _ = DragQueryPoint(drop, &mut pt);
+            DragFinish(drop);
+            let (x, y) = (pt.x as f32 / s, pt.y as f32 / s);
+            // a folder under the pointer takes them; else the folder on screen
+            let dest = UI.with(|u| {
+                let ui = u.borrow();
+                let over = ui.hits.iter().rev().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).map(|(_, h)| *h);
+                match over {
+                    Some(Hit::Row(i)) => ui.entries.get(i).filter(|e| e.dir).map(|e| full(&ui.path, e)),
+                    Some(Hit::Place(i)) => ui.nav.get(i).map(|p| p.1.clone()).filter(|p| std::path::Path::new(p).is_dir()),
+                    _ => None,
+                }.or_else(|| (ui.path != HOME && ui.path != THIS_PC).then(|| ui.path.clone()))
+            });
+            if let Some(dest) = dest {
+                drop_files(hwnd, &files, &dest, GetKeyState(VK_CONTROL.0 as i32) < 0, GetKeyState(VK_SHIFT.0 as i32) < 0);
+                UI.with(|u| load(&mut u.borrow_mut()));
+                redraw();
+            }
+            return LRESULT(0);
+        }
         WM_LBUTTONUP if UI.with(|u| u.try_borrow().map(|ui| ui.band.is_some()).unwrap_or(false)) => {
             UI.with(|u| u.borrow_mut().band = None);
             let _ = ReleaseCapture();
@@ -1872,6 +2002,13 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     Some(Hit::Tab(k)) => switch_tab(&mut ui, k),
                     Some(Hit::NewTab) => new_tab(&mut ui),
                     Some(Hit::Row(i)) => {
+                        ui.press = Some((x, y));
+                        // pressing on an item that is already selected keeps the selection (to drag them all)
+                        if ui.sel == Some(i) || ui.more.contains(&i) {
+                            if wp.0 & 0xC == 0 {
+                                return;
+                            }
+                        }
                         let (a, m) = click_select(ui.sel, &ui.more, i, wp.0 & 0x8 != 0, wp.0 & 0x4 != 0);
                         ui.sel = a;
                         ui.more = m;
@@ -1944,6 +2081,23 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             if let Some(h) = after {
                 command(hwnd, h, s);
             }
+            redraw();
+        }
+        WM_LBUTTONUP => {
+            // a press on an already-selected item that did not turn into a drag selects just that item
+            let (x, y) = dips(lp);
+            let h = hit(x, y);
+            UI.with(|u| {
+                let mut ui = u.borrow_mut();
+                if ui.press.take().is_some() && wp.0 & 0xC == 0 {
+                    if let Some(Hit::Row(i)) = h {
+                        if ui.more.contains(&i) || (ui.sel == Some(i) && !ui.more.is_empty()) {
+                            ui.sel = Some(i);
+                            ui.more.clear();
+                        }
+                    }
+                }
+            });
             redraw();
         }
         WM_LBUTTONDBLCLK => {
@@ -2400,6 +2554,7 @@ pub unsafe fn show(inst: HINSTANCE, path: Option<String>) {
         let wc = WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(proc), hInstance: inst, lpszClassName: w!("shellbits_files"), hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() };
         RegisterClassW(&wc);
         let Ok(w_) = CreateWindowExW(WINDOW_EX_STYLE(0), w!("shellbits_files"), w!("File Explorer"), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1120, 700, None, None, Some(inst), None) else { return };
+        DragAcceptFiles(w_, true); // files dropped from anywhere land in the folder (see WM_DROPFILES)
         h = w_;
         WIN.store(h.0 as isize, Relaxed);
         let dark = 1u32;
@@ -2525,6 +2680,14 @@ pub fn take_request() -> Option<String> {
 
 #[cfg(test)]
 mod drive_tests {
+    #[test]
+    fn drop_moves_on_the_same_drive() {
+        assert!(super::drop_is_move(r"C:\a\x.txt", r"C:\b", false, false));
+        assert!(!super::drop_is_move(r"C:\a\x.txt", r"D:\b", false, false));
+        assert!(!super::drop_is_move(r"C:\a\x.txt", r"C:\b", true, false)); // Ctrl copies
+        assert!(super::drop_is_move(r"C:\a\x.txt", r"D:\b", false, true)); // Shift moves
+    }
+
     #[test]
     fn undo_rename_and_new_folder() {
         let root = std::env::temp_dir().join(format!("sb-undo-{}", std::process::id()));
