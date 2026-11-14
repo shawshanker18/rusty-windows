@@ -88,6 +88,8 @@ struct Ui {
     nav: Vec<(String, String, u32, u32)>, // the left pane as drawn: label, path, kind, depth (7 = a folder in the tree)
     tree_open: Vec<String>,          // drives / folders opened in the left pane's tree
     col_drag: Option<usize>,         // a column divider being dragged (1..=4)
+    band: Option<(f32, f32, f32, f32)>, // the selection rectangle being dragged: start x, y, now x, y (window units)
+    geom: (f32, f32, f32, f32),      // the list as last drawn: left, top, width, bottom
     pc_shut: bool,                   // This PC folded (its drives hidden)
     tree_kids: HashMap<String, Vec<(String, String)>>, // a tree folder's subfolders (name, path), read once
     sort: (usize, bool),               // column, ascending
@@ -223,6 +225,24 @@ fn want_thumb(key: String, path: String) {
 }
 
 const T_GLIDE: usize = 0x6C1;
+const T_TIP: usize = 0x6C6;
+
+/// What Windows shows when the mouse rests on an item: type, size and date (a folder: date only).
+pub fn tip_text(e: &Entry, home: bool) -> String {
+    let when = date_text(e.modified);
+    if e.dir {
+        return if when.is_empty() { String::new() } else { format!("Date created: {when}") };
+    }
+    let mut lines = Vec::new();
+    if !e.kind.is_empty() {
+        lines.push(if home { format!("Location: {}", e.kind) } else { format!("Type: {}", e.kind) });
+    }
+    lines.push(format!("Size: {}", size_text(e.size)));
+    if !when.is_empty() {
+        lines.push(format!("{}: {when}", if home { "Date accessed" } else { "Date modified" }));
+    }
+    lines.join("\n")
+}
 
 /// One 8 ms step of a wheel glide: a third of the way each step (~100 ms for three rows). (value, finished)
 pub fn glide(at: f32, goal: f32) -> (f32, bool) {
@@ -1321,6 +1341,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     let (n_items, lw) = (ui.entries.len(), list_width(ui, cw));
     let total = cell(eff_view(&ui), 0, n_items, lw).1;
     let lt = LIST_TOP + ex;
+    ui.geom = (cols()[0].1, lt, lw, view_bot);
     let max = (total - (view_bot - lt)).max(0.0);
     ui.scroll = ui.scroll.clamp(0.0, max);
     ui.scroll_max = max;
@@ -1439,6 +1460,12 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         hits.push((r, Hit::Row(i)));
     }
     rt.PopAxisAlignedClip();
+    if let Some((x0, y0, x1, y1)) = ui.band {
+        // Windows' selection rectangle: accent edge over a light accent wash
+        let r = rect(x0.min(x1), y0.min(y1) - ui.scroll, x0.max(x1), y0.max(y1) - ui.scroll);
+        rt.FillRectangle(&r, &rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.47, b: 0.84, a: 0.25 }, None)?);
+        rt.DrawRectangle(&rect(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5), &b(0x0078D4)?, 1.0, None);
+    }
     rt.PopAxisAlignedClip(); // the list area
 
     if max > 0.0 {
@@ -1689,6 +1716,31 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 redraw();
             }
         }
+        WM_MOUSEMOVE if UI.with(|u| u.try_borrow().map(|ui| ui.band.is_some()).unwrap_or(false)) => {
+            let (x, y) = dips(lp);
+            UI.with(|u| {
+                let mut ui = u.borrow_mut();
+                let sc = ui.scroll;
+                if let Some(b) = ui.band.as_mut() {
+                    b.2 = x;
+                    b.3 = y + sc;
+                }
+                let (x0, y0, x1, y1) = ui.band.unwrap();
+                let (lx, lt, lw, _) = ui.geom;
+                let v = eff_view(&ui);
+                let n = ui.entries.len();
+                // every item the rectangle touches (list coordinates: before scrolling)
+                let picked: Vec<usize> = (0..n).filter(|&i| {
+                    let ((cx, cy, cw_, ch_), _) = cell(v, i, n, lw);
+                    let (ix0, iy0) = (lx + cx, lt + cy);
+                    ix0 < x0.max(x1) && ix0 + cw_.min(if v == 0 { 260.0 } else { cw_ }) > x0.min(x1) && iy0 < y0.max(y1) && iy0 + ch_ > y0.min(y1)
+                }).collect();
+                ui.sel = picked.first().copied();
+                ui.more = picked.into_iter().skip(1).collect();
+            });
+            redraw();
+            return LRESULT(0);
+        }
         WM_MOUSEMOVE => {
             let (x, y) = dips(lp);
             if let Some(k) = UI.with(|u| u.borrow().col_drag) {
@@ -1700,10 +1752,18 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             if UI.with(|u| std::mem::replace(&mut u.borrow_mut().hover, h) != h) {
                 let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
                 let _ = TrackMouseEvent(&mut tme);
+                // a file's details as a tooltip after the mouse rests on it for a moment, as in Windows
+                crate::flyout::tooltip(hwnd, None, false);
+                let _ = KillTimer(Some(hwnd), T_TIP);
+                if matches!(h, Some(Hit::Row(_))) {
+                    SetTimer(Some(hwnd), T_TIP, 600, None);
+                }
                 redraw();
             }
         }
         WM_MOUSELEAVE => {
+            crate::flyout::tooltip(hwnd, None, false);
+            let _ = KillTimer(Some(hwnd), T_TIP);
             UI.with(|u| u.borrow_mut().hover = None);
             redraw();
         }
@@ -1748,6 +1808,11 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let k = divider_at(x);
             UI.with(|u| u.borrow_mut().col_drag = k);
             SetCapture(hwnd);
+        }
+        WM_LBUTTONUP if UI.with(|u| u.try_borrow().map(|ui| ui.band.is_some()).unwrap_or(false)) => {
+            UI.with(|u| u.borrow_mut().band = None);
+            let _ = ReleaseCapture();
+            redraw();
         }
         WM_LBUTTONUP if UI.with(|u| u.try_borrow().map(|ui| ui.col_drag.is_some()).unwrap_or(false)) => {
             UI.with(|u| u.borrow_mut().col_drag = None);
@@ -1834,6 +1899,12 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     None => {
                         ui.sel = None;
                         ui.more.clear();
+                        // a press on the list's empty space starts a selection rectangle, as in Explorer
+                        let (lx, lt, lw, lb) = ui.geom;
+                        if x >= lx && x < lx + lw && y >= lt && y < lb {
+                            ui.band = Some((x, y + ui.scroll, x, y + ui.scroll));
+                            SetCapture(hwnd);
+                        }
                     }
                 }
             });
@@ -2022,6 +2093,17 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             redraw();
         }
         WM_PAINT => paint(hwnd),
+        WM_TIMER if wp.0 == T_TIP => {
+            let _ = KillTimer(Some(hwnd), T_TIP);
+            let tip = UI.with(|u| u.try_borrow().ok().and_then(|ui| match ui.hover {
+                Some(Hit::Row(i)) => ui.entries.get(i).map(|e| tip_text(e, ui.path == HOME)),
+                _ => None,
+            }));
+            if let Some(t) = tip.filter(|t| !t.is_empty()) {
+                crate::flyout::tooltip(hwnd, Some(t), false);
+            }
+            return LRESULT(0);
+        }
         WM_TIMER if wp.0 == T_GLIDE => {
             let more = UI.with(|u| {
                 let mut ui = u.borrow_mut();

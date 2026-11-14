@@ -897,6 +897,7 @@ pub(crate) unsafe fn tooltip(bar: HWND, text: Option<String>, above: bool) {
         let _ = SetWindowTheme(t, w!(""), w!(""));
         SendMessageW(t, TTM_SETTIPBKCOLOR, Some(WPARAM(0x2B2B2B)), None);
         SendMessageW(t, TTM_SETTIPTEXTCOLOR, Some(WPARAM(0xFFFFFF)), None);
+        SendMessageW(t, TTM_SETMAXTIPWIDTH, None, Some(LPARAM(420))); // several lines when the text has line breaks
         let font = windows::Win32::Graphics::Gdi::CreateFontW(-12 * windows::Win32::UI::HiDpi::GetDpiForWindow(bar) as i32 / 96, 0, 0, 0, 400, 0, 0, 0, windows::Win32::Graphics::Gdi::DEFAULT_CHARSET, windows::Win32::Graphics::Gdi::OUT_DEFAULT_PRECIS, windows::Win32::Graphics::Gdi::CLIP_DEFAULT_PRECIS, windows::Win32::Graphics::Gdi::CLEARTYPE_QUALITY, 0, w!("Segoe UI"));
         SendMessageW(t, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
         let m = [6i32, 4, 6, 4]; // margins: left, top, right, bottom
