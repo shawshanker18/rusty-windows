@@ -61,6 +61,7 @@ enum Hit {
     Tab(usize),
     TabX(usize),
     NewTab,
+    Twist(usize), // a left-pane chevron: open / fold that row (index into Ui::nav)
 }
 
 #[derive(Default)]
@@ -81,6 +82,10 @@ struct Ui {
     nav_scroll: f32,
     more: Vec<usize>,        // extra selected rows (Ctrl / Shift click); `sel` is the anchor
     places: Vec<(String, String, u32)>, // label, path, glyph
+    nav: Vec<(String, String, u32, u32)>, // the left pane as drawn: label, path, kind, depth (7 = a folder in the tree)
+    tree_open: Vec<String>,          // drives / folders opened in the left pane's tree
+    pc_shut: bool,                   // This PC folded (its drives hidden)
+    tree_kids: HashMap<String, Vec<(String, String)>>, // a tree folder's subfolders (name, path), read once
     sort: (usize, bool),               // column, ascending
     sel: Option<usize>,
     hover: Option<Hit>,
@@ -340,6 +345,47 @@ fn places() -> Vec<(String, String, u32)> {
     v
 }
 
+/// The left pane as shown: the places, with This PC's drives (unless folded) and every opened drive or
+/// folder followed by its subfolders, one level deeper each time.
+fn nav_rows(ui: &mut Ui) -> Vec<(String, String, u32, u32)> {
+    let mut out = Vec::new();
+    let places = ui.places.clone();
+    for (label, path, kind) in places {
+        if kind == 2 && ui.pc_shut {
+            continue;
+        }
+        let depth = if kind == 2 { 1 } else { 0 };
+        out.push((label, path.clone(), kind, depth));
+        if kind == 2 {
+            add_kids(ui, &path, depth + 1, &mut out);
+        }
+    }
+    out
+}
+
+fn add_kids(ui: &mut Ui, path: &str, depth: u32, out: &mut Vec<(String, String, u32, u32)>) {
+    if !ui.tree_open.iter().any(|x| x == path) || depth > 12 {
+        return;
+    }
+    let kids = ui.tree_kids.entry(path.to_string()).or_insert_with(|| subfolders(path)).clone();
+    for (name, p) in kids {
+        out.push((name, p.clone(), 7, depth));
+        add_kids(ui, &p, depth + 1, out);
+    }
+}
+
+/// A folder's own subfolders (hidden and system ones left out, like Explorer), sorted by name.
+pub fn subfolders(path: &str) -> Vec<(String, String)> {
+    let skip = if show_hidden() { 0x4 } else { 0x6 };
+    let mut v: Vec<(String, String)> = std::fs::read_dir(path).into_iter().flatten().flatten()
+        .filter(|e| e.metadata().map(|m| m.is_dir() && m.file_attributes() & skip == 0).unwrap_or(false))
+        .map(|e| (e.file_name().to_string_lossy().to_string(), e.path().display().to_string()))
+        .take(500)
+        .collect();
+    v.sort_by_key(|x| x.0.to_lowercase());
+    v
+}
+
 /// Drives as entries named like Explorer: "Local Disk (C:)".
 fn drives() -> Vec<Entry> {
     let mut out = Vec::new();
@@ -496,6 +542,7 @@ fn load(ui: &mut Ui) {
     refilter(ui);
     ui.scroll = 0.0;
     ui.scroll_goal = None;
+    ui.tree_kids.clear(); // the tree is read again: folders may have come or gone
     unsafe {
         let name = tab_title(&ui.path);
         let _ = SetWindowTextW(HWND(WIN.load(Relaxed) as *mut c_void), &HSTRING::from(name));
@@ -982,21 +1029,22 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
 
     // ---- left pane ----
     rt.PushAxisAlignedClip(&rect(0.0, CMD, NAVW, ch - STATUS), D2D1_ANTIALIAS_MODE_ALIASED);
-    let places = ui.places.clone();
+    let places = nav_rows(ui);
+    ui.nav = places.clone();
     let nav_h = ch - STATUS - CMD;
     let nav_all = places.len() as f32 * 32.0 + 10.0;
     ui.nav_scroll = ui.nav_scroll.clamp(0.0, (nav_all - nav_h).max(0.0));
     let mut y = CMD + 6.0 - ui.nav_scroll;
-    for (i, (label, path, kind)) in places.iter().enumerate() {
+    for (i, (label, path, kind, depth)) in places.iter().enumerate() {
         if *kind == 9 {
             rt.FillRectangle(&rect(10.0, y + 15.0, NAVW - 28.0, y + 16.0), &b(0x3A3A3A)?);
             y += 32.0;
             continue;
         }
-        let indent = if *kind == 2 { 8.0 } else { 0.0 };
+        let indent = 8.0 * *depth as f32;
         let r = rect(2.0, y, NAVW - 20.0, y + 32.0);
         // a drive lights up while you are somewhere inside it (unless one of your folders is the match)
-        let inside = *kind == 2 && ui.path.starts_with(path.as_str()) && !places.iter().any(|(_, p, _)| *p == ui.path);
+        let inside = *kind == 2 && ui.path.starts_with(path.as_str()) && !places.iter().any(|(_, p, _, _)| *p == ui.path);
         let on = *path == ui.path || inside;
         if on || hover == Some(Hit::Place(i)) {
             rt.FillRoundedRectangle(&rrect(rect(r.left, r.top + 2.0, r.right, r.bottom - 2.0), 4.0), &b(if on { 0x2D2D2D } else { 0x262626 })?);
@@ -1007,22 +1055,29 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             _ if *kind == 0 && label == "Gallery" => "shell:::{e88865ea-0e1c-4e20-9aa6-edcd0212c87c}",
             other => other,
         };
-        if path == THIS_PC {
-            ico(0xE70D, &icons10, rect(8.0, y, 24.0, y + 32.0), &dim);
-        } else if *kind == 2 {
-            ico(0xE76C, &icons10, rect(16.0, y, 32.0, y + 32.0), &dim);
+        // chevrons: This PC, drives and tree folders open and fold here (down when open)
+        if path == THIS_PC || *kind == 2 || *kind == 7 {
+            let open = if path == THIS_PC { !ui.pc_shut } else { ui.tree_open.contains(path) };
+            let cr = rect(8.0 + indent, y, 24.0 + indent, y + 32.0);
+            if hover == Some(Hit::Twist(i)) {
+                rt.FillRoundedRectangle(&rrect(rect(cr.left - 2.0, y + 6.0, cr.right + 2.0, y + 26.0), 3.0), &b(0x333333)?);
+            }
+            ico(if open { 0xE70D } else { 0xE76C }, &icons10, cr, &dim);
+            if r.bottom > CMD && r.top < ch - STATUS {
+                hits.push((rect(cr.left - 2.0, y, cr.right + 2.0, y + 32.0), Hit::Twist(i)));
+            }
         } else if *kind == 4 {
             ico(0xE76C, &icons10, rect(8.0, y, 24.0, y + 32.0), &dim);
         }
         let ns_icon = NS_ICONS.lock().unwrap().iter().find(|(t, _)| *kind == 4 && t == path).map(|(_, i)| i.clone());
         let shell_path = ns_icon.as_deref().unwrap_or(shell_path);
         icon16(ui, &format!("place:{label}:{path}"), shell_path, 33.0 + indent, y + 8.0);
-        gtxt(label, &ui9, rect(if *kind == 2 { 63.0 } else { 55.0 }, y, NAVW - if *kind == 1 { 32.0 } else { 12.0 }, y + 32.0), &white);
+        gtxt(label, &ui9, rect(55.0 + indent, y, NAVW - if *kind == 1 { 32.0 } else { 12.0 }, y + 32.0), &white);
         if *kind == 1 {
             ico(0xE842, &icons12, rect(NAVW - 37.0, y, NAVW - 19.0, y + 32.0), &b(0x9F9F9F)?);
         }
         if r.bottom > CMD && r.top < ch - STATUS {
-            hits.push((r, Hit::Place(i)));
+            hits.insert(hits.len().saturating_sub(if path == THIS_PC || *kind == 2 || *kind == 7 { 1 } else { 0 }), (r, Hit::Place(i)));
         }
         y += 32.0;
     }
@@ -1467,8 +1522,19 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     }
                     Some(Hit::Refresh) => load(&mut ui),
                     Some(Hit::Place(i)) => {
-                        if let Some(p) = ui.places.get(i).map(|p| p.1.clone()) {
+                        if let Some(p) = ui.nav.get(i).map(|p| p.1.clone()) {
                             go(&mut ui, p, true);
+                        }
+                    }
+                    Some(Hit::Twist(i)) => {
+                        if let Some(p) = ui.nav.get(i).map(|p| p.1.clone()) {
+                            if p == THIS_PC {
+                                ui.pc_shut = !ui.pc_shut;
+                            } else if let Some(k) = ui.tree_open.iter().position(|x| *x == p) {
+                                ui.tree_open.remove(k);
+                            } else {
+                                ui.tree_open.push(p);
+                            }
                         }
                     }
                     Some(Hit::Column(i)) => {
@@ -1964,6 +2030,18 @@ pub fn take_request() -> Option<String> {
 
 #[cfg(test)]
 mod drive_tests {
+    #[test]
+    fn subfolders_lists_dirs_only() {
+        let root = std::env::temp_dir().join(format!("sb-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        std::fs::create_dir_all(root.join("A")).unwrap();
+        std::fs::write(root.join("file.txt"), "x").unwrap();
+        let v = super::subfolders(root.to_str().unwrap());
+        assert_eq!(v.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), ["A", "b"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn glide_reaches_goal() {
         let (mut at, mut steps) = (0.0f32, 0);
