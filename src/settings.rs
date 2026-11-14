@@ -2394,6 +2394,8 @@ pub fn page_for_uri(uri: &str) -> Option<&'static str> {
         "developers" => "For developers", "windowsupdate" => "Windows Update", "windowsupdate-history" => "Update history",
         "datausage" => "Data usage", "videoplayback" => "Video playback", "backup" => "Windows backup", "storagerecommendations" => "Cleanup recommendations",
         "maps" => "Offline maps", "findmydevice" => "Find my device", "network-dialup" => "Dial-up", "energyrecommendations" => "Energy recommendations",
+        "network-mobilehotspot" => "Mobile hotspot", "savedpasskeys" => "Passkeys", "crossdevice" => "Resume", "mobile-devices" => "Mobile devices",
+        "easeofaccess-speechrecognition" => "Voice access", "personalization-textinput" => "Text input", "family-group" => "Family",
         "windowsupdate-options" => "Advanced options", "windowsinsider" => "Windows Insider Program", "troubleshoot" => "Troubleshoot",
         _ => return None,
     })
@@ -2653,6 +2655,85 @@ fn set_mono(on: bool) {
 const CPU0: PCWSTR = w!("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0");
 const NT: PCWSTR = w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
 type Line = (String, String, bool, String);
+
+// ---- Mobile hotspot: Windows' own tethering (WinRT), on the connection that has the internet
+fn tethering() -> Option<windows::Networking::NetworkOperators::NetworkOperatorTetheringManager> {
+    let profile = windows::Networking::Connectivity::NetworkInformation::GetInternetConnectionProfile().ok()?;
+    windows::Networking::NetworkOperators::NetworkOperatorTetheringManager::CreateFromConnectionProfile(&profile).ok()
+}
+fn hotspot_on() -> bool {
+    tethering().and_then(|m| m.TetheringOperationalState().ok()) == Some(windows::Networking::NetworkOperators::TetheringOperationalState::On)
+}
+fn set_hotspot(on: bool) {
+    // starting takes a second or two: done on a worker so the window keeps drawing
+    std::thread::spawn(move || {
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+        if let Some(m) = tethering() {
+            let _ = if on { m.StartTetheringAsync().and_then(|a| a.get()).map(|_| ()) } else { m.StopTetheringAsync().and_then(|a| a.get()).map(|_| ()) };
+        }
+    });
+}
+fn hotspot_facts() -> Vec<Line> {
+    let Some(m) = tethering() else {
+        return vec![("Not available".into(), "This connection can't be shared".into(), false, String::new())];
+    };
+    let mut v = Vec::new();
+    if let Ok(c) = m.GetCurrentAccessPointConfiguration() {
+        v.push(("Name".into(), c.Ssid().map(|s| s.to_string()).unwrap_or_default(), false, String::new()));
+        v.push(("Password".into(), c.Passphrase().map(|s| s.to_string()).unwrap_or_default(), false, String::new()));
+    }
+    let n = m.ClientCount().unwrap_or(0);
+    let max = m.MaxClientCount().unwrap_or(8);
+    v.push(("Devices connected".into(), format!("{n} of {max}"), false, String::new()));
+    v
+}
+
+// ---- Passkeys saved on this device (Windows Hello), from Windows' WebAuthn API
+fn passkeys() -> Vec<Line> {
+    use windows::Win32::Networking::WindowsWebServices::*;
+    let opts = WEBAUTHN_GET_CREDENTIALS_OPTIONS { dwVersion: WEBAUTHN_GET_CREDENTIALS_OPTIONS_CURRENT_VERSION, ..Default::default() };
+    let mut v = Vec::new();
+    unsafe {
+        if let Ok(list) = WebAuthNGetPlatformCredentialList(&opts) {
+            if !list.is_null() {
+                let items = std::slice::from_raw_parts((*list).ppCredentialDetails, (*list).cCredentialDetails as usize);
+                for d in items.iter().filter(|d| !d.is_null()) {
+                    let d = &**d;
+                    let text = |p: PCWSTR| if p.is_null() { String::new() } else { p.to_string().unwrap_or_default() };
+                    let site = if d.pRpInformation.is_null() { String::new() } else { text((*d.pRpInformation).pwszId) };
+                    let user = if d.pUserInformation.is_null() { String::new() } else { text((*d.pUserInformation).pwszName) };
+                    v.push((site, user, false, String::new()));
+                }
+                WebAuthNFreePlatformCredentialList(list);
+            }
+        }
+    }
+    if v.is_empty() {
+        v.push(("No passkeys saved on this device".into(), String::new(), false, String::new()));
+    }
+    v
+}
+
+reg_switch!(resume_on, set_resume_on, r"Software\Microsoft\Windows\CurrentVersion\CrossDeviceResume\Configuration", "IsResumeAllowed", on = 1, off = 0, missing = true);
+reg_switch!(resume_onedrive, set_resume_onedrive, r"Software\Microsoft\Windows\CurrentVersion\CrossDeviceResume\Configuration", "IsOneDriveResumeAllowed", on = 1, off = 0, missing = true);
+reg_switch!(resume_whatsapp, set_resume_whatsapp, r"Software\Microsoft\Windows\CurrentVersion\CrossDeviceResume\Configuration", "IsWhatsAppResumeAllowed", on = 1, off = 0, missing = true);
+reg_switch!(resume_spotify, set_resume_spotify, r"Software\Microsoft\Windows\CurrentVersion\CrossDeviceResume\Configuration", "IsSpotifyResumeAllowed", on = 1, off = 0, missing = true);
+reg_switch!(mobile_access, set_mobile_access, r"Software\Microsoft\Windows\CurrentVersion\Mobility", "CrossDeviceEnabled", on = 1, off = 0, missing = false);
+reg_switch!(phone_link, set_phone_link, r"Software\Microsoft\Windows\CurrentVersion\Mobility", "PhoneLinkEnabled", on = 1, off = 0, missing = false);
+
+// ---- Voice access: running or not (Windows keeps its state here)
+fn voice_access() -> bool {
+    hkcu_u32(r"Software\Microsoft\VoiceAccess", "RunningState") == Some(1)
+}
+fn set_voice_access(on: bool) {
+    unsafe {
+        if on {
+            windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), w!("voiceaccess.exe"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+        } else {
+            windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), w!("taskkill.exe"), w!("/im voiceaccess.exe"), PCWSTR::null(), SW_HIDE);
+        }
+    }
+}
 
 /// Data usage: what each network adapter has sent and received since the PC started.
 // ponytail: counters since start-up; Windows' 30-day totals live in its SRUM database
@@ -3338,6 +3419,38 @@ fn pages() -> Vec<Page> {
             r(0, "Apps", "", Header),
             r(0, "", "", Volumes(crate::qsx::mixer, crate::qsx::set_app_volume)),
             r(0xE713, "App input and output devices", "In Windows' own page", Link("ms-settings:apps-volume")),
+        ]),
+        sub("Mobile hotspot", "Network & internet", vec![
+            r(0xE704, "Mobile hotspot", "Share my internet connection with other devices", Toggle(hotspot_on, set_hotspot)),
+            r(0xE946, "Properties", "", Facts(hotspot_facts)),
+        ]),
+        sub("Passkeys", "Accounts", vec![
+            r(0, "Saved passkeys", "", Header),
+            r(0xE8D7, "Passkeys on this device", "Sign in to these sites with your face, fingerprint or PIN", Facts(passkeys)),
+        ]),
+        sub("Resume", "Apps", vec![
+            r(0xEA6C, "Resume", "Continue what you were doing on your phone on this PC", Toggle(resume_on, set_resume_on)),
+            r(0, "Apps", "", Header),
+            r(0xE753, "OneDrive", "Files you opened on your phone", Toggle(resume_onedrive, set_resume_onedrive)),
+            r(0xE8BD, "WhatsApp", "", Toggle(resume_whatsapp, set_resume_whatsapp)),
+            r(0xE8D6, "Spotify", "", Toggle(resume_spotify, set_resume_spotify)),
+        ]),
+        sub("Mobile devices", "Bluetooth & devices", vec![
+            r(0xE1C9, "Allow this PC to access your mobile devices", "Use your phone's camera, files and messages here", Toggle(mobile_access, set_mobile_access)),
+            r(0xE8EA, "Phone Link", "Show my phone's notifications, messages and calls", Toggle(phone_link, set_phone_link)),
+        ]),
+        sub("Voice access", "Accessibility", vec![
+            r(0xE720, "Voice access", "Control your PC and write text with your voice", Toggle(voice_access, set_voice_access)),
+            r(0xE765, "Voice typing", "Windows logo key + H in any text box", Sub("Typing")),
+        ]),
+        sub("Text input", "Personalization", vec![
+            r(0xE765, "Touch keyboard and typing", "Suggestions, autocorrect, touch keyboard", Sub("Typing")),
+            r(0xF2B7, "Input method editor", "Languages and keyboards", Sub("Language & region")),
+            r(0xE76E, "Emoji and more", "Windows logo key + period (.)", Info(|| "Emoji, GIFs, kaomoji, symbols and clipboard history".into())),
+        ]),
+        sub("Family", "Accounts", vec![
+            r(0xE716, "Your family", "Add members, set screen time, content filters and spending limits", Link("https://family.microsoft.com")),
+            r(0xE77B, "Other users", "Accounts on this PC", Sub("Other users")),
         ]),
         sub("Data usage", "Network & internet", vec![
             r(0, "Usage since start-up", "", Header),
