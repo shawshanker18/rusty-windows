@@ -318,8 +318,91 @@ pub fn icon_file(display_icon: &str) -> String {
 
 /// The programs Windows lists under Installed apps, from its uninstall records (this user's and the
 /// PC's, 64- and 32-bit), without system components and patches, by name.
-// ponytail: Store (packaged) apps are not listed yet; they come from the package manager, not these records
 fn installed_apps() -> Vec<crate::qsx::Item> {
+    let mut v = desktop_apps();
+    for a in store_apps() {
+        if !v.iter().any(|d| d.name == a.name) {
+            v.push(a);
+        }
+    }
+    sort_apps(&mut v, APPS_SORT.load(std::sync::atomic::Ordering::Relaxed));
+    v
+}
+
+/// Store (packaged) apps installed for you, from Windows' package manager: name, version, publisher,
+/// install date, logo. Frameworks, resource packs and Windows' own system packages are left out, as
+/// Windows' list does.
+fn store_apps() -> Vec<crate::qsx::Item> {
+    use windows::ApplicationModel::PackageSignatureKind;
+    use windows::Management::Deployment::PackageManager;
+    let mut out = Vec::new();
+    let Ok(pm) = PackageManager::new() else { return out };
+    let Ok(list) = pm.FindPackagesByUserSecurityId(&HSTRING::new()) else { return out };
+    for pkg in list {
+        let keep = (|| -> windows::core::Result<bool> {
+            Ok(!pkg.IsFramework()? && !pkg.IsResourcePackage()? && !pkg.IsBundle().unwrap_or(false) && pkg.SignatureKind()? != PackageSignatureKind::System)
+        })()
+        .unwrap_or(false);
+        if !keep {
+            continue;
+        }
+        let name = pkg.DisplayName().map(|s| s.to_string()).unwrap_or_default();
+        if name.is_empty() || name.starts_with("ms-resource:") {
+            continue;
+        }
+        let publisher = pkg.PublisherDisplayName().map(|s| s.to_string()).unwrap_or_default();
+        let version = pkg.Id().and_then(|i| i.Version()).map(|v| format!("{}.{}.{}.{}", v.Major, v.Minor, v.Build, v.Revision)).unwrap_or_default();
+        // DateTime: 100 ns since 1601 -> YYYYMMDD, the uninstall records' format
+        let date = pkg.InstalledDate().map(|d| {
+            let ft = windows::Win32::Foundation::FILETIME { dwLowDateTime: d.UniversalTime as u32, dwHighDateTime: (d.UniversalTime >> 32) as u32 };
+            let mut st = windows::Win32::Foundation::SYSTEMTIME::default();
+            unsafe { let _ = windows::Win32::System::Time::FileTimeToSystemTime(&ft, &mut st); }
+            format!("{:04}{:02}{:02}", st.wYear, st.wMonth, st.wDay)
+        }).unwrap_or_default();
+        let logo = pkg.Logo().and_then(|u| u.RawUri()).map(|u| u.to_string()).unwrap_or_default();
+        let logo = logo.strip_prefix("file:///").map(|p| p.replace('/', "\\").replace("%20", " ")).unwrap_or(logo);
+        // its icon is its Start entry's (the logo file alone only gives the PNG file-type icon)
+        let aumid = pkg.GetAppListEntries().ok().and_then(|l| l.into_iter().next()).and_then(|e| e.AppUserModelId().ok()).map(|s| s.to_string());
+        let logo = aumid.map(|a| format!(r"shell:AppsFolder\{a}")).unwrap_or_else(|| scaled_asset(&logo));
+        let full = pkg.Id().and_then(|i| i.FullName()).map(|s| s.to_string()).unwrap_or_default();
+        out.push(crate::qsx::Item {
+            sub: app_line(&version, &publisher, &date, 0),
+            key: format!("app\t{logo}\tpkg:{full}\t{date}"),
+            name,
+            ..Default::default()
+        });
+    }
+    out
+}
+
+/// A package's logo as a file on disk: the manifest names "Assets\StoreLogo.png", the package holds
+/// "StoreLogo.scale-100.png" (or targetsize-, or another scale): take the closest that exists.
+pub fn scaled_asset(path: &str) -> String {
+    let p = std::path::Path::new(path);
+    if p.is_file() {
+        return path.to_string();
+    }
+    let (Some(dir), Some(stem)) = (p.parent(), p.file_stem().map(|s| s.to_string_lossy().to_lowercase())) else { return path.to_string() };
+    // WindowsApps folders cannot be listed by a user, but their files can be read: try the usual names
+    let ext = p.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_else(|| "png".into());
+    for q in ["scale-100", "scale-125", "scale-150", "scale-200", "targetsize-32", "targetsize-48", "scale-400"] {
+        let c = dir.join(format!("{stem}.{q}.{ext}"));
+        if c.is_file() {
+            return c.display().to_string();
+        }
+    }
+    let mut found: Vec<String> = std::fs::read_dir(dir).into_iter().flatten().flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| { let l = n.to_lowercase(); l.starts_with(&format!("{stem}.")) && (l.ends_with(".png") || l.ends_with(".jpg")) })
+        .collect();
+    // prefer the 100% scale, then the smallest size
+    found.sort_by_key(|n| (!n.to_lowercase().contains("scale-100"), n.len(), n.clone()));
+    found.first().map(|n| dir.join(n).display().to_string()).unwrap_or_else(|| path.to_string())
+}
+
+/// The programs in Windows' uninstall records (this user's and the PC's, 64- and 32-bit), without
+/// system components and patches.
+fn desktop_apps() -> Vec<crate::qsx::Item> {
     use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
     let mut out: Vec<crate::qsx::Item> = Vec::new();
     unsafe {
@@ -352,7 +435,6 @@ fn installed_apps() -> Vec<crate::qsx::Item> {
             let _ = RegCloseKey(k);
         }
     }
-    sort_apps(&mut out, APPS_SORT.load(std::sync::atomic::Ordering::Relaxed));
     out
 }
 
@@ -382,6 +464,17 @@ fn uninstall_app(id: &str, name: &str) {
     unsafe {
         let ask = HSTRING::from(format!("This app and its related info will be uninstalled.\n\n{name}"));
         if MessageBoxW(None, &ask, w!("Uninstall"), MB_OKCANCEL | MB_ICONQUESTION | MB_SETFOREGROUND) != IDOK {
+            return;
+        }
+        // a Store app: Windows' package manager removes it (as Settings does)
+        if let Some(full) = command.strip_prefix("pkg:") {
+            let full = HSTRING::from(full);
+            std::thread::spawn(move || {
+                let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+                if let Ok(pm) = windows::Management::Deployment::PackageManager::new() {
+                    let _ = pm.RemovePackageAsync(&full).and_then(|op| op.get());
+                }
+            });
             return;
         }
         let mut cmd: Vec<u16> = command.encode_utf16().chain([0]).collect();
@@ -2226,42 +2319,6 @@ fn open_osk(_: &str, _: &str) {
 
 // ======================= Apps and Windows Update (PLAN-600 S87-S100, S176-S185) =======================
 
-/// S89 Store (packaged) apps installed for this user, from the AppModel repository; frameworks and
-/// language packs are left out, as Settings does.
-pub fn package_parts(full: &str) -> Option<(String, String)> {
-    // Name_Version_Arch_Resource_Publisher
-    let p: Vec<&str> = full.split('_').collect();
-    if p.len() < 5 || p[3] != "" && p[3] != "~" { return None; } // resource packs carry a language here
-    let name = p[0];
-    if ["Framework", "VCLibs", ".NET.", "UI.Xaml", "WindowsAppRuntime", "Native.", "Services.Store", "LanguageExperiencePack"].iter().any(|f| name.contains(f)) {
-        return None;
-    }
-    Some((name.rsplit('.').next().unwrap_or(name).to_string(), p[1].to_string()))
-}
-fn store_apps() -> Vec<crate::qsx::Item> {
-    let base = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
-    let mut v: Vec<crate::qsx::Item> = Vec::new();
-    for full in unsafe { reg_subkeys(HKEY_CURRENT_USER, base) } {
-        if let Some((name, ver)) = package_parts(&full) {
-            if !v.iter().any(|x| x.name == name) {
-                v.push(crate::qsx::Item { key: format!("pkg\t{full}"), name, sub: format!("{ver}  |  Microsoft Store app"), ..Default::default() });
-            }
-        }
-    }
-    v.sort_by_key(|i| i.name.to_lowercase());
-    v
-}
-fn uninstall_package(id: &str, name: &str) {
-    let Some(full) = id.strip_prefix("pkg\t") else { return };
-    unsafe {
-        if MessageBoxW(None, &HSTRING::from(format!("This app and its related info will be uninstalled.\n\n{name}")), w!("Uninstall"), MB_OKCANCEL | MB_ICONQUESTION | MB_SETFOREGROUND) != IDOK {
-            return;
-        }
-    }
-    use std::os::windows::process::CommandExt;
-    let _ = std::process::Command::new("powershell.exe").args(["-NoProfile", "-Command", &format!("Remove-AppxPackage -Package '{}'", full.replace('\'', ""))]).creation_flags(0x0800_0000).spawn();
-}
-
 /// S92 / S93 the app each common file and link type opens with (changing it stays in Windows' page:
 /// Windows protects these choices with a hash only it can write).
 fn default_apps() -> Vec<Line> {
@@ -3878,10 +3935,7 @@ fn pages() -> Vec<Page> {
         ]),
         sub("Installed apps", "Apps", vec![
             r(0xE8CB, "Sort by", "", Choice(apps_sort, apps_sorts, set_apps_sort)),
-            r(0, "Desktop apps", "", Header),
             r(0, "", "", Actions(installed_apps, "Uninstall", uninstall_app)),
-            r(0, "Microsoft Store apps", "", Header),
-            r(0, "", "", Actions(store_apps, "Uninstall", uninstall_package)),
         ]),
         sub("Default apps", "Apps", vec![
             r(0, "Defaults by file and link type", "", Header),
@@ -5661,10 +5715,6 @@ mod tests {
 
     #[test]
     fn store_package_names() {
-        assert_eq!(super::package_parts("Microsoft.WindowsCalculator_11.2410.0.0_x64__8wekyb3d8bbwe"), Some(("WindowsCalculator".into(), "11.2410.0.0".into())));
-        assert_eq!(super::package_parts("Microsoft.VCLibs.140.00_14.0.33519.0_x64__8wekyb3d8bbwe"), None);
-        assert_eq!(super::package_parts("Microsoft.LanguageExperiencePackfr-FR_1.0_neutral__8wekyb3d8bbwe"), None);
-        assert_eq!(super::package_parts("Microsoft.Photos_1.0_neutral_split.scale-125_8wekyb3d8bbwe"), None);
     }
 
     #[test]

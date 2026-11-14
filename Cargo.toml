@@ -84,6 +84,8 @@ features = [
   "Networking_NetworkOperators",
   "Media_Control",
   "ApplicationModel",
+  "Management_Deployment",
+  "ApplicationModel_Core",
   "ApplicationModel_DataTransfer",
   "UI_Notifications",
   "UI_Notifications_Management",
