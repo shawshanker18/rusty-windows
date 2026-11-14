@@ -5162,15 +5162,12 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                             UI.with(|u| u.borrow_mut().drop = Some((i, opts, cur)));
                         }
                         Kind::Flat(_, options, set) => {
-                            if let Ok(m) = CreatePopupMenu() {
+                            {
                                 let now = UI.with(|u| u.borrow().vals.get(i).map(|v| v.s.clone()).unwrap_or_default());
-                                for (k, o) in options().iter().enumerate() {
-                                    let _ = AppendMenuW(m, if *o == now { MF_STRING | MF_CHECKED } else { MF_STRING }, k + 1, &HSTRING::from(o.as_str()));
-                                }
+                                let items: Vec<crate::menu::Item> = options().iter().enumerate().map(|(k, o)| crate::menu::Item::new(k as u32 + 1, 0, o).checked(*o == now)).collect();
                                 let mut pt = POINT::default();
                                 let _ = GetCursorPos(&mut pt);
-                                let cmd = TrackPopupMenu(m, TPM_RETURNCMD, pt.x, pt.y, None, hwnd, None).0;
-                                let _ = DestroyMenu(m);
+                                let cmd = crate::menu::pick(hwnd, items, pt.x - 12, pt.y + 8).unwrap_or(0);
                                 if cmd > 0 {
                                     std::thread::spawn(move || {
                                         set(cmd as usize - 1);

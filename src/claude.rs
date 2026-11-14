@@ -3620,17 +3620,14 @@ fn user_commands() -> (Vec<String>, Vec<String>) {
 unsafe fn slash_menu(edit: HWND) -> bool {
     let (skills, cmds) = user_commands();
     let list = slash_commands(&skills, &cmds);
-    let Ok(m) = CreatePopupMenu() else { return false };
-    for (k, n) in list.iter().enumerate() {
+    let items: Vec<crate::menu::Item> = list.iter().enumerate().map(|(k, n)| {
         let help = slash_help(n);
-        let label = if help.is_empty() { format!("/{n}") } else { format!("/{n}\t{help}") };
-        let _ = AppendMenuW(m, MF_STRING, k + 1, &windows::core::HSTRING::from(label));
-    }
+        crate::menu::Item::new(k as u32 + 1, 0, &if help.is_empty() { format!("/{n}") } else { format!("/{n}\t{help}") })
+    }).collect();
     let mut r = RECT::default();
     let _ = GetWindowRect(edit, &mut r);
     let parent = GetParent(edit).unwrap_or(edit);
-    let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_BOTTOMALIGN, r.left, r.top - 4, None, parent, None).0;
-    let _ = DestroyMenu(m);
+    let cmd = crate::menu::pick_up(parent, items, r.left, r.top - 8).unwrap_or(0);
     let text = if cmd > 0 { format!("/{} ", list[cmd as usize - 1]) } else { "/".to_string() };
     let _ = SetWindowTextW(edit, &windows::core::HSTRING::from(text.as_str()));
     let n = text.encode_utf16().count();
@@ -3670,14 +3667,10 @@ unsafe fn mention_menu(edit: HWND) -> bool {
     if list.is_empty() {
         return false;
     }
-    let Ok(m) = CreatePopupMenu() else { return false };
-    for (k, n) in list.iter().enumerate() {
-        let _ = AppendMenuW(m, MF_STRING, k + 1, &windows::core::HSTRING::from(n.as_str()));
-    }
+    let items: Vec<crate::menu::Item> = list.iter().enumerate().map(|(k, n)| crate::menu::Item::new(k as u32 + 1, if n.ends_with('/') { 0xE8B7 } else { 0xE8A5 }, n)).collect();
     let mut r = RECT::default();
     let _ = GetWindowRect(edit, &mut r);
-    let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_BOTTOMALIGN, r.left, r.top - 4, None, GetParent(edit).unwrap_or(edit), None).0;
-    let _ = DestroyMenu(m);
+    let cmd = crate::menu::pick_up(GetParent(edit).unwrap_or(edit), items, r.left, r.top - 8).unwrap_or(0);
     let ins = if cmd > 0 {
         let p = &list[cmd as usize - 1];
         if p.contains(' ') { format!("@\"{p}\" ") } else { format!("@{p} ") }
@@ -3965,17 +3958,16 @@ unsafe fn gear_menu(hwnd: HWND) {
     }
 }
 
+/// One of the window's menus, in the Windows 11 / app style (crate::menu); a label's text after a tab
+/// shows dim at the right. It opens upward from the pointer, like the app's pickers.
 unsafe fn menu(hwnd: HWND, items: &[(&str, &str)], current: &str) -> Option<String> {
-    let m = CreatePopupMenu().ok()?;
-    for (k, (label, value)) in items.iter().enumerate() {
-        let flags = if *value == current { MF_STRING | MF_CHECKED } else { MF_STRING };
-        let _ = AppendMenuW(m, flags, k + 1, &windows::core::HSTRING::from(*label));
-    }
+    let list: Vec<crate::menu::Item> = items.iter().enumerate().map(|(k, (label, value))| {
+        if label.is_empty() && value.is_empty() { crate::menu::Item::sep() } else { crate::menu::Item::new(k as u32 + 1, 0, label).checked(*value == current && !current.is_empty()) }
+    }).collect();
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
-    let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_BOTTOMALIGN, pt.x, pt.y, None, hwnd, None).0;
-    let _ = DestroyMenu(m);
-    (cmd > 0).then(|| items[cmd as usize - 1].1.to_string())
+    let cmd = crate::menu::pick_up(hwnd, list, pt.x - 12, pt.y - 6)?;
+    Some(items[cmd as usize - 1].1.to_string())
 }
 
 unsafe fn pick(hwnd: HWND, folder: bool) -> Option<String> {

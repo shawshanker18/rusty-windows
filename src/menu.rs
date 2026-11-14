@@ -31,16 +31,18 @@ pub struct Item {
     pub id: u32,
     pub glyph: u32, // Segoe Fluent Icons code point, 0 for none
     pub label: String,
+    pub hint: String, // dim text at the right (a shortcut or an explanation): the part after a tab
     pub checked: bool,
     pub enabled: bool,
 }
 
 impl Item {
     pub fn new(id: u32, glyph: u32, label: &str) -> Self {
-        Item { id, glyph, label: label.into(), checked: false, enabled: true }
+        let (l, h) = label.split_once('\t').unwrap_or((label, ""));
+        Item { id, glyph, label: l.into(), hint: h.into(), checked: false, enabled: true }
     }
     pub fn sep() -> Self {
-        Item { id: 0, glyph: 0, label: String::new(), checked: false, enabled: false }
+        Item { id: 0, glyph: 0, label: String::new(), hint: String::new(), checked: false, enabled: false }
     }
     pub fn checked(mut self, on: bool) -> Self {
         self.checked = on;
@@ -81,6 +83,8 @@ struct St {
     items: Vec<Item>,
     hover: Option<usize>,
     done: Option<Option<u32>>,
+    scroll: f32, // a list taller than the screen scrolls (wheel, or the keys keep the highlight in view)
+    view: f32,   // the menu's visible height (DIPs)
     rt: Option<ID2D1DCRenderTarget>,
     dw: Option<IDWriteFactory>,
 }
@@ -105,6 +109,7 @@ unsafe fn draw(st: &mut St, w: f32) -> windows::core::Result<()> {
     let icons = fmt(w!("Segoe Fluent Icons"), 16.0, DWRITE_TEXT_ALIGNMENT_CENTER)?;
     let icons12 = fmt(w!("Segoe Fluent Icons"), 12.0, DWRITE_TEXT_ALIGNMENT_CENTER)?;
     let (rows, _) = layout(&st.items);
+    let rows: Vec<(f32, f32)> = rows.into_iter().map(|(a, b)| (a - st.scroll, b - st.scroll)).collect();
     let any_glyph = st.items.iter().any(|i| i.glyph != 0 || i.checked);
     for (k, (it, (y0, y1))) in st.items.iter().zip(rows).enumerate() {
         if it.id == 0 {
@@ -123,6 +128,10 @@ unsafe fn draw(st: &mut St, w: f32) -> windows::core::Result<()> {
         }
         let x = if any_glyph { 44.0 } else { 16.0 };
         rt.DrawText(&utf16(&it.label), &text, &rect(x, y0, w - 16.0, y1), &fg, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        if !it.hint.is_empty() {
+            let hint = fmt(w!("Segoe UI Variable Text"), 12.0, DWRITE_TEXT_ALIGNMENT_TRAILING)?;
+            rt.DrawText(&utf16(&it.hint), &hint, &rect(x, y0, w - 16.0, y1), &b(0x9F9F9F)?, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        }
     }
     Ok(())
 }
@@ -133,7 +142,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     }
     let s = GetDpiForWindow(hwnd) as f32 / 96.0;
     let at = |lp: LPARAM| ((lp.0 & 0xFFFF) as i16 as f32 / s, ((lp.0 >> 16) & 0xFFFF) as i16 as f32 / s);
-    let row_at = |y: f32| ST.with(|st| { let st = st.borrow(); let (rows, _) = layout(&st.items); rows.iter().position(|(a, b)| y >= *a && y < *b).filter(|&k| st.items[k].id != 0 && st.items[k].enabled) });
+    let row_at = |y: f32| ST.with(|st| { let st = st.borrow(); let (rows, _) = layout(&st.items); let y = y + st.scroll; rows.iter().position(|(a, b)| y >= *a && y < *b).filter(|&k| st.items[k].id != 0 && st.items[k].enabled) });
     match msg {
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -177,6 +186,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             LRESULT(0)
         }
+        WM_MOUSEWHEEL => {
+            let d = ((wp.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
+            ST.with(|st| { let mut st = st.borrow_mut(); let (_, h) = layout(&st.items); let max = (h - st.view).max(0.0); st.scroll = (st.scroll - d * ROW * 3.0).clamp(0.0, max); });
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            LRESULT(0)
+        }
         WM_LBUTTONUP => {
             let (_, y) = at(lp);
             if let Some(k) = row_at(y) {
@@ -188,7 +203,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             match VIRTUAL_KEY(wp.0 as u16) {
                 VK_ESCAPE => ST.with(|st| st.borrow_mut().done = Some(None)),
                 VK_DOWN | VK_UP => {
-                    ST.with(|st| { let mut st = st.borrow_mut(); let n = step(&st.items, st.hover, wp.0 as u16 == VK_DOWN.0); st.hover = n; });
+                    ST.with(|st| {
+                        let mut st = st.borrow_mut();
+                        let n = step(&st.items, st.hover, wp.0 as u16 == VK_DOWN.0);
+                        st.hover = n;
+                        // keep it in view
+                        if let Some(k) = n {
+                            let (rows, _) = layout(&st.items);
+                            let (a, b) = rows[k];
+                            if a - PAD < st.scroll { st.scroll = (a - PAD).max(0.0); }
+                            if b + PAD > st.scroll + st.view { st.scroll = b + PAD - st.view; }
+                        }
+                    });
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
                 VK_RETURN | VK_SPACE => ST.with(|st| { let mut st = st.borrow_mut(); if let Some(k) = st.hover { let id = st.items[k].id; st.done = Some(Some(id)); } }),
@@ -237,18 +263,19 @@ unsafe fn show(owner: HWND, items: Vec<Item>, x: i32, y: i32, up: bool) -> Optio
     });
     // size from the longest label (measured), at the owner's scale
     let s = if owner.is_invalid() { crate::flyout::primary_scale() } else { GetDpiForWindow(owner) as f32 / 96.0 };
-    let longest = items.iter().map(|i| i.label.chars().count()).max().unwrap_or(4) as f32;
-    let w = ((longest * 7.6 + 44.0 + 40.0).max(180.0) * s).round() as i32;
+    let longest = items.iter().map(|i| i.label.chars().count() as f32 * 7.6 + if i.hint.is_empty() { 0.0 } else { i.hint.chars().count() as f32 * 6.4 + 32.0 }).fold(30.0, f32::max);
+    let w = ((longest + 44.0 + 40.0).max(180.0).min(720.0) * s).round() as i32;
     let (_, hgt) = layout(&items);
-    let h = (hgt * s).round() as i32;
     // keep it on the screen the point is on
     let mon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
     let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     let _ = GetMonitorInfoW(mon, &mut mi);
     let wa = mi.rcWork;
+    let room = if up { y - wa.top } else { wa.bottom - y }.max((wa.bottom - wa.top) / 2) - 8;
+    let h = ((hgt * s).round() as i32).min(room);
     let px = x.min(wa.right - w).max(wa.left);
     let py = if up || y + h > wa.bottom { (y - h).max(wa.top) } else { y };
-    ST.with(|st| { let mut st = st.borrow_mut(); st.items = items; st.hover = None; st.done = None; });
+    ST.with(|st| { let mut st = st.borrow_mut(); st.items = items; st.hover = None; st.done = None; st.scroll = 0.0; st.view = h as f32 / s; });
     // never takes the focus (a panel like Start closes when it loses it): the mouse is captured instead,
     // and the keys pressed meanwhile are routed here, as Win32 menus do
     let Ok(hwnd) = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, w!("shellbits_menu"), w!(""), WS_POPUP, px, py, w, h, Some(owner), None, Some(inst), None) else { return None };
