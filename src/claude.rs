@@ -111,7 +111,7 @@ pub struct Entry {
 
 impl Entry {
     fn new(kind: Kind, text: impl Into<String>) -> Self {
-        Entry { kind, text: text.into(), tool: String::new(), request_id: String::new(), input: String::new(), images: Vec::new(), picks: Vec::new(), time: String::new() }
+        Entry { kind, text: shown_text(text.into()), tool: String::new(), request_id: String::new(), input: String::new(), images: Vec::new(), picks: Vec::new(), time: String::new() }
     }
 }
 
@@ -591,6 +591,16 @@ pub fn match_ranges(text: &str, q: &str) -> Vec<(u32, u32)> {
         }
     }
     out
+}
+
+/// Text longer than SHOWN_MAX characters is cut for display: laying out megabytes of one message in
+/// DirectWrite takes minutes (a pasted log, a tool's huge output) and froze the window.
+const SHOWN_MAX: usize = 60_000;
+pub fn shown_text(s: String) -> String {
+    match s.char_indices().nth(SHOWN_MAX) {
+        Some((cut, _)) => format!("{}\n\n\u{2026} ({} more characters not shown)", &s[..cut], s[cut..].chars().count()),
+        None => s,
+    }
 }
 
 /// The text an item can be found by.
@@ -3163,8 +3173,27 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         if hov(*act) {
             rt.FillRectangle(&r, &b(if *act == Act::Close { 0xC42B1C } else { 0x2D2D2D })?);
         }
-        // the app's caption glyphs are a soft grey until hovered
-        ico(*cp, &g.icon10, r, if hov(*act) { &white } else { &soft });
+        // the app's caption glyphs: thin 1 px grey lines, 10 px across (white when hovered)
+        let _ = cp;
+        let col = if hov(*act) { white.clone() } else { soft.clone() };
+        let (cx, cy) = (((r.left + r.right) / 2.0).round() + 0.5, ((r.top + r.bottom) / 2.0).round() + 0.5);
+        let ln = |x0: f32, y0: f32, x1: f32, y1: f32| rt.DrawLine(windows_numerics::Vector2 { X: x0, Y: y0 }, windows_numerics::Vector2 { X: x1, Y: y1 }, &col, 1.0, None);
+        match k {
+            0 => ln(cx - 5.0, cy, cx + 5.0, cy),
+            1 if maximized => {
+                // restore: a square with another behind it, up and right
+                rt.DrawRectangle(&rect(cx - 5.0, cy - 3.0, cx + 3.0, cy + 5.0), &col, 1.0, None);
+                ln(cx - 3.0, cy - 3.0, cx - 3.0, cy - 5.0);
+                ln(cx - 3.0, cy - 5.0, cx + 5.0, cy - 5.0);
+                ln(cx + 5.0, cy - 5.0, cx + 5.0, cy + 3.0);
+                ln(cx + 5.0, cy + 3.0, cx + 3.0, cy + 3.0);
+            }
+            1 => rt.DrawRectangle(&rect(cx - 5.0, cy - 5.0, cx + 5.0, cy + 5.0), &col, 1.0, None),
+            _ => {
+                ln(cx - 5.0, cy - 5.0, cx + 5.0, cy + 5.0);
+                ln(cx + 5.0, cy - 5.0, cx - 5.0, cy + 5.0);
+            }
+        }
         hits.push((r, *act));
     }
     let tools = [(Act::Panel, "list"), (Act::Tool(0), "terminal"), (Act::Tool(1), "diff"), (Act::Tool(2), "globe"), (Act::Tool(3), "folder"), (Act::Tool(4), "ellipsis")];
@@ -3181,7 +3210,12 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             rt.DrawRoundedRectangle(&rrect(rect(cx - 7.5, cy - 7.5, cx + 7.5, cy + 7.5), 2.5), &white, 1.5, None);
             lucide(rt, name, rect(r.left + 2.0, r.top, r.right + 2.0, r.bottom), 9.0, &white);
         } else {
-            lucide(rt, name, r, 18.0, &white);
+            lucide(rt, name, r, 17.0, &white);
+        }
+        if k == 0 {
+            // the app parts the panel button from the pane buttons with a thin line
+            let lx = cw - 304.0;
+            rt.FillRectangle(&rect(lx, 10.0, lx + 1.0, 26.0), &b(0x2E2E2E)?);
         }
         hits.push((r, *act));
     }
@@ -6059,6 +6093,15 @@ pub unsafe fn snapshot(path: &str) -> windows::core::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn huge_text_is_cut_for_display() {
+        assert_eq!(shown_text("short".into()), "short");
+        let big = "\u{e9}".repeat(SHOWN_MAX + 5);
+        let s = shown_text(big);
+        assert!(s.ends_with("(5 more characters not shown)"));
+        assert_eq!(s.chars().filter(|c| *c == '\u{e9}').count(), SHOWN_MAX);
+    }
+
     #[test]
     fn png_header_size_and_fit() {
         let mut png = vec![0x89, b'P', b'N', b'G', 13, 10, 26, 10, 0, 0, 0, 13, b'I', b'H', b'D', b'R'];
