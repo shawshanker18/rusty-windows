@@ -175,7 +175,21 @@ unsafe fn draw(st: &mut St, w: f32) -> windows::core::Result<()> {
             rt.DrawText(&utf16(&g), &icons, &rect(12.0, y0, 32.0, y1), &fg, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
         }
         let x = if any_glyph { 44.0 } else { 16.0 };
-        rt.DrawText(&utf16(&it.label), &text, &rect(x, y0, w - 16.0, y1), &fg, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        // "label\u{1}badge": a small grey pill after the label (the Claude app's "Default", "Recommended")
+        let (label, badge) = it.label.split_once('\u{1}').unwrap_or((&it.label, ""));
+        rt.DrawText(&utf16(label), &text, &rect(x, y0, w - 16.0, y1), &fg, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        if !badge.is_empty() {
+            if let (Ok(lw), Ok(bl)) = (dw.CreateTextLayout(&utf16(label), &text, 1000.0, 100.0), dw.CreateTextLayout(&utf16(badge), &hint, 1000.0, 100.0)) {
+                let (mut m1, mut m2) = (DWRITE_TEXT_METRICS::default(), DWRITE_TEXT_METRICS::default());
+                let _ = lw.GetMetrics(&mut m1);
+                let _ = bl.GetMetrics(&mut m2);
+                let bx = x + m1.width + 8.0;
+                let cy = (y0 + y1) / 2.0;
+                let pill = D2D1_ROUNDED_RECT { rect: rect(bx, cy - 8.0, bx + m2.width + 12.0, cy + 8.0), radiusX: 4.0, radiusY: 4.0 };
+                rt.FillRoundedRectangle(&pill, &b(0x3A3A3A)?);
+                rt.DrawTextLayout(windows_numerics::Vector2 { X: bx + 6.0, Y: cy - m2.height / 2.0 }, &bl, &b(0xBDBDBD)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            }
+        }
         if it.has_sub() {
             rt.DrawText(&utf16("\u{E76C}"), &icons12, &rect(w - 32.0, y0, w - 12.0, y1), &fg, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
         } else if !it.hint.is_empty() {

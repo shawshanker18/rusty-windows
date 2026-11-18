@@ -4575,17 +4575,17 @@ unsafe fn session_menu(hwnd: HWND, i: usize, title: bool, x: i32, y: i32) {
 
 /// The model menu's named models, as the app lists them (label, id passed to --model).
 pub fn model_choices() -> [(&'static str, &'static str); 4] {
-    [("Opus 5.5", "claude-opus-5-5"), ("Fable 5.2", "claude-fable-5-2"), ("Sonnet 5.5", "claude-sonnet-5-5"), ("Haiku 5.5", "claude-haiku-5-5")]
+    [("Opus 5.5", "claude-opus-5-5"), ("Fable 5.2", "claude-fable-5-2"), ("Sonnet 5.5\u{1}Default", "claude-sonnet-5-5"), ("Haiku 5.5", "claude-haiku-5-5")]
 }
 
 /// The Mode menu as the app has it (label, its line of help, the CLI's --permission-mode value).
 pub fn mode_choices() -> [(&'static str, &'static str, &'static str); 5] {
     [
-        ("Auto", "Claude handles permission decisions", "auto"),
+        ("Auto\u{1}Recommended", "Claude handles permission decisions", "auto"),
         ("Manual", "Always ask before making changes", "default"),
         ("Accept edits", "Automatically accept all file edits", "acceptEdits"),
         ("Plan", "Create a plan before making changes", "plan"),
-        ("Bypass permissions", "Accepts all permissions", "bypassPermissions"),
+        ("Bypass permissions\u{1}Default", "Accepts all permissions", "bypassPermissions"),
     ]
 }
 
