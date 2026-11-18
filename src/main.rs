@@ -5,6 +5,7 @@
 //! T pin the active window on top, Q quit.
 
 mod alttab;
+mod browser;
 mod calc;
 mod calctools;
 mod claude;
@@ -100,6 +101,7 @@ pub(crate) const PHOTOS_ID: i32 = 90;
 pub(crate) const TASKMGR_ID: i32 = 89;
 pub(crate) const TERMINAL_ID: i32 = 88;
 pub(crate) const CLOCK_ID: i32 = 86;
+pub(crate) const BROWSER_ID: i32 = 85;
 
 /// How a process ended: crashes (access violation, the abort a Rust panic ends in, ...) have exit codes
 /// that start with 0xC; a clean exit, a kill from Task Manager or Stop-Process do not.
@@ -155,7 +157,7 @@ unsafe fn open_app(id: i32) {
     }
 }
 
-const APP_CLASSES: [windows::core::PCWSTR; 9] = [w!("shellbits_clock"), w!("shellbits_terminal"), w!("shellbits_taskmgr"), w!("shellbits_photos"), w!("shellbits_files"), w!("shellbits_settings"), w!("shellbits_calc"), w!("shellbits_notepad"), w!("shellbits_claude")];
+const APP_CLASSES: [windows::core::PCWSTR; 10] = [w!("shellbits_browser"), w!("shellbits_clock"), w!("shellbits_terminal"), w!("shellbits_taskmgr"), w!("shellbits_photos"), w!("shellbits_files"), w!("shellbits_settings"), w!("shellbits_calc"), w!("shellbits_notepad"), w!("shellbits_claude")];
 
 unsafe extern "system" fn apps_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
@@ -172,6 +174,7 @@ unsafe extern "system" fn apps_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     TASKMGR_ID => taskmgr::show(inst),
                     TERMINAL_ID => terminal::show(inst),
                     CLOCK_ID => clock::show(inst),
+                    BROWSER_ID => browser::show(inst),
                     _ => {}
                 }
             }
@@ -458,6 +461,15 @@ fn main() -> windows::core::Result<()> {
                     let _ = PostMessageW(Some(f), WM_HOTKEY, WPARAM(PHOTOS_ID as usize), LPARAM(0));
                 }
             }
+            if let Some(i) = args.iter().position(|a| a == "--browser") {
+                // `--browser <url>` opens that page in a new tab
+                if let Some(url) = args.get(i + 1).filter(|u| !u.starts_with("--")) {
+                    browser::request_from_outside(url);
+                }
+                if let Ok(f) = FindWindowW(w!("shellbits_flyout"), None) {
+                    let _ = PostMessageW(Some(f), WM_HOTKEY, WPARAM(BROWSER_ID as usize), LPARAM(0));
+                }
+            }
             if args.iter().any(|a| a == "--terminal") {
                 if let Ok(f) = FindWindowW(w!("shellbits_flyout"), None) {
                     let _ = PostMessageW(Some(f), WM_HOTKEY, WPARAM(TERMINAL_ID as usize), LPARAM(0));
@@ -742,7 +754,7 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 }
                 // the app windows live in a process of their own: a fault in File Explorer, Settings,
                 // Calculator, Notepad or the Claude window can then never take the taskbar down
-                FILES_ID | NOTEPAD_ID | CALC_ID | SETTINGS_ID | CLAUDE_ID | PHOTOS_ID | TASKMGR_ID | TERMINAL_ID | CLOCK_ID => {
+                FILES_ID | NOTEPAD_ID | CALC_ID | SETTINGS_ID | CLAUDE_ID | PHOTOS_ID | TASKMGR_ID | TERMINAL_ID | CLOCK_ID | BROWSER_ID => {
                     open_app(id);
                     return LRESULT(0);
                 }

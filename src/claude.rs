@@ -3652,7 +3652,20 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                 txt(&share, &g.small, rect(cw - 16.0 - measure(g, &share) - 2.0, py, cw - 8.0, py + 24.0), &white);
                 py += 24.0;
             }
-            let _ = used;
+            // the app adds "N until auto-compact" and a Compact button once the context is past half full
+            // (seen 2026-11-18: shown at 77% used, not at 18%)
+            if used / window > 0.5 {
+                let left = if report.is_some() { rows.iter().find(|r| r.1 == "Free space").map_or(0.0, |r| r.2) } else { until_compact(used, window) };
+                py += 10.0;
+                txt(&format!("{} until auto-compact", tokens(left)), &g.small, rect(x + 17.0, py, cw - 130.0, py + 24.0), &soft);
+                let label = "Compact session";
+                let lw = measure(g, label) + 16.0;
+                let br = rect(cw - 16.0 - lw, py, cw - 16.0, py + 24.0);
+                rt.FillRoundedRectangle(&rrect(br, 6.0), &b(if hov(Act::Compact) { 0x3A3A3A } else { 0x262626 })?);
+                txt(label, &g.small, rect(br.left + 8.0, br.top, br.right, br.bottom), &soft);
+                hits.push((br, Act::Compact));
+                py += 28.0;
+            }
             // the app's foldable list under the rows: "> Memory files  N" (click shows them, a name opens it)
             let mems = memory_files(&set.folder, set.session.as_deref());
             if !mems.is_empty() {
