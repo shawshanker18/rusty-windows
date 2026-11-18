@@ -593,6 +593,44 @@ pub fn match_ranges(text: &str, q: &str) -> Vec<(u32, u32)> {
     out
 }
 
+/// How far a top-level bullet's text sits in from the reply's edge (measured in the app: 33 px).
+const BULLET_IN: f32 = 33.0;
+
+/// Markdown split into runs of plain text and top-level bullet items (each item: its text without the
+/// "- " marker, with any indented lines under it). Blank lines between items are dropped.
+pub fn bullet_blocks(md: &str) -> Vec<(bool, String)> {
+    let mut out: Vec<(bool, String)> = Vec::new();
+    let mut in_item = false;
+    for line in md.lines() {
+        let item = line.strip_prefix("- ").or_else(|| line.strip_prefix("* "));
+        if let Some(rest) = item {
+            out.push((true, rest.to_string()));
+            in_item = true;
+        } else if in_item && (line.starts_with("  ") || line.starts_with('\t')) {
+            let last = out.last_mut().unwrap();
+            last.1.push('\n');
+            last.1.push_str(line);
+        } else if in_item && line.trim().is_empty() {
+            // a blank line inside a list: wait for what follows
+        } else {
+            in_item = false;
+            match out.last_mut() {
+                Some((false, s)) => {
+                    s.push('\n');
+                    s.push_str(line);
+                }
+                _ => out.push((false, line.to_string())),
+            }
+        }
+    }
+    // plain runs keep no blank edges (the gap after a block does that)
+    for b in out.iter_mut().filter(|b| !b.0) {
+        b.1 = b.1.trim_matches('\n').to_string();
+    }
+    out.retain(|b| b.0 || !b.1.trim().is_empty());
+    out
+}
+
 /// Text longer than SHOWN_MAX characters is cut for display: laying out megabytes of one message in
 /// DirectWrite takes minutes (a pasted log, a tool's huge output) and froze the window.
 const SHOWN_MAX: usize = 60_000;
@@ -2766,7 +2804,7 @@ unsafe fn text_layout_links(g: &Gfx, md: &str, width: f32) -> Option<(IDWriteTex
 
 /// One piece of a reply.
 enum Part {
-    Text(IDWriteTextLayout, Vec<(u32, u32, String)>, String), // layout, its links, its plain text (for Find)
+    Text(IDWriteTextLayout, Vec<(u32, u32, String)>, String, f32, f32), // layout, its links, its plain text (for Find), indent (a bullet's text), space after
     Code(IDWriteTextLayout, String, String), // layout, the code itself (for its copy button), its language
     Table { widths: Vec<f32>, rows: Vec<(f32, Vec<(IDWriteTextLayout, Vec<(u32, u32, String)>)>)> }, // row height, its cells and their links
 }
@@ -2832,9 +2870,17 @@ unsafe fn build(g: &Gfx, log: &[Entry], width: f32, ui: &Ui) -> Vec<(Item, f32)>
                     for seg in tables(&s) {
                         match seg {
                             Seg::Text(t) => {
-                                if let Some((l, links, plain)) = text_layout_links(g, &t, width) {
-                                    h += metrics(&l).height + 11.0;
-                                    parts.push(Part::Text(l, links, plain));
+                                // top-level bullets get the app's hanging indent: dot 11 px in, text 33 px in
+                                let blocks = bullet_blocks(&t);
+                                for (k, (bullet, md)) in blocks.iter().enumerate() {
+                                    let indent = if *bullet { BULLET_IN } else { 0.0 };
+                                    if let Some((l, links, plain)) = text_layout_links(g, md, width - indent) {
+                                        let next_bullet = blocks.get(k + 1).is_some_and(|b| b.0);
+                                        // measured in the app: 3 px between items, 17 above a list, 21 below it
+                                        let after = match (*bullet, next_bullet) { (true, true) => 3.0, (true, false) => 21.0, (false, true) => 17.0, _ => 11.0 };
+                                        h += metrics(&l).height + after;
+                                        parts.push(Part::Text(l, links, plain, indent, after));
+                                    }
                                 }
                             }
                             Seg::Table(cells, align) => {
@@ -3857,7 +3903,11 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                                 hits.push((cb, Act::CopyCode(k)));
                                 yy += m.height + 38.0;
                             }
-                            Part::Text(l, part_links, plain) => {
+                            Part::Text(l, part_links, plain, indent, after) => {
+                                let x0 = x0 + indent;
+                                if *indent > 0.0 {
+                                    rt.FillEllipse(&D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: x0 - indent + 14.0, Y: yy + 11.5 }, radiusX: 2.4, radiusY: 2.4 }, &white);
+                                }
                                 // Find: every match gets its own highlight, the current message's in orange
                                 if let Some(q) = find.as_ref().map(|f| f.0.as_str()).filter(|q| !q.is_empty()) {
                                     let col = if cur_hit == Some(k) { 0xFF9632 } else { 0xC9A227 };
@@ -3883,7 +3933,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                                     }
                                 }
                                 rt.DrawTextLayout(windows_numerics::Vector2 { X: x0, Y: yy }, l, &white, D2D1_DRAW_TEXT_OPTIONS_NONE);
-                                yy += metrics(l).height + 11.0;
+                                yy += metrics(l).height + after;
                             }
                             Part::Table { widths, rows } => {
                                 // header row, then rows parted by hairlines; no vertical rules
@@ -6093,6 +6143,13 @@ pub unsafe fn snapshot(path: &str) -> windows::core::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bullets_split_out() {
+        let b = bullet_blocks("Intro\n\n- one\n  - nested\n- two\n\nAfter");
+        assert_eq!(b, vec![(false, "Intro".into()), (true, "one\n  - nested".into()), (true, "two".into()), (false, "After".into())]);
+        assert_eq!(bullet_blocks("plain"), vec![(false, "plain".into())]);
+    }
+
     #[test]
     fn huge_text_is_cut_for_display() {
         assert_eq!(shown_text("short".into()), "short");
