@@ -169,7 +169,15 @@ fn take_request() -> Option<String> {
 
 /// The canvas's place in the window (dips): left/top, with a margin like Paint's grey surround.
 fn canvas_origin() -> (f32, f32) {
-    (24.0, BAR + 24.0)
+    let (x, y) = (SCROLL_X.load(std::sync::atomic::Ordering::Relaxed), SCROLL_Y.load(std::sync::atomic::Ordering::Relaxed));
+    (24.0 - x as f32, BAR + 24.0 - y as f32)
+}
+// how far the canvas is scrolled (dips): the wheel scrolls, Shift+wheel sideways, when it is bigger than the window
+static SCROLL_X: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static SCROLL_Y: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// New scroll after a wheel step `d` (dips): kept between 0 and how far the content sticks out of the view.
+pub fn scroll_clamp(at: i32, d: i32, content: i32, view: i32) -> i32 {
+    (at + d).clamp(0, (content + 48 - view).max(0))
 }
 
 unsafe fn load(path: &str) -> Option<Canvas> {
@@ -526,6 +534,7 @@ unsafe fn paint_canvas(st: &State, dc: HDC, s: f32, rc: RECT) {
     let c = &st.canvas;
     let bmi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: c.w, biHeight: -c.h, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
     let z = zoom();
+    let _ = IntersectClipRect(dc, 0, top, rc.right, rc.bottom); // scrolled up, the canvas stays under the toolbar
     StretchDIBits(dc, (ox * s) as i32, (oy * s) as i32, (c.w as f32 * s * z) as i32, (c.h as f32 * s * z) as i32, 0, 0, c.w, c.h, Some(c.px.as_ptr() as *const c_void), &bmi, DIB_RGB_COLORS, SRCCOPY);
     if let Some((x0, y0, x1, y1)) = st.sel {
         let k = s * z;
@@ -664,6 +673,21 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             LRESULT(0)
         }
         WM_SETCURSOR if (lp.0 & 0xFFFF) as u32 == HTCLIENT => LRESULT(1),
+        WM_MOUSEWHEEL if GetKeyState(VK_CONTROL.0 as i32) >= 0 => {
+            let d = -(((wp.0 >> 16) & 0xFFFF) as i16 as i32) * 80 / 120;
+            let (w, h, z) = ST.with(|s| { let s = s.borrow(); (s.canvas.w, s.canvas.h, zoom()) });
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let sc = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) as f32 / 96.0;
+            let (vw, vh) = ((rc.right as f32 / sc) as i32, (rc.bottom as f32 / sc - BAR) as i32);
+            if GetKeyState(VK_SHIFT.0 as i32) < 0 {
+                SCROLL_X.store(scroll_clamp(SCROLL_X.load(std::sync::atomic::Ordering::Relaxed), d, (w as f32 * z) as i32, vw), std::sync::atomic::Ordering::Relaxed);
+            } else {
+                SCROLL_Y.store(scroll_clamp(SCROLL_Y.load(std::sync::atomic::Ordering::Relaxed), d, (h as f32 * z) as i32, vh), std::sync::atomic::Ordering::Relaxed);
+            }
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            LRESULT(0)
+        }
         WM_MOUSEWHEEL if GetKeyState(VK_CONTROL.0 as i32) < 0 => {
             let d = ((wp.0 >> 16) & 0xFFFF) as i16;
             set_zoom(hwnd, zoom_step(ZOOM.load(std::sync::atomic::Ordering::Relaxed), if d > 0 { 1 } else { -1 }));
@@ -794,5 +818,16 @@ mod sel_tests {
         assert_eq!(super::sel_rect((10, 20), (5, 2), 100, 100), Some((5, 2, 11, 21)));
         assert_eq!(super::sel_rect((-5, -5), (200, 50), 100, 100), Some((0, 0, 100, 51)));
         assert_eq!(super::sel_rect((3, 3), (3, 3), 100, 100), None);
+    }
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    #[test]
+    fn clamps() {
+        assert_eq!(super::scroll_clamp(0, -80, 2000, 800), 0);
+        assert_eq!(super::scroll_clamp(0, 80, 2000, 800), 80);
+        assert_eq!(super::scroll_clamp(1200, 80, 2000, 800), 1248);
+        assert_eq!(super::scroll_clamp(0, 80, 500, 800), 0);
     }
 }
