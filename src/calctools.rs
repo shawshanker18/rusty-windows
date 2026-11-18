@@ -10,7 +10,7 @@ use windows::Win32::Graphics::DirectWrite::*;
 use crate::flyout::{rect, rrect, utf16};
 use crate::quick::rgb;
 
-pub const NAMES: [&str; 15] = ["Programmer", "Date calculation", "Length", "Temperature", "Volume", "Weight and mass", "Energy", "Area", "Speed", "Time", "Power", "Data", "Pressure", "Angle", "Currency"];
+pub const NAMES: [&str; 16] = ["Programmer", "Date calculation", "Length", "Temperature", "Volume", "Weight and mass", "Energy", "Area", "Speed", "Time", "Power", "Data", "Pressure", "Angle", "Currency", "Graphing"];
 
 // ======================= Programmer =======================
 
@@ -251,13 +251,81 @@ pub struct Tools {
     pub field: usize,
     pub input: String,
     pub units: [usize; 2],
+    pub graph: String, // Graphing: y = this, in x
+}
+
+// ======================= Graphing =======================
+
+/// Evaluate a formula in x: + - * / ^, brackets, implicit times (2x, 3(x+1)), pi, e and
+/// sin cos tan asin acos atan sqrt abs ln log exp floor ceil. None when it does not parse.
+pub fn eval(src: &str, x: f64) -> Option<f64> {
+    struct P<'a> { s: &'a [u8], i: usize, x: f64 }
+    impl P<'_> {
+        fn ws(&mut self) { while self.s.get(self.i) == Some(&b' ') { self.i += 1; } }
+        fn peek(&mut self) -> Option<u8> { self.ws(); self.s.get(self.i).copied() }
+        fn sum(&mut self) -> Option<f64> {
+            let mut v = self.prod()?;
+            while let Some(c @ (b'+' | b'-')) = self.peek() { self.i += 1; let r = self.prod()?; v = if c == b'+' { v + r } else { v - r }; }
+            Some(v)
+        }
+        fn prod(&mut self) -> Option<f64> {
+            let mut v = self.unary()?;
+            loop {
+                match self.peek() {
+                    Some(c @ (b'*' | b'/')) => { self.i += 1; let r = self.unary()?; v = if c == b'*' { v * r } else { v / r }; }
+                    Some(c) if c == b'(' || c.is_ascii_alphanumeric() || c == b'.' => v *= self.power()?, // implicit times
+                    _ => return Some(v),
+                }
+            }
+        }
+        fn unary(&mut self) -> Option<f64> {
+            if self.peek() == Some(b'-') { self.i += 1; return Some(-self.unary()?); }
+            if self.peek() == Some(b'+') { self.i += 1; }
+            self.power()
+        }
+        fn power(&mut self) -> Option<f64> {
+            let b = self.atom()?;
+            if self.peek() == Some(b'^') { self.i += 1; return Some(b.powf(self.unary()?)); }
+            Some(b)
+        }
+        fn atom(&mut self) -> Option<f64> {
+            let c = self.peek()?;
+            if c == b'(' {
+                self.i += 1;
+                let v = self.sum()?;
+                if self.peek() != Some(b')') { return None; }
+                self.i += 1;
+                return Some(v);
+            }
+            let start = self.i;
+            if c.is_ascii_digit() || c == b'.' {
+                while self.s.get(self.i).is_some_and(|c| c.is_ascii_digit() || *c == b'.') { self.i += 1; }
+                return std::str::from_utf8(&self.s[start..self.i]).ok()?.parse().ok();
+            }
+            while self.s.get(self.i).is_some_and(|c| c.is_ascii_alphabetic()) { self.i += 1; }
+            let name = std::str::from_utf8(&self.s[start..self.i]).ok()?.to_ascii_lowercase();
+            match name.as_str() {
+                "x" => Some(self.x),
+                "pi" => Some(std::f64::consts::PI),
+                "e" => Some(std::f64::consts::E),
+                "" => None,
+                f => {
+                    let a = self.power()?;
+                    Some(match f { "sin" => a.sin(), "cos" => a.cos(), "tan" => a.tan(), "asin" => a.asin(), "acos" => a.acos(), "atan" => a.atan(), "sqrt" => a.sqrt(), "abs" => a.abs(), "ln" => a.ln(), "log" => a.log10(), "exp" => a.exp(), "floor" => a.floor(), "ceil" => a.ceil(), _ => return None })
+                }
+            }
+        }
+    }
+    let mut p = P { s: src.as_bytes(), i: 0, x };
+    let v = p.sum()?;
+    (p.peek().is_none()).then_some(v)
 }
 
 impl Default for Tools {
     fn default() -> Self {
         let today = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
         let t = format!("{:04}-{:02}-{:02}", today.wYear, today.wMonth, today.wDay);
-        Tools { prog: Prog::default(), date: [t.clone(), t], field: 1, input: "0".into(), units: [5, 2] }
+        Tools { prog: Prog::default(), date: [t.clone(), t], field: 1, input: "0".into(), units: [5, 2], graph: "sin(x)".into() }
     }
 }
 
@@ -266,6 +334,13 @@ impl Tools {
     pub fn key(&mut self, tool: u8, k: char) {
         match tool {
             1 => self.prog.key(k),
+            16 => match k {
+                '\u{8}' => { self.graph.pop(); }
+                'X' => self.graph.clear(),
+                '=' => {}
+                c if c == ' ' || c.is_ascii_graphic() => self.graph.push(c),
+                _ => {}
+            },
             2 => {
                 let f = &mut self.date[self.field];
                 match k {
@@ -299,7 +374,7 @@ impl Tools {
     pub fn result(&self, tool: u8) -> String {
         let v: f64 = self.input.parse().unwrap_or(0.0);
         match tool {
-            0..=2 => String::new(),
+            0..=2 | 16 => String::new(),
             4 => tidy(convert_temperature(v, self.units[0].min(2), self.units[1].min(2))),
             t => {
                 let tb = table(t);
@@ -338,6 +413,7 @@ fn extra_rects(tool: u8, w: f32, h: f32) -> Vec<D2D_RECT_F> {
     match tool {
         1 => (0..4).map(|k| { let y = 170.0 + k as f32 * 30.0; rect(12.0, y, w - 12.0, y + 28.0) }).collect(),
         2 => (0..2).map(|k| { let y = 110.0 + k as f32 * 84.0; rect(16.0, y + 22.0, w.min(420.0), y + 58.0) }).collect(),
+        16 => Vec::new(),
         _ => { let _ = h; (0..2).map(|k| { let y = 170.0 + k as f32 * 110.0; rect(16.0, y, 260.0, y + 32.0) }).collect() }
     }
 }
@@ -349,6 +425,7 @@ pub fn hit(tool: u8, x: f32, y: f32, w: f32, h: f32) -> Option<usize> {
         return Some(100 + k);
     }
     if tool == 2 && y > keypad_top(tool, h) { /* date uses the same number pad */ }
+    if tool == 16 { return None; } // Graphing is typed
     let (keys, _) = keypad(tool);
     (0..keys.len()).find(|i| keys[*i].1 != ' ' && inside(&key_rect(tool, *i, w, h)))
 }
@@ -408,6 +485,42 @@ pub unsafe fn draw(t: &Tools, tool: u8, hover: Option<usize>, accent: D2D1_COLOR
             text("Difference", &font(14.0, n, lead)?, rect(16.0, 270.0, w, 290.0), &soft);
             text(&res.0, &font(24.0, sb, lead)?, rect(16.0, 292.0, w - 16.0, 326.0), &white);
             text(&res.1, &font(14.0, n, lead)?, rect(16.0, 326.0, w - 16.0, 348.0), &soft);
+        }
+        16 => {
+            text(&format!("y = {}", t.graph), &font(22.0, sb, lead)?, rect(16.0, 84.0, w - 16.0, 120.0), &white);
+            let ok = eval(&t.graph, 1.0).is_some() || t.graph.is_empty();
+            text(if ok { "Type a formula in x, e.g. x^2 - 3, 2sin(x), sqrt(abs(x)). Esc clears." } else { "That formula doesn't work out yet." }, &font(12.0, n, lead)?, rect(16.0, 120.0, w - 16.0, 140.0), &soft);
+            // the plot: x and y from -10 to 10 across the shorter side, same scale both ways
+            let area = rect(12.0, 148.0, w - 12.0, h - 12.0);
+            rt.FillRoundedRectangle(&rrect(area, 6.0), &b(0x202020)?);
+            let (cx, cy) = ((area.left + area.right) / 2.0, (area.top + area.bottom) / 2.0);
+            let unit = ((area.right - area.left).min(area.bottom - area.top) / 20.0).max(1.0);
+            rt.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED);
+            let grid = b(0x2E2E2E)?;
+            let n_x = ((area.right - area.left) / unit / 2.0) as i32 + 1;
+            let n_y = ((area.bottom - area.top) / unit / 2.0) as i32 + 1;
+            for k in -n_x..=n_x { let x = cx + k as f32 * unit; rt.DrawLine(windows_numerics::Vector2 { X: x, Y: area.top }, windows_numerics::Vector2 { X: x, Y: area.bottom }, &grid, 1.0, None); }
+            for k in -n_y..=n_y { let y = cy + k as f32 * unit; rt.DrawLine(windows_numerics::Vector2 { X: area.left, Y: y }, windows_numerics::Vector2 { X: area.right, Y: y }, &grid, 1.0, None); }
+            let axis = b(0x8A8A8A)?;
+            rt.DrawLine(windows_numerics::Vector2 { X: area.left, Y: cy }, windows_numerics::Vector2 { X: area.right, Y: cy }, &axis, 1.0, None);
+            rt.DrawLine(windows_numerics::Vector2 { X: cx, Y: area.top }, windows_numerics::Vector2 { X: cx, Y: area.bottom }, &axis, 1.0, None);
+            let curve = rt.CreateSolidColorBrush(&accent, None)?;
+            let mut last: Option<windows_numerics::Vector2> = None;
+            let mut px = area.left;
+            while px <= area.right {
+                let x = ((px - cx) / unit) as f64;
+                last = match eval(&t.graph, x).filter(|v| v.is_finite()) {
+                    Some(v) => {
+                        let pt = windows_numerics::Vector2 { X: px, Y: cy - v as f32 * unit };
+                        if let Some(l) = last.filter(|l| (l.Y - pt.Y).abs() < (area.bottom - area.top)) { rt.DrawLine(l, pt, &curve, 2.0, None); }
+                        Some(pt)
+                    }
+                    None => None,
+                };
+                px += 1.0;
+            }
+            rt.PopAxisAlignedClip();
+            return Ok(());
         }
         _ => {
             let names = Tools::unit_names(tool);
@@ -477,6 +590,18 @@ mod tests {
         assert_eq!(parse_date("2026-02-29"), None);
         assert_eq!(parse_date("2028-02-29"), Some((2028, 2, 29)));
     }
+    #[test]
+    fn graphing_formulas() {
+        assert_eq!(eval("x^2 - 3", 2.0), Some(1.0));
+        assert_eq!(eval("2x+1", 3.0), Some(7.0));
+        assert_eq!(eval("3(x+1)", 1.0), Some(6.0));
+        assert_eq!(eval("-x^2", 3.0), Some(-9.0));
+        assert!((eval("sin(pi/2)", 0.0).unwrap() - 1.0).abs() < 1e-12);
+        assert_eq!(eval("sqrt 16", 0.0), Some(4.0));
+        assert_eq!(eval("2+", 0.0), None);
+        assert_eq!(eval("(1", 0.0), None);
+    }
+
     #[test]
     fn currency_feed() {
         let xml = "<Cube time='2026-11-18'><Cube currency='USD' rate='1.25'/><Cube currency='JPY' rate='160.0'/></Cube>";
