@@ -2760,6 +2760,22 @@ pub fn inline_links(s: &str) -> (String, Vec<(u32, u32, Style)>, Vec<String>) {
 }
 
 /// Only web addresses are opened from a reply: never a file path or another kind of link.
+/// A link to a file that exists: an absolute path, or one relative to the session's folder (the app
+/// writes links like [shot.png](snap/shot.png)). Programs and scripts are not opened from a link.
+fn file_link(url: &str) -> Option<String> {
+    let u = url.trim_start_matches("file:///").replace('/', "\\");
+    if u.is_empty() || u.contains("://") || u.starts_with('\u{0}') {
+        return None;
+    }
+    let ext = std::path::Path::new(&u).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if ["exe", "bat", "cmd", "ps1", "vbs", "js", "msi", "lnk", "com", "scr", "reg"].contains(&ext.as_str()) {
+        return None;
+    }
+    let p = std::path::Path::new(&u);
+    let full = if p.is_absolute() { p.to_path_buf() } else { std::path::Path::new(&settings().folder).join(p) };
+    full.exists().then(|| full.display().to_string())
+}
+
 pub fn safe_link(url: &str) -> bool {
     let u = url.to_ascii_lowercase();
     (u.starts_with("https://") || u.starts_with("http://")) && !u.contains(char::is_whitespace)
@@ -3936,7 +3952,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                                 for (start, len, url) in part_links {
                                     let mut boxes = [DWRITE_HIT_TEST_METRICS::default(); 8];
                                     let mut n = 0u32;
-                                    if safe_link(url) && l.HitTestTextRange(*start, *len, x0, yy, Some(&mut boxes), &mut n).is_ok() {
+                                    if (safe_link(url) || file_link(url).is_some()) && l.HitTestTextRange(*start, *len, x0, yy, Some(&mut boxes), &mut n).is_ok() {
                                         for m in &boxes[..(n as usize).min(8)] {
                                             hits.push((rect(m.left, m.top, m.left + m.width, m.top + m.height), Act::Link(links.len())));
                                         }
@@ -3966,7 +3982,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                                         for (start, len, url) in cell_links {
                                             let mut boxes = [DWRITE_HIT_TEST_METRICS::default(); 8];
                                             let mut n = 0u32;
-                                            if safe_link(url) && l.HitTestTextRange(*start, *len, cx + CELL_PAD, yy + 8.0, Some(&mut boxes), &mut n).is_ok() {
+                                            if (safe_link(url) || file_link(url).is_some()) && l.HitTestTextRange(*start, *len, cx + CELL_PAD, yy + 8.0, Some(&mut boxes), &mut n).is_ok() {
                                                 for m in &boxes[..(n as usize).min(8)] {
                                                     hits.push((rect(m.left, m.top, m.left + m.width, m.top + m.height), Act::Link(links.len())));
                                                 }
@@ -5577,8 +5593,11 @@ unsafe fn click_inner(hwnd: HWND, act: Act) {
             }
         }),
         Act::Link(i) => {
-            if let Some(url) = UI.with(|u| u.borrow().links.get(i).cloned()).filter(|u| safe_link(u)) {
-                windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &windows::core::HSTRING::from(url), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+            let url = UI.with(|u| u.borrow().links.get(i).cloned()).unwrap_or_default();
+            // a web address, or a file of the session (the app opens those too); nothing else
+            let target = if safe_link(&url) { Some(url) } else { file_link(&url) };
+            if let Some(target) = target {
+                windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &windows::core::HSTRING::from(target), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
             }
         }
         Act::Gear => gear_menu(hwnd),
