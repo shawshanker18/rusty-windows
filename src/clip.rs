@@ -39,8 +39,10 @@ struct State {
     hover: Option<usize>, // index into items
     hover_x: bool,        // the mouse is on that row's delete button
     hover_clear: bool,    // the mouse is on "Clear all"
+    all: Vec<(String, String)>, // everything, before the typed filter
+    filter: String,             // typed while the panel is open
 }
-static ST: Mutex<State> = Mutex::new(State { target: 0, items: Vec::new(), off: false, loaded: false, sel: 0, top: 0, hover: None, hover_x: false, hover_clear: false });
+static ST: Mutex<State> = Mutex::new(State { all: Vec::new(), filter: String::new(), target: 0, items: Vec::new(), off: false, loaded: false, sel: 0, top: 0, hover: None, hover_x: false, hover_clear: false });
 
 /// First row to show so that `sel` is on screen, given the current first row.
 pub fn scroll_to(sel: usize, top: usize, shown: usize, total: usize) -> usize {
@@ -66,7 +68,8 @@ fn remove(id: Option<String>, hwnd: isize) {
         let list = history();
         let mut st = ST.lock().unwrap();
         st.off = list.is_none();
-        st.items = list.unwrap_or_default();
+        st.all = list.unwrap_or_default();
+        st.items = filtered(&st.all, &st.filter);
         st.sel = st.sel.min(st.items.len().saturating_sub(1));
         st.top = scroll_to(st.sel, st.top, MAX_ROWS, st.items.len());
         st.hover = None;
@@ -257,7 +260,9 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 let list = history();
                 let mut st = ST.lock().unwrap();
                 st.off = list.is_none();
-                st.items = list.unwrap_or_default();
+                st.all = list.unwrap_or_default();
+                st.filter.clear();
+                st.items = st.all.clone();
                 st.loaded = true;
                 drop(st);
                 let _ = PostMessageW(Some(HWND(h as *mut c_void)), WM_CLIP_DATA, WPARAM(0), LPARAM(0));
@@ -297,6 +302,17 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 VK_UP if n > 0 => {
                     st.sel = (st.sel + n - 1) % n;
                     st.top = scroll_to(st.sel, st.top, MAX_ROWS, n);
+                    let _ = InvalidateRect(Some(hwnd), None, true);
+                }
+                VK_BACK | VK_SPACE | VIRTUAL_KEY(0x30..=0x39) | VIRTUAL_KEY(0x41..=0x5A) => {
+                    let k = wp.0 as u8;
+                    if k == VK_BACK.0 as u8 {
+                        st.filter.pop();
+                    } else {
+                        st.filter.push((k as char).to_ascii_lowercase());
+                    }
+                    st.items = filtered(&st.all, &st.filter);
+                    (st.sel, st.top, st.hover) = (0, 0, None);
                     let _ = InvalidateRect(Some(hwnd), None, true);
                 }
                 VK_RETURN => {
@@ -399,12 +415,19 @@ pub unsafe fn toggle() {
     }
 }
 
-/// While the panel is open: Esc, Up, Down and Enter drive it. Returns true to swallow the key.
+/// Items whose text holds `filter`, ignoring case.
+fn filtered(all: &[(String, String)], filter: &str) -> Vec<(String, String)> {
+    all.iter().filter(|i| i.1.to_lowercase().contains(filter)).cloned().collect()
+}
+
+/// While the panel is open: Esc, Up, Down, Enter and typing (filters the list) drive it. Returns true to swallow the key.
 pub unsafe fn on_key(k: &KBDLLHOOKSTRUCT, up: bool) -> bool {
     if !OPEN.load(Relaxed) || k.dwExtraInfo == crate::launcher::MARK {
         return false;
     }
-    if !matches!(VIRTUAL_KEY(k.vkCode as u16), VK_ESCAPE | VK_UP | VK_DOWN | VK_RETURN | VK_DELETE) {
+    let mods = (GetAsyncKeyState(VK_CONTROL.0 as i32) | GetAsyncKeyState(VK_MENU.0 as i32) | GetAsyncKeyState(VK_LWIN.0 as i32)) < 0;
+    let typed = !mods && matches!(k.vkCode, 0x08 | 0x20 | 0x30..=0x39 | 0x41..=0x5A);
+    if !typed && !matches!(VIRTUAL_KEY(k.vkCode as u16), VK_ESCAPE | VK_UP | VK_DOWN | VK_RETURN | VK_DELETE) {
         return false;
     }
     if !up {
@@ -451,9 +474,10 @@ unsafe fn draw(dc: HDC, rc: &RECT, s: f32, st: &State) -> windows::core::Result<
     };
     rt.BeginDraw();
     rt.Clear(Some(&crate::flyout::base(rgb(0x2C2C2C))));
-    txt("Clipboard", &title, rect(PAD + 4.0, 0.0, w, HEAD), 0xFFFFFF)?;
+    let head = if st.filter.is_empty() { "Clipboard".to_string() } else { format!("Clipboard \u{2022} {}", st.filter) };
+    txt(&head, &title, rect(PAD + 4.0, 0.0, w, HEAD), 0xFFFFFF)?;
     if st.items.is_empty() {
-        let msg = if !st.loaded { "Loading\u{2026}" } else if st.off { "Clipboard history is off. Click here to turn it on in Settings." } else { "Nothing here yet. Copy some text and it will show up." };
+        let msg = if !st.filter.is_empty() && !st.all.is_empty() { "No matches." } else if !st.loaded { "Loading\u{2026}" } else if st.off { "Clipboard history is off. Click here to turn it on in Settings." } else { "Nothing here yet. Copy some text and it will show up." };
         txt(msg, &body, rect(PAD + 4.0, HEAD, w - PAD, HEAD + ROW), 0xC5C5C5)?;
     } else {
         let c = clear_rect();
@@ -493,6 +517,12 @@ unsafe fn draw(dc: HDC, rc: &RECT, s: f32, st: &State) -> windows::core::Result<
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn filter_ignores_case() {
+        let all = vec![("1".into(), "Hello World".into()), ("2".into(), "bye".into())];
+        assert_eq!(super::filtered(&all, "world").len(), 1);
+        assert_eq!(super::filtered(&all, "").len(), 2);
+    }
     use super::*;
     #[test]
     fn picture_fit() {
