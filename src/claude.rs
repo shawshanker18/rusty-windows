@@ -274,16 +274,24 @@ pub fn context_report(md: &str) -> Option<(Vec<(String, f64)>, f64, f64)> {
 
 /// A row's colour in the panel and the bar, after the app's.
 pub fn report_colour(name: &str) -> u32 {
+    // sampled from the app (2026-11-18)
     match name {
-        "Messages" => C_BLUE,
-        "System prompt" => 0xB0B0B0,
-        "System tools" => 0x9A9A9A,
-        "MCP tools" => 0x8C8CC8,
-        "Skills" => 0x8A8A8A,
-        "Memory files" => 0x7A7A7A,
-        "Autocompact buffer" => 0x5A5A5A,
-        _ => 0x3A3A3A,
+        "Messages" => 0x338CED,
+        "System tools" => 0xE76624,
+        "MCP tools" => 0x00A888,
+        "System prompt" => 0xD28E05,
+        "Free space" => 0x2B2B2B,
+        n if n == "Autocompact buffer" || n.contains("deferred") => 0x5E5E5E,
+        _ => 0x959595,
     }
+}
+
+/// The app's order for the Context rows and the block each sits in (0 what is in use, 1 buffer and free
+/// space, 2 deferred tools, which take no room until used).
+pub fn report_rank(name: &str) -> (u8, usize) {
+    const ORDER: [&str; 9] = ["Messages", "System tools", "MCP tools", "System prompt", "Skills", "MCP server instructions", "Memory files", "Autocompact buffer", "Free space"];
+    let i = ORDER.iter().position(|o| *o == name).unwrap_or(6);
+    if name.contains("deferred") { (2, if name.starts_with("MCP") { 0 } else { 1 }) } else if i >= 7 { (1, i) } else { (0, i) }
 }
 
 /// Ask the CLI for its own context report of a session, in the background. `/context` is a local
@@ -2851,12 +2859,22 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         let ty = list_top + (view_h - th) * ui.side_scroll / (content - view_h);
         rt.FillRoundedRectangle(&rrect(rect(side() - 6.0, ty, side() - 3.0, ty + th), 1.5), &b(0x5A5A5A)?);
     }
-    rt.FillEllipse(&D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: 28.0, Y: ch - 30.0 }, radiusX: 11.0, radiusY: 11.0 }, &b(0x3A3A3A)?);
-    let name = crate::launcher::display_name();
-    let initial = name.chars().next().unwrap_or('?').to_uppercase().to_string();
+    // the app's footer: your Claude account's name and plan ("chole bhature · Max"), else the Windows user;
+    // its avatar is the email's first letter on purple
+    let (acct, plan) = account_footer();
+    let email = account_email();
+    rt.FillEllipse(&D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: 28.0, Y: ch - 30.0 }, radiusX: 11.0, radiusY: 11.0 }, &b(if email.is_empty() { 0x3A3A3A } else { 0x785EE8 })?);
+    let name = if acct.is_empty() { crate::launcher::display_name() } else { acct };
+    let initial = email.chars().next().or(name.chars().next()).unwrap_or('?').to_lowercase().to_string();
     txt(&initial, &g.small, rect(23.0, ch - 41.0, 40.0, ch - 19.0), &white);
-    let shown = match PLAN_LABEL.lock().unwrap().as_ref() { Some(p) => format!("{name} \u{00B7} {p}"), None => name.clone() };
-    txt(&shown, &g.side, rect(48.0, ch - 44.0, 220.0, ch - 16.0), &white);
+    let plan = plan.or_else(|| PLAN_LABEL.lock().unwrap().clone());
+    let nw = measure_side(g, &name);
+    txt(&name, &g.side, rect(48.0, ch - 44.0, 220.0, ch - 16.0), &white);
+    if let Some(p) = plan {
+        let p = format!("\u{00B7} {p}");
+        txt(&p, &g.small, rect(52.0 + nw, ch - 43.0, 220.0, ch - 16.0), &soft);
+        lucide(rt, "chevron-down", rect(58.0 + nw + measure(g, &p), ch - 38.0, 70.0 + nw + measure(g, &p), ch - 22.0), 12.0, &soft);
+    }
     let gear = rect(222.0, ch - 46.0, 258.0, ch - 14.0);
     if ui.hover == Some(Act::Gear) {
         rt.FillRoundedRectangle(&rrect(gear, 4.0), &b(0x2A2A2A)?);
@@ -3153,7 +3171,10 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         let pct = report.as_ref().map(|r| (r.2 / r.3 * 100.0) as f32).or(*CONTEXT.lock().unwrap());
         // the CLI's own rows when its report is in, else this window's estimate
         let rows: Vec<(u32, String, f64)> = match (rows, use_) {
-            (Some(r), _) => r,
+            (Some(mut r), _) => {
+                r.sort_by_key(|x| report_rank(&x.1));
+                r
+            }
             (None, Some((used, window))) => { let (m, k) = context_parts(&set.folder); breakdown(used, window, m, k).into_iter().map(|(c, n, t)| (c, n.to_string(), t)).collect() }
             _ => Vec::new(),
         };
@@ -3181,10 +3202,17 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         }
         let mut py = TOP + 223.0 + dy;
         if let Some((used, window)) = use_ {
+            let mut block = 0;
             for (colour, name, n) in rows.iter().map(|r| (r.0, r.1.as_str(), r.2)) {
+                // the app leaves a gap between its blocks; deferred tools show no share
+                let (blk, _) = report_rank(name);
+                if blk != block {
+                    py += if blk == 1 { 24.0 } else { 6.0 };
+                    block = blk;
+                }
                 rt.FillRoundedRectangle(&rrect(rect(x + 18.0, py + 7.0, x + 27.0, py + 16.0), 2.0), &b(colour)?);
                 txt(name, &g.small, rect(x + 41.0, py, cw - 130.0, py + 24.0), &soft);
-                let (t, share) = (tokens(n), format!("{:.1}%", n / window * 100.0));
+                let (t, share) = (tokens(n), if blk == 2 { "\u{2014}".to_string() } else { format!("{:.1}%", n / window * 100.0) });
                 txt(&t, &g.small, rect(cw - 72.0 - measure(g, &t) - 2.0, py, cw - 64.0, py + 24.0), &soft);
                 txt(&share, &g.small, rect(cw - 16.0 - measure(g, &share) - 2.0, py, cw - 8.0, py + 24.0), &white);
                 py += 24.0;
@@ -4469,6 +4497,33 @@ pub fn mode_choices() -> [(&'static str, &'static str, &'static str); 5] {
     ]
 }
 
+/// The account name and plan word the app shows in its footer, from ~/.claude.json (read once a minute).
+fn account_footer() -> (String, Option<String>) {
+    static C: Mutex<Option<(std::time::Instant, (String, Option<String>))>> = Mutex::new(None);
+    let mut c = C.lock().unwrap();
+    if let Some((at, v)) = c.as_ref().filter(|x| x.0.elapsed().as_secs() < 60) {
+        let _ = at;
+        return v.clone();
+    }
+    let f = std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join(".claude.json");
+    let v = std::fs::read_to_string(f).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()).map(|v| footer_of(&v["oauthAccount"])).unwrap_or_default();
+    *c = Some((std::time::Instant::now(), v.clone()));
+    v
+}
+
+/// oauthAccount -> (display name, plan word): organizationType claude_max -> "Max", claude_pro -> "Pro".
+pub fn footer_of(a: &serde_json::Value) -> (String, Option<String>) {
+    let name = a["displayName"].as_str().or(a["fullName"].as_str()).unwrap_or("").to_string();
+    let plan = match a["organizationType"].as_str().unwrap_or("") {
+        "claude_max" => Some("Max"),
+        "claude_pro" => Some("Pro"),
+        "claude_team" => Some("Team"),
+        "claude_enterprise" => Some("Enterprise"),
+        _ => None,
+    };
+    (name, plan.map(str::to_string))
+}
+
 /// The signed-in account's email, as the app shows at the top of its account menu (~/.claude.json).
 fn account_email() -> String {
     let f = std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join(".claude.json");
@@ -5490,6 +5545,20 @@ pub unsafe fn snapshot(path: &str) -> windows::core::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn footer_name_and_plan() {
+        let a = serde_json::json!({"displayName": "chole bhature", "organizationType": "claude_max"});
+        assert_eq!(footer_of(&a), ("chole bhature".into(), Some("Max".into())));
+        assert_eq!(footer_of(&serde_json::json!({})), (String::new(), None));
+    }
+
+    #[test]
+    fn context_rows_in_the_apps_order() {
+        let mut v = vec!["Free space", "System tools (deferred)", "System prompt", "Messages", "Autocompact buffer", "MCP tools (deferred)", "Skills"];
+        v.sort_by_key(|n| report_rank(n));
+        assert_eq!(v, ["Messages", "System prompt", "Skills", "Autocompact buffer", "Free space", "MCP tools (deferred)", "System tools (deferred)"]);
+    }
+
     #[test]
     fn find_ranges_are_utf16() {
         assert_eq!(match_ranges("Hello hello", "HELLO"), vec![(0, 5), (6, 5)]);
