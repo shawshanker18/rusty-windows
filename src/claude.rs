@@ -2939,7 +2939,9 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             let status = if status == "blocked" { String::new() } else { status };
             // a session written to in the last 90 s is running somewhere (the app's grey dot)
             let now_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-            let dot = status_dot(&status).or(if now_s.saturating_sub(sessions[i].modified) < 90 { Some(0x8A8A8A) } else { None });
+            // blue: it changed after you last opened it here (the app's unread dot)
+            let unseen = seen_at(&sessions[i].id).is_some_and(|s| sessions[i].modified > s + 5);
+            let dot = status_dot(&status).or(if now_s.saturating_sub(sessions[i].modified) < 90 { Some(0x8A8A8A) } else if unseen { Some(0x257DE0) } else { None });
             let tx = if name == "Pinned" {
                 lucide(rt, "code-xml", rect(18.0, y, 36.0, y + 32.0), 15.0, &soft);
                 44.0
@@ -4674,6 +4676,28 @@ fn set_unread(id: &str, on: bool) {
     *UNREAD.lock().unwrap() = Some(v);
 }
 
+/// When each session was last opened in this window (unix seconds), kept in claude-seen.txt.
+static SEEN: Mutex<Option<std::collections::HashMap<String, u64>>> = Mutex::new(None);
+fn seen_file() -> std::path::PathBuf {
+    unread_file().with_file_name("claude-seen.txt")
+}
+fn seen_map() -> std::collections::HashMap<String, u64> {
+    SEEN.lock().unwrap().get_or_insert_with(|| parse_seen(&std::fs::read_to_string(seen_file()).unwrap_or_default())).clone()
+}
+/// "id time" lines -> map.
+pub fn parse_seen(text: &str) -> std::collections::HashMap<String, u64> {
+    text.lines().filter_map(|l| { let (a, b) = l.split_once(' ')?; Some((a.to_string(), b.trim().parse().ok()?)) }).collect()
+}
+fn seen_at(id: &str) -> Option<u64> {
+    seen_map().get(id).copied()
+}
+fn mark_seen(id: &str) {
+    let mut m = seen_map();
+    m.insert(id.to_string(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()));
+    let _ = std::fs::write(seen_file(), m.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join("\n"));
+    *SEEN.lock().unwrap() = Some(m);
+}
+
 /// A new random session id, in the CLI's uuid form.
 fn new_session_id() -> String {
     let mut b = [0u8; 16];
@@ -5020,6 +5044,7 @@ unsafe fn click_inner(hwnd: HWND, act: Act) {
         Act::Session(i) => {
             let Some(info) = SESSIONS.lock().unwrap().get(i).cloned() else { return };
             set_unread(&info.id, false);
+            mark_seen(&info.id);
             // each session keeps its own unsent text
             let e = HWND(EDIT.load(Relaxed) as *mut c_void);
             if let Some(old) = settings().session {
@@ -5900,6 +5925,14 @@ pub unsafe fn snapshot(path: &str) -> windows::core::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reads_seen_times() {
+        let m = parse_seen("a 10\nb x\nc 20");
+        assert_eq!(m.get("a"), Some(&10));
+        assert_eq!(m.get("b"), None);
+        assert_eq!(m.len(), 2);
+    }
+
     #[test]
     fn pane_slide_eases_out() {
         assert_eq!(pane_ease(0.0), 0.0);
