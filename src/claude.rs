@@ -2935,6 +2935,8 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                 rt.FillRoundedRectangle(&rrect(r, 6.0), &b(if sel { C_SEL } else { C_HOVER })?);
             }
             let status = STATUS.lock().unwrap().as_ref().and_then(|m| m.get(&sessions[i].id).cloned()).unwrap_or_default();
+            // the app marks nothing for a session that stopped waiting on you (seen 2026-11-18: Part 2 / 3)
+            let status = if status == "blocked" { String::new() } else { status };
             let dot = status_dot(&status);
             let tx = if name == "Pinned" {
                 lucide(rt, "code-xml", rect(18.0, y, 36.0, y + 32.0), 15.0, &soft);
