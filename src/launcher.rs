@@ -1048,6 +1048,8 @@ pub(crate) fn rust_app(target: &str) -> Option<i32> {
         Some(crate::TASKMGR_ID)
     } else if crate::photos::is_picture(t) && std::path::Path::new(t).is_file() {
         Some(crate::PHOTOS_ID) // a picture file opened from the shell's own lists
+    } else if crate::mediaplayer::is_media(t) && std::path::Path::new(t).is_file() {
+        Some(crate::MEDIA_ID) // a sound or video file
     } else if t == "microsoft.windows.explorer" || matches!(t, "explorer" | "explorer.exe") {
         Some(crate::FILES_ID)
     } else {
@@ -1084,6 +1086,9 @@ pub(crate) unsafe fn open_rust(target: &str) -> bool {
     }
     if id == crate::PHOTOS_ID {
         crate::photos::request(target.trim().trim_matches('"'));
+    }
+    if id == crate::MEDIA_ID {
+        crate::mediaplayer::request(target.trim().trim_matches('"'));
     }
     PostMessageW(Some(f), WM_HOTKEY, WPARAM(id as usize), LPARAM(0)).is_ok()
 }

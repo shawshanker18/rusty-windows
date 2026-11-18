@@ -6,6 +6,7 @@
 
 mod alttab;
 mod browser;
+mod mediaplayer;
 mod calc;
 mod calctools;
 mod claude;
@@ -102,6 +103,7 @@ pub(crate) const TASKMGR_ID: i32 = 89;
 pub(crate) const TERMINAL_ID: i32 = 88;
 pub(crate) const CLOCK_ID: i32 = 86;
 pub(crate) const BROWSER_ID: i32 = 85;
+pub(crate) const MEDIA_ID: i32 = 84;
 
 /// How a process ended: crashes (access violation, the abort a Rust panic ends in, ...) have exit codes
 /// that start with 0xC; a clean exit, a kill from Task Manager or Stop-Process do not.
@@ -146,7 +148,7 @@ unsafe fn watchdog(args: &[String]) -> windows::core::Result<()> {
 /// The apps process's window, if one is alive and answering. A process stuck while closing (seen: the
 /// browser engine's shutdown hanging) keeps its window, and requests posted there were lost - so every
 /// candidate is pinged first, and a mute one is skipped.
-unsafe fn live_apps_window() -> Option<HWND> {
+pub(crate) unsafe fn live_apps_window() -> Option<HWND> {
     let mut prev: Option<HWND> = None;
     loop {
         let h = FindWindowExW(None, prev, w!("shellbits_apps"), None).ok().filter(|h| !h.is_invalid())?;
@@ -171,6 +173,7 @@ fn app_class(id: i32) -> Option<&'static str> {
         TERMINAL_ID => "shellbits_terminal",
         CLOCK_ID => "shellbits_clock",
         BROWSER_ID => "shellbits_browser",
+        MEDIA_ID => "shellbits_media",
         _ => return None,
     })
 }
@@ -209,7 +212,7 @@ unsafe fn open_app(id: i32) {
     }
 }
 
-const APP_CLASSES: [windows::core::PCWSTR; 10] = [w!("shellbits_browser"), w!("shellbits_clock"), w!("shellbits_terminal"), w!("shellbits_taskmgr"), w!("shellbits_photos"), w!("shellbits_files"), w!("shellbits_settings"), w!("shellbits_calc"), w!("shellbits_notepad"), w!("shellbits_claude")];
+const APP_CLASSES: [windows::core::PCWSTR; 11] = [w!("shellbits_media"), w!("shellbits_browser"), w!("shellbits_clock"), w!("shellbits_terminal"), w!("shellbits_taskmgr"), w!("shellbits_photos"), w!("shellbits_files"), w!("shellbits_settings"), w!("shellbits_calc"), w!("shellbits_notepad"), w!("shellbits_claude")];
 
 /// Asked of the apps process to prove it is working (not just a window left behind): it answers APPS_ALIVE.
 const WM_APPS_PING: u32 = WM_APP + 77;
@@ -232,6 +235,7 @@ unsafe extern "system" fn apps_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     TERMINAL_ID => terminal::show(inst),
                     CLOCK_ID => clock::show(inst),
                     BROWSER_ID => browser::show(inst),
+                    MEDIA_ID => mediaplayer::show(inst),
                     _ => {}
                 }
             }
@@ -522,6 +526,15 @@ fn main() -> windows::core::Result<()> {
                 }
                 if let Ok(f) = FindWindowW(w!("shellbits_flyout"), None) {
                     let _ = PostMessageW(Some(f), WM_HOTKEY, WPARAM(PHOTOS_ID as usize), LPARAM(0));
+                }
+            }
+            if let Some(i) = args.iter().position(|a| a == "--media") {
+                // `--media <file>` plays it
+                if let Some(path) = args.get(i + 1) {
+                    mediaplayer::request(path);
+                }
+                if let Ok(f) = FindWindowW(w!("shellbits_flyout"), None) {
+                    let _ = PostMessageW(Some(f), WM_HOTKEY, WPARAM(MEDIA_ID as usize), LPARAM(0));
                 }
             }
             if let Some(i) = args.iter().position(|a| a == "--browser") {
@@ -817,7 +830,7 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 }
                 // the app windows live in a process of their own: a fault in File Explorer, Settings,
                 // Calculator, Notepad or the Claude window can then never take the taskbar down
-                FILES_ID | NOTEPAD_ID | CALC_ID | SETTINGS_ID | CLAUDE_ID | PHOTOS_ID | TASKMGR_ID | TERMINAL_ID | CLOCK_ID | BROWSER_ID => {
+                FILES_ID | NOTEPAD_ID | CALC_ID | SETTINGS_ID | CLAUDE_ID | PHOTOS_ID | TASKMGR_ID | TERMINAL_ID | CLOCK_ID | BROWSER_ID | MEDIA_ID => {
                     open_app(id);
                     return LRESULT(0);
                 }
