@@ -138,7 +138,7 @@ thread_local! {
 // ======================= loading =======================
 
 /// Decode a picture, turned upright, no bigger than `max` on either side, as premultiplied BGRA.
-unsafe fn decode(path: &str, max: u32) -> Option<(u32, u32, (u32, u32), Vec<u8>)> {
+pub(crate) unsafe fn decode(path: &str, max: u32) -> Option<(u32, u32, (u32, u32), Vec<u8>)> {
     let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
     let dec = wic.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
     let frame = dec.GetFrame(0).ok()?;

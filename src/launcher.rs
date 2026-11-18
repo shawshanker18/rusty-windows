@@ -1044,6 +1044,8 @@ pub(crate) fn rust_app(target: &str) -> Option<i32> {
         Some(crate::CLOCK_ID)
     } else if matches!(t, "wt" | "wt.exe") || t.starts_with("microsoft.windowsterminal_") {
         Some(crate::TERMINAL_ID)
+    } else if matches!(t, "mspaint" | "mspaint.exe") || t.starts_with("microsoft.paint_") {
+        Some(crate::PAINT_ID)
     } else if matches!(t, "taskmgr" | "taskmgr.exe") || t.ends_with(r"\system32\taskmgr.exe") {
         Some(crate::TASKMGR_ID)
     } else if crate::photos::is_picture(t) && std::path::Path::new(t).is_file() {

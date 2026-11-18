@@ -7,6 +7,7 @@
 mod alttab;
 mod browser;
 mod mediaplayer;
+mod paint;
 mod calc;
 mod calctools;
 mod claude;
@@ -104,6 +105,7 @@ pub(crate) const TERMINAL_ID: i32 = 88;
 pub(crate) const CLOCK_ID: i32 = 86;
 pub(crate) const BROWSER_ID: i32 = 85;
 pub(crate) const MEDIA_ID: i32 = 84;
+pub(crate) const PAINT_ID: i32 = 83;
 
 /// How a process ended: crashes (access violation, the abort a Rust panic ends in, ...) have exit codes
 /// that start with 0xC; a clean exit, a kill from Task Manager or Stop-Process do not.
@@ -174,6 +176,7 @@ fn app_class(id: i32) -> Option<&'static str> {
         CLOCK_ID => "shellbits_clock",
         BROWSER_ID => "shellbits_browser",
         MEDIA_ID => "shellbits_media",
+        PAINT_ID => "shellbits_paint",
         _ => return None,
     })
 }
@@ -212,7 +215,7 @@ unsafe fn open_app(id: i32) {
     }
 }
 
-const APP_CLASSES: [windows::core::PCWSTR; 11] = [w!("shellbits_media"), w!("shellbits_browser"), w!("shellbits_clock"), w!("shellbits_terminal"), w!("shellbits_taskmgr"), w!("shellbits_photos"), w!("shellbits_files"), w!("shellbits_settings"), w!("shellbits_calc"), w!("shellbits_notepad"), w!("shellbits_claude")];
+const APP_CLASSES: [windows::core::PCWSTR; 12] = [w!("shellbits_paint"), w!("shellbits_media"), w!("shellbits_browser"), w!("shellbits_clock"), w!("shellbits_terminal"), w!("shellbits_taskmgr"), w!("shellbits_photos"), w!("shellbits_files"), w!("shellbits_settings"), w!("shellbits_calc"), w!("shellbits_notepad"), w!("shellbits_claude")];
 
 /// Asked of the apps process to prove it is working (not just a window left behind): it answers APPS_ALIVE.
 const WM_APPS_PING: u32 = WM_APP + 77;
@@ -236,6 +239,7 @@ unsafe extern "system" fn apps_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     CLOCK_ID => clock::show(inst),
                     BROWSER_ID => browser::show(inst),
                     MEDIA_ID => mediaplayer::show(inst),
+                    PAINT_ID => paint::show(inst),
                     _ => {}
                 }
             }
@@ -526,6 +530,14 @@ fn main() -> windows::core::Result<()> {
                 }
                 if let Ok(f) = FindWindowW(w!("shellbits_flyout"), None) {
                     let _ = PostMessageW(Some(f), WM_HOTKEY, WPARAM(PHOTOS_ID as usize), LPARAM(0));
+                }
+            }
+            if let Some(i) = args.iter().position(|a| a == "--paint") {
+                if let Some(path) = args.get(i + 1).filter(|p| !p.starts_with("--")) {
+                    paint::request(path);
+                }
+                if let Ok(f) = FindWindowW(w!("shellbits_flyout"), None) {
+                    let _ = PostMessageW(Some(f), WM_HOTKEY, WPARAM(PAINT_ID as usize), LPARAM(0));
                 }
             }
             if let Some(i) = args.iter().position(|a| a == "--media") {
@@ -830,7 +842,7 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 }
                 // the app windows live in a process of their own: a fault in File Explorer, Settings,
                 // Calculator, Notepad or the Claude window can then never take the taskbar down
-                FILES_ID | NOTEPAD_ID | CALC_ID | SETTINGS_ID | CLAUDE_ID | PHOTOS_ID | TASKMGR_ID | TERMINAL_ID | CLOCK_ID | BROWSER_ID | MEDIA_ID => {
+                FILES_ID | NOTEPAD_ID | CALC_ID | SETTINGS_ID | CLAUDE_ID | PHOTOS_ID | TASKMGR_ID | TERMINAL_ID | CLOCK_ID | BROWSER_ID | MEDIA_ID | PAINT_ID => {
                     open_app(id);
                     return LRESULT(0);
                 }
