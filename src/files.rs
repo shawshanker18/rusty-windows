@@ -262,7 +262,13 @@ pub fn cell(view: u8, i: usize, n: usize, width: f32) -> ((f32, f32, f32, f32), 
         _ => (width, ROW),
     };
     let cols = if view == 0 { 1 } else { ((width / w).floor() as usize).max(1) };
-    (((i % cols) as f32 * w, (i / cols) as f32 * h, w, h), n.div_ceil(cols) as f32 * h)
+    // Details view with Group by on: each group's heading takes a row of its own above it
+    let (before, all) = if view == 0 && !ON_HOME.load(Relaxed) {
+        GROUP_HEADS.with(|g| { let g = g.borrow(); (g.iter().filter(|x| x.0 <= i).count(), g.len()) })
+    } else {
+        (0, 0)
+    };
+    (((i % cols) as f32 * w, (i / cols) as f32 * h + before as f32 * GROUP_H, w, h), n.div_ceil(cols) as f32 * h + all as f32 * GROUP_H)
 }
 
 /// Width the items have to lay themselves out in, for a window `cw` wide.
@@ -633,7 +639,34 @@ pub fn list(path: &str) -> Vec<Entry> {
     out
 }
 
-/// Folders first (always), then by the chosen column.
+/// Group by: 0 none, 1 name, 2 date modified, 3 type (the Sort menu's "Group by" items).
+static GROUP_BY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const GROUP_H: f32 = 34.0; // a group's heading row, in Details view
+thread_local! {
+    static GROUP_HEADS: RefCell<Vec<(usize, String)>> = const { RefCell::new(Vec::new()) }; // (first item, label with count)
+}
+
+/// Which group an item falls in: (order, label). `now` is a FILETIME.
+pub fn group_of(e: &Entry, by: usize, now: u64) -> (u64, String) {
+    match by {
+        1 => {
+            let c = e.name.chars().next().map(|c| c.to_ascii_uppercase()).unwrap_or('#');
+            if c.is_ascii_alphabetic() { (c as u64, c.to_string()) } else { (0, "#".into()) }
+        }
+        2 => {
+            let days = now.saturating_sub(e.modified) / 864_000_000_000;
+            let r = [(1, "Today"), (2, "Yesterday"), (7, "Earlier this week"), (14, "Last week"), (31, "Earlier this month"), (62, "Last month"), (365, "Earlier this year")].iter().position(|(d, _)| days < *d);
+            match r {
+                Some(k) => (k as u64, ["Today", "Yesterday", "Earlier this week", "Last week", "Earlier this month", "Last month", "Earlier this year"][k].into()),
+                None => (99, "A long time ago".into()),
+            }
+        }
+        3 => (0, if e.dir { "File folder".into() } else { e.kind.clone() }),
+        _ => (0, String::new()),
+    }
+}
+
+/// Folders first (always), then by the chosen column; with Group by on, the groups come first and get headings.
 pub fn sort(v: &mut [Entry], col: usize, asc: bool) {
     v.sort_by(|a, b| {
         let o = match col {
@@ -644,6 +677,23 @@ pub fn sort(v: &mut [Entry], col: usize, asc: bool) {
         };
         b.dir.cmp(&a.dir).then(if asc { o } else { o.reverse() })
     });
+    let by = GROUP_BY.load(Relaxed);
+    let mut heads = Vec::new();
+    if by > 0 {
+        let now = unsafe { let f = windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime(); (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64 };
+        v.sort_by_cached_key(|e| { let (o, l) = group_of(e, by, now); (o, l.to_lowercase()) });
+        let keys: Vec<String> = v.iter().map(|e| group_of(e, by, now).1).collect();
+        for (i, k) in keys.iter().enumerate() {
+            if i == 0 || keys[i - 1] != *k {
+                heads.push((i, k.clone()));
+            }
+        }
+        for h in 0..heads.len() {
+            let end = heads.get(h + 1).map(|x| x.0).unwrap_or(v.len());
+            heads[h].1 = format!("{} ({})", heads[h].1, end - heads[h].0);
+        }
+    }
+    GROUP_HEADS.with(|g| *g.borrow_mut() = heads);
 }
 
 pub fn size_text(bytes: u64) -> String {
@@ -1511,6 +1561,20 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     if ui.entries.is_empty() {
         let empty = if ui.loading { "Working on it..." } else if ex > 0.0 && HOME_TAB.load(Relaxed) == 1 { "After you've favorited some files, we'll show them here." } else if ex > 0.0 && HOME_TAB.load(Relaxed) == 2 { "Files people have shared with you will show up here." } else if ui.filter.is_empty() { "This folder is empty." } else { "No items match your search." };
         txt(empty, &ui9, rect(cols()[0].1 + 16.0, lt + 8.0, cw - 12.0, lt + 36.0), &dim);
+    }
+    if eff_view(ui) == 0 && !ON_HOME.load(Relaxed) {
+        let heads = GROUP_HEADS.with(|g| g.borrow().clone());
+        let gfmt = fmt(14.0, w!("Segoe UI Variable Text"))?;
+        for (start, label) in heads.iter().filter(|h| h.0 < n_items) {
+            let y = lt + cell(0, *start, n_items, lw).0 .1 - GROUP_H - ui.scroll;
+            if y + GROUP_H < lt || y > view_bot {
+                continue;
+            }
+            let x = cols()[0].1;
+            ico(0xE70D, &icons10, rect(x + 2.0, y + 6.0, x + 16.0, y + 28.0), &dim);
+            txt(label, &gfmt, rect(x + 22.0, y + 4.0, x + lw, y + 30.0), &white);
+            rt.FillRectangle(&rect(x + 22.0 + 8.0 * label.len() as f32 + 12.0, y + 17.0, x + lw - 8.0, y + 18.0), &b(0x3A3A3A)?);
+        }
     }
     for i in 0..ui.entries.len() {
         let ((cx, cy, cwid, chgt), _) = cell(eff_view(&ui), i, n_items, lw);
@@ -2520,6 +2584,11 @@ unsafe fn command(hwnd: HWND, h: Hit, s: f32) {
                 items.push(crate::menu::Item::sep());
                 items.push(crate::menu::Item::new(10, 0, "Ascending").checked(asc));
                 items.push(crate::menu::Item::new(11, 0, "Descending").checked(!asc));
+                items.push(crate::menu::Item::sep());
+                let by = GROUP_BY.load(Relaxed);
+                for (k, name) in ["Group by: none", "Group by name", "Group by date modified", "Group by type"].iter().enumerate() {
+                    items.push(crate::menu::Item::new(20 + k as u32, 0, name).checked(by == k));
+                }
                 let (mx, my) = below_button(hwnd, 6);
                 let cmd = crate::menu::pick(hwnd, items, mx, my).unwrap_or(0) as i32;
                 UI.with(|u| {
@@ -2528,6 +2597,7 @@ unsafe fn command(hwnd: HWND, h: Hit, s: f32) {
                         1..=4 => ui.sort.0 = cmd as usize - 1,
                         10 => ui.sort.1 = true,
                         11 => ui.sort.1 = false,
+                        20..=23 => GROUP_BY.store(cmd as usize - 20, Relaxed),
                         _ => {}
                     }
                     let (c, a) = ui.sort;
@@ -2658,6 +2728,11 @@ mod tests {
     #[test]
     fn views_lay_items_out() {
         // details: one per row, full width
+        let d = Entry { name: "apple".into(), dir: false, size: 1, modified: 1000 * 864_000_000_000, kind: "Text Document".into() };
+        assert_eq!(group_of(&d, 1, 0).1, "A");
+        assert_eq!(group_of(&d, 2, 1000 * 864_000_000_000 + 5).1, "Today");
+        assert_eq!(group_of(&d, 2, 1001 * 864_000_000_000 + 5).1, "Yesterday");
+        assert_eq!(group_of(&d, 2, 2000 * 864_000_000_000).1, "A long time ago");
         assert_eq!(cell(0, 3, 10, 500.0), ((0.0, 3.0 * ROW, 500.0, ROW), 10.0 * ROW));
         // large icons: 104 wide tiles, as many as fit (4 in 430), 10 items -> 3 rows
         assert_eq!(cell(1, 5, 10, 430.0), ((104.0, 112.0, 104.0, 112.0), 336.0));
