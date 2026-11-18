@@ -39,6 +39,20 @@ const SIDE_W: f32 = 266.0;
 /// Ctrl+= / Ctrl+- / Ctrl+0 zoom, in percent (the app's own zoom steps 50..200).
 static ZOOM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
 /// The window's DPI with the zoom applied: everything draws and hit-tests in these units.
+/// The message box and terminal box fonts at the window's scale times its zoom (made again on Ctrl+= / -).
+unsafe fn refont(main: HWND) {
+    static FONTS: std::sync::Mutex<(isize, isize)> = std::sync::Mutex::new((0, 0));
+    let s = eff_dpi(main) / 96.0;
+    let font = CreateFontW(-(15.0 * s) as i32, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI Variable Text"));
+    let mono = CreateFontW(-(13.0 * s) as i32, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Cascadia Mono"));
+    SendMessageW(HWND(EDIT.load(Relaxed) as *mut _), WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+    SendMessageW(HWND(TEDIT.load(Relaxed) as *mut _), WM_SETFONT, Some(WPARAM(mono.0 as usize)), Some(LPARAM(1)));
+    let old = std::mem::replace(&mut *FONTS.lock().unwrap(), (font.0 as isize, mono.0 as isize));
+    for f in [old.0, old.1].into_iter().filter(|f| *f != 0) {
+        let _ = DeleteObject(HGDIOBJ(f as *mut _));
+    }
+}
+
 unsafe fn eff_dpi(hwnd: HWND) -> f32 {
     GetDpiForWindow(hwnd) as f32 * ZOOM.load(Relaxed) as f32 / 100.0
 }
@@ -3734,6 +3748,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         let main = GetParent(hwnd).unwrap_or_default();
         ZOOM.store(zoom_step(ZOOM.load(Relaxed), wp.0), Relaxed);
         UI.with(|u| u.borrow_mut().items_key = None);
+        refont(main);
         place_edit(main);
         let _ = InvalidateRect(Some(main), None, false);
         return LRESULT(0);
@@ -4318,16 +4333,13 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_CREATE => {
             let inst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).map(|m| HINSTANCE(m.0)).ok();
             let e = CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), w!(""), WS_CHILD | WS_VISIBLE | WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32), 0, 0, 10, 10, Some(hwnd), None, inst, None).unwrap_or_default();
-            let font = CreateFontW(-(15.0 * s) as i32, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI Variable Text"));
-            SendMessageW(e, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
             EDIT_PROC.store(SetWindowLongPtrW(e, GWLP_WNDPROC, edit_proc as *const () as usize as isize), Relaxed);
             EDIT.store(e.0 as isize, Relaxed);
             windows::Win32::UI::Shell::DragAcceptFiles(hwnd, true); // files dropped on the window are attached
             let t = CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), w!(""), WS_CHILD | WINDOW_STYLE(ES_AUTOHSCROLL as u32), 0, 0, 10, 10, Some(hwnd), None, inst, None).unwrap_or_default();
-            let mono = CreateFontW(-(13.0 * s) as i32, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Cascadia Mono"));
-            SendMessageW(t, WM_SETFONT, Some(WPARAM(mono.0 as usize)), Some(LPARAM(1)));
             TERM_PROC.store(SetWindowLongPtrW(t, GWLP_WNDPROC, term_proc as *const () as usize as isize), Relaxed);
             TEDIT.store(t.0 as isize, Relaxed);
+            refont(hwnd);
             SetTimer(Some(hwnd), T_ANIM, 380, None);
             fetch_plan();
             // PR badges: the folders of listed sessions that are git checkouts

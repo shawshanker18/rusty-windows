@@ -69,6 +69,7 @@ enum Hit {
 
 #[derive(Default)]
 struct Ui {
+    tab_drag: Option<usize>, // a tab being dragged along the strip
     path: String,
     all: Vec<Entry>,     // everything in the folder
     entries: Vec<Entry>, // what's listed (after the search filter)
@@ -952,6 +953,29 @@ fn switch_tab(ui: &mut Ui, k: usize) {
 fn new_tab(ui: &mut Ui) {
     ui.tabs.push((HOME.to_string(), Vec::new(), Vec::new()));
     switch_tab(ui, ui.tabs.len() - 1);
+}
+
+/// Where tab `i` ends up when the tab at `from` is moved to `to`.
+pub fn moved_index(i: usize, from: usize, to: usize) -> usize {
+    if i == from {
+        to
+    } else if from < i && i <= to {
+        i - 1
+    } else if to <= i && i < from {
+        i + 1
+    } else {
+        i
+    }
+}
+
+/// Drag a tab along the strip: it takes the place of the tab under the pointer (the active tab stays active).
+fn move_tab(ui: &mut Ui, from: usize, to: usize) {
+    if from == to || to >= ui.tabs.len() {
+        return;
+    }
+    let t = ui.tabs.remove(from);
+    ui.tabs.insert(to, t);
+    ui.tab = moved_index(ui.tab, from, to);
 }
 
 /// Close tab `k`; true means it was the only one, so the window should close.
@@ -1883,6 +1907,15 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 return LRESULT(0);
             }
             let h = hit(x, y);
+            // dragging a tab: it swaps places with the one under the pointer
+            if wp.0 & 0x1 != 0 {
+                if let (Some(from), Some(Hit::Tab(to) | Hit::TabX(to))) = (UI.with(|u| u.borrow().tab_drag), h) {
+                    if from != to {
+                        UI.with(|u| { let mut ui = u.borrow_mut(); move_tab(&mut ui, from, to); ui.tab_drag = Some(to); });
+                        redraw();
+                    }
+                }
+            }
             if UI.with(|u| std::mem::replace(&mut u.borrow_mut().hover, h) != h) {
                 let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
                 let _ = TrackMouseEvent(&mut tme);
@@ -2000,7 +2033,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         }
                     }
                     Some(h @ (Hit::CrumbBox | Hit::Search | Hit::Cmd(_) | Hit::Win(_) | Hit::TabX(_))) => after = Some(h),
-                    Some(Hit::Tab(k)) => switch_tab(&mut ui, k),
+                    Some(Hit::Tab(k)) => { switch_tab(&mut ui, k); ui.tab_drag = Some(k); }
                     Some(Hit::NewTab) => new_tab(&mut ui),
                     Some(Hit::Row(i)) => {
                         ui.press = Some((x, y));
@@ -2084,9 +2117,21 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             redraw();
         }
+        WM_MBUTTONUP => {
+            // middle-click closes a tab, as in Windows' File Explorer
+            let (x, y) = dips(lp);
+            if let Some(Hit::Tab(k) | Hit::TabX(k)) = hit(x, y) {
+                if UI.with(|u| close_tab(&mut u.borrow_mut(), k)) {
+                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+                redraw();
+            }
+            return LRESULT(0);
+        }
         WM_LBUTTONUP => {
             // a press on an already-selected item that did not turn into a drag selects just that item
             let (x, y) = dips(lp);
+            UI.with(|u| u.borrow_mut().tab_drag = None);
             let h = hit(x, y);
             UI.with(|u| {
                 let mut ui = u.borrow_mut();
@@ -2582,6 +2627,14 @@ pub unsafe fn show(inst: HINSTANCE, path: Option<String>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tab_moves_keep_the_active_tab() {
+        // tabs a b c d, move b (1) to 3: a c d b
+        assert_eq!([0, 1, 2, 3].map(|i| super::moved_index(i, 1, 3)), [0, 3, 1, 2]);
+        // move d (3) to 0: d a b c
+        assert_eq!([0, 1, 2, 3].map(|i| super::moved_index(i, 3, 0)), [1, 2, 3, 0]);
+    }
+
     use super::*;
 
     #[test]
