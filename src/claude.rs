@@ -2992,13 +2992,15 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         if hov(*act) {
             rt.FillRectangle(&r, &b(if *act == Act::Close { 0xC42B1C } else { 0x2D2D2D })?);
         }
-        ico(*cp, &g.icon10, r, &white);
+        // the app's caption glyphs are a soft grey until hovered
+        ico(*cp, &g.icon10, r, if hov(*act) { &white } else { &soft });
         hits.push((r, *act));
     }
     let tools = [(Act::Panel, "list"), (Act::Tool(0), "terminal"), (Act::Tool(1), "diff"), (Act::Tool(2), "globe"), (Act::Tool(3), "folder"), (Act::Tool(4), "ellipsis")];
     for (k, (act, name)) in tools.iter().enumerate() {
-        let x = cw - 46.0 * 3.0 - 196.0 + k as f32 * 30.0;
-        let r = rect(x, 4.0, x + 28.0, 32.0);
+        // centres measured from the app: 321, 287, 257, 227, 197, 166 px from the right edge
+        let cx = cw - [321.0, 287.0, 257.0, 227.0, 197.0, 166.0][k];
+        let r = rect(cx - 14.0, 4.0, cx + 14.0, 32.0);
         if (k == 0 && ui.panel) || hov(*act) {
             rt.FillRoundedRectangle(&rrect(r, 5.0), &b(0x2D2D2D)?);
         }
