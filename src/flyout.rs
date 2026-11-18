@@ -786,6 +786,9 @@ pub unsafe fn before_slide(h: windows::Win32::Foundation::HWND) {
     use windows::Win32::Graphics::Gdi::{CreateRectRgn, SetWindowRgn};
     if !h.is_invalid() {
         let _ = SetWindowRgn(h, Some(CreateRectRgn(0, 0, 0, 0)), false);
+        // DWM draws the acrylic backdrop even outside a window's region (a grey card flashed): cloak it too;
+        // slide() uncloaks it once it is painted and in place
+        cloak(h, true);
     }
 }
 
@@ -812,11 +815,31 @@ pub unsafe fn show_painted(h: windows::Win32::Foundation::HWND, cmd: windows::Wi
     }
 }
 
+/// Where each sliding panel rests (window handle, rectangle): a close that starts mid-open still knows it.
+static RESTS: std::sync::Mutex<Vec<(isize, (i32, i32))>> = std::sync::Mutex::new(Vec::new());
+/// Bumped by every slide: a running slide that sees a newer one stops where it is.
+static SLIDE_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 pub unsafe fn slide(wins: &[windows::Win32::Foundation::HWND], open: bool) {
-    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::Graphics::Gdi::{InvalidateRect, SetWindowRgn, UpdateWindow};
     use windows::Win32::UI::WindowsAndMessaging::*;
-    let rest: Vec<(windows::Win32::Foundation::HWND, RECT)> = wins.iter().filter(|h| IsWindowVisible(**h).as_bool()).map(|h| { let mut r = RECT::default(); let _ = GetWindowRect(*h, &mut r); (*h, r) }).collect();
+    for h in wins.iter().filter(|h| !IsWindowVisible(**h).as_bool()) {
+        cloak(*h, false); // not sliding: never leave it cloaked (before_slide cloaked it)
+    }
+    let rest: Vec<(HWND, (i32, i32))> = wins.iter().filter(|h| IsWindowVisible(**h).as_bool()).map(|h| {
+        let mut r = RECT::default();
+        let _ = GetWindowRect(*h, &mut r);
+        let mut rests = RESTS.lock().unwrap();
+        let at = if open {
+            rests.retain(|x| x.0 != h.0 as isize);
+            rests.push((h.0 as isize, (r.left, r.top)));
+            (r.left, r.top)
+        } else {
+            rests.iter().find(|x| x.0 == h.0 as isize).map(|x| x.1).unwrap_or((r.left, r.top))
+        };
+        (*h, at)
+    }).collect();
     let Some(first) = rest.first() else { return };
     let scale = windows::Win32::UI::HiDpi::GetDpiForWindow(first.0) as f32 / 96.0;
     let total = if open { OPEN_MS } else { CLOSE_MS };
@@ -825,42 +848,59 @@ pub unsafe fn slide(wins: &[windows::Win32::Foundation::HWND], open: bool) {
     // (Clipping it with a region every step left newly uncovered parts unpainted: a grey block.)
     let tray = FindWindowW(windows::core::w!("Shell_TrayWnd"), None).ok();
     let off0 = ((if open { open_offset(0.0) } else { close_offset(0.0) }) * scale).round() as i32;
-    for (h, r) in &rest {
+    for (h, (x, y)) in &rest {
         // painted whole once, at its resting place and hidden from view (cloaked: DWM still keeps what it
         // paints); the slide then only moves it - no paint per step, so no step can stall
         let _ = SetWindowRgn(*h, None, false);
         if open {
             cloak(*h, true);
-            let _ = SetWindowPos(*h, tray, r.left, r.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+            let _ = SetWindowPos(*h, tray, *x, *y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
             let _ = InvalidateRect(Some(*h), None, false);
             let _ = UpdateWindow(*h);
         }
-        let _ = SetWindowPos(*h, tray, r.left, r.top + off0, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+        let _ = SetWindowPos(*h, tray, *x, *y + off0, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
         if open {
             cloak(*h, false);
         }
     }
-    let t0 = std::time::Instant::now();
-    loop {
-        let ms = t0.elapsed().as_secs_f32() * 1000.0;
-        let off = ((if open { open_offset(ms) } else { close_offset(ms) }) * scale).round() as i32;
-        for (h, r) in &rest {
-            let _ = SetWindowPos(*h, None, r.left, r.top + off, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+    // opening: the steps run on their own thread (posted moves), so the panel takes clicks and keys while it
+    // rises; closing (126 ms) runs here, because callers hide the window as soon as it returns
+    let gen = SLIDE_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let rest: Vec<(isize, (i32, i32))> = rest.into_iter().map(|(h, at)| (h.0 as isize, at)).collect();
+    let run = move || {
+        let live = || SLIDE_GEN.load(std::sync::atomic::Ordering::SeqCst) == gen;
+        let t0 = std::time::Instant::now();
+        loop {
+            if !live() {
+                return; // a newer slide took over
+            }
+            let ms = t0.elapsed().as_secs_f32() * 1000.0;
+            let off = ((if open { open_offset(ms) } else { close_offset(ms) }) * scale).round() as i32;
+            for (h, (x, y)) in &rest {
+                let _ = SetWindowPos(HWND(*h as *mut _), None, *x, *y + off, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW | SWP_ASYNCWINDOWPOS);
+            }
+            let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+            if ms >= total {
+                break;
+            }
         }
-        let _ = windows::Win32::Graphics::Dwm::DwmFlush();
-        if ms >= total {
-            break;
+        if !live() {
+            return;
         }
-    }
-    for (h, r) in &rest {
-        if open {
+        for (h, (x, y)) in &rest {
+            let h = HWND(*h as *mut _);
+            if !open {
+                // leave it hidden at its resting place for the next time it opens
+                let _ = ShowWindowAsync(h, SW_HIDE);
+            }
             // at rest: back on top of everything, as a flyout is
-            let _ = SetWindowPos(*h, Some(HWND_TOPMOST), r.left, r.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
-        } else {
-            // leave it hidden at its resting place for the next time it opens
-            let _ = ShowWindow(*h, SW_HIDE);
-            let _ = SetWindowPos(*h, Some(HWND_TOPMOST), r.left, r.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+            let _ = SetWindowPos(h, Some(HWND_TOPMOST), *x, *y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
         }
+    };
+    if open {
+        std::thread::spawn(run);
+    } else {
+        run();
     }
 }
 
