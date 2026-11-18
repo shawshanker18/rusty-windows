@@ -345,6 +345,7 @@ unsafe fn paint(hwnd: HWND) {
             st.gfx = None;
         }
     });
+    let _ = EndBufferedPaint(pb, true); // copies the drawn buffer onto the window
     let _ = EndPaint(hwnd, &ps);
 }
 
