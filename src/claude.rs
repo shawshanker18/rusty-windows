@@ -3378,6 +3378,15 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                 }
                 rt.FillRoundedRectangle(&rrect(rect(x + 18.0, py + 7.0, x + 27.0, py + 16.0), 2.0), &b(colour)?);
                 txt(name, &g.small, rect(x + 41.0, py, cw - 130.0, py + 24.0), &soft);
+                if matches!(name, "MCP tools" | "Skills" | "MCP server instructions" | "Memory files") {
+                    // the app underlines the rows that list their parts with a dotted line
+                    let w = measure(g, name);
+                    let mut dx = 0.0;
+                    while dx < w {
+                        rt.FillRectangle(&rect(x + 41.0 + dx, py + 19.0, x + 42.0 + dx, py + 20.0), &dim);
+                        dx += 3.0;
+                    }
+                }
                 let (t, share) = (tokens(n), if blk == 2 { "\u{2014}".to_string() } else { format!("{:.1}%", n / window * 100.0) });
                 txt(&t, &g.small, rect(cw - 72.0 - measure(g, &t) - 2.0, py, cw - 64.0, py + 24.0), &soft);
                 txt(&share, &g.small, rect(cw - 16.0 - measure(g, &share) - 2.0, py, cw - 8.0, py + 24.0), &white);
