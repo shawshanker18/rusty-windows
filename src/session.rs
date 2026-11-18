@@ -440,6 +440,26 @@ unsafe fn other_monitor(h: HWND, right: bool) {
     }
 }
 
+/// Win+P: Windows' four projection choices, applied by Windows' own DisplaySwitch.exe.
+unsafe fn project_menu() {
+    let items = vec![
+        crate::menu::Item::new(1, 0xE7F4, "PC screen only"),
+        crate::menu::Item::new(2, 0xEBC6, "Duplicate"),
+        crate::menu::Item::new(3, 0xE7F8, "Extend"),
+        crate::menu::Item::new(4, 0xE7F4, "Second screen only"),
+    ];
+    let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+    let Ok(owner) = FindWindowW(w!("shellbits_flyout"), None) else { return };
+    let arg = match crate::menu::pick(owner, items, sw - 300, sh / 3).unwrap_or(0) {
+        1 => "/internal",
+        2 => "/clone",
+        3 => "/extend",
+        4 => "/external",
+        _ => return,
+    };
+    let _ = std::process::Command::new("DisplaySwitch.exe").arg(arg).spawn();
+}
+
 pub fn hotkey(vk: u32, shift: bool) -> bool {
     let open = |s: PCWSTR| unsafe {
         crate::quick::open(&s.to_string().unwrap_or_default()); // ours when we have it (Win+I: our Settings)
@@ -473,6 +493,11 @@ pub fn hotkey(vk: u32, shift: bool) -> bool {
                     other_monitor(fg, vk == 0x27);
                 }
             }
+            // Phase 5: what Explorer gives these keys, through Windows' own tools (no private interfaces)
+            (b'P', false) => project_menu(),
+            (b'K', false) => open(w!("ms-settings-connectabledevices:devicediscovery")), // Cast
+            (b'G', false) => open(w!("ms-gamebar:")),                                       // Xbox Game Bar
+            (b'C', false) => open(w!("ms-copilot:")),                                       // Copilot app
             (b'L', false) => {
                 let _ = windows::Win32::System::Shutdown::LockWorkStation();
             }
