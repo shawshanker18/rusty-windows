@@ -2736,7 +2736,7 @@ unsafe fn text_layout_links(g: &Gfx, md: &str, width: f32) -> Option<(IDWriteTex
     let (plain, runs, urls) = inline_links(&lines(md));
     let links: Vec<(u32, u32, String)> = runs.iter().filter(|r| r.2 == Style::Link).zip(urls).map(|(r, u)| (r.0, r.1, u)).collect();
     let l = g.dw.CreateTextLayout(&utf16(&plain), &g.body, width, 1e6).ok()?;
-    let _ = l.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 22.0, 17.0);
+    let _ = l.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 21.0, 16.0);
     for (start, len, style) in runs {
         let r = DWRITE_TEXT_RANGE { startPosition: start, length: len };
         match style {
@@ -2833,7 +2833,7 @@ unsafe fn build(g: &Gfx, log: &[Entry], width: f32, ui: &Ui) -> Vec<(Item, f32)>
                         match seg {
                             Seg::Text(t) => {
                                 if let Some((l, links, plain)) = text_layout_links(g, &t, width) {
-                                    h += metrics(&l).height + 10.0;
+                                    h += metrics(&l).height + 11.0;
                                     parts.push(Part::Text(l, links, plain));
                                 }
                             }
@@ -3883,7 +3883,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                                     }
                                 }
                                 rt.DrawTextLayout(windows_numerics::Vector2 { X: x0, Y: yy }, l, &white, D2D1_DRAW_TEXT_OPTIONS_NONE);
-                                yy += metrics(l).height + 10.0;
+                                yy += metrics(l).height + 11.0;
                             }
                             Part::Table { widths, rows } => {
                                 // header row, then rows parted by hairlines; no vertical rules
