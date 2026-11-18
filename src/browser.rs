@@ -244,6 +244,9 @@ unsafe fn shortcut(hwnd: HWND, vk: u32) -> bool {
             let _ = PostMessageW(Some(hwnd), WM_APP + 5, WPARAM(0), LPARAM(0));
         }
         (true, false, 0x52) | (false, false, 0x74) => post(Hit::Reload),
+        (true, false, 0x44) => { let _ = PostMessageW(Some(hwnd), WM_APP + 6, WPARAM(0), LPARAM(0)); }
+        (true, false, 0x48) => { let _ = PostMessageW(Some(hwnd), WM_APP + 6, WPARAM(1), LPARAM(0)); }
+        (true, false, 0x4F) if shift => { let _ = PostMessageW(Some(hwnd), WM_APP + 6, WPARAM(2), LPARAM(0)); }
         (false, true, 0x25) => post(Hit::Back),
         (false, true, 0x27) => post(Hit::Fwd),
         _ => return false,
@@ -280,6 +283,52 @@ unsafe fn layout(hwnd: HWND) {
 }
 
 /// Read every tab's title, address and loading state; show the current address unless it is being typed in.
+// Bookmarks (Ctrl+D adds, Ctrl+Shift+O lists) and history (Ctrl+H): "title\turl" lines in the browser's data folder.
+fn list_file(name: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("shellbits").join("browser").join(name)
+}
+pub fn read_list(name: &str) -> Vec<(String, String)> {
+    std::fs::read_to_string(list_file(name)).unwrap_or_default().lines().filter_map(|l| l.split_once('\t')).map(|(a, b)| (a.to_string(), b.to_string())).collect()
+}
+fn write_list(name: &str, v: &[(String, String)]) {
+    let f = list_file(name);
+    if let Some(d) = f.parent() { let _ = std::fs::create_dir_all(d); }
+    let _ = std::fs::write(f, v.iter().map(|(a, b)| format!("{}\t{}\n", a.replace(['\t', '\n'], " "), b)).collect::<String>());
+}
+/// Newest first, one entry per address, at most `cap` entries.
+pub fn remember(v: &mut Vec<(String, String)>, title: &str, url: &str, cap: usize) {
+    v.retain(|e| e.1 != url);
+    v.insert(0, (if title.is_empty() { url.to_string() } else { title.to_string() }, url.to_string()));
+    v.truncate(cap);
+}
+
+unsafe fn lists(hwnd: HWND, which: usize) {
+    let (title, url) = ST.with(|st| { let st = st.borrow(); st.tabs.get(st.cur).map(|t| (t.title.clone(), t.url.clone())).unwrap_or_default() });
+    if which == 0 {
+        if url.starts_with("http") {
+            let mut v = read_list("bookmarks.txt");
+            remember(&mut v, &title, &url, 500);
+            write_list("bookmarks.txt", &v);
+            let _ = SetWindowTextW(hwnd, &HSTRING::from(format!("\u{2605} Bookmarked: {title} - Browser")));
+        }
+        return;
+    }
+    let v = read_list(if which == 1 { "history.txt" } else { "bookmarks.txt" });
+    let shown: Vec<&(String, String)> = v.iter().take(30).collect();
+    let mut items: Vec<crate::menu::Item> = shown.iter().enumerate().map(|(i, (t, _))| crate::menu::Item::new(i as u32 + 1, 0, &t.chars().take(60).collect::<String>())).collect();
+    if items.is_empty() {
+        items.push(crate::menu::Item::new(9999, 0, if which == 1 { "No history yet" } else { "No bookmarks yet. Ctrl+D adds this page." }));
+    }
+    let mut p = POINT { x: 200, y: 80 };
+    let _ = ClientToScreen(hwnd, &mut p);
+    if let Some(i) = crate::menu::pick(hwnd, items, p.x, p.y).filter(|i| (1..=30).contains(i)) {
+        if let Some((_, u)) = shown.get(i as usize - 1) {
+            let wv = ST.with(|st| { let st = st.borrow(); st.tabs.get(st.cur).map(|t| t.wv.clone()) });
+            if let Some(w) = wv { let _ = w.Navigate(&HSTRING::from(u.as_str())); }
+        }
+    }
+}
+
 unsafe fn refresh(hwnd: HWND) {
     let views: Vec<ICoreWebView2> = ST.with(|st| st.borrow().tabs.iter().map(|t| t.wv.clone()).collect());
     let info: Vec<(String, String)> = views.iter().map(|wv| (pwstr(|p| wv.DocumentTitle(p)), pwstr(|p| wv.Source(p)))).collect();
@@ -295,6 +344,15 @@ unsafe fn refresh(hwnd: HWND) {
         }
         st.tabs.get(st.cur).map(|t| t.url.clone()).unwrap_or_default()
     });
+    // history: each address once, newest first, the page's title once it has one
+    let cur_title = ST.with(|st| st.borrow().tabs.get(st.borrow().cur).map(|t| t.title.clone()).unwrap_or_default());
+    if cur_url.starts_with("http") {
+        let mut v = read_list("history.txt");
+        if v.first().is_none_or(|e| e.1 != cur_url || e.0 != cur_title) {
+            remember(&mut v, &cur_title, &cur_url, 1000);
+            write_list("history.txt", &v);
+        }
+    }
     let e = HWND(EDIT.load(Relaxed) as *mut c_void);
     if GetFocus() != e {
         let _ = SetWindowTextW(e, &HSTRING::from(if cur_url == "about:blank" { String::new() } else { shown_url(&cur_url) }));
@@ -601,6 +659,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             refresh(hwnd);
             LRESULT(0)
         }
+        m if m == WM_APP + 6 => {
+            lists(hwnd, wp.0);
+            LRESULT(0)
+        }
         m if m == WM_APP + 5 => {
             let _ = SetFocus(Some(HWND(EDIT.load(Relaxed) as *mut c_void)));
             LRESULT(0)
@@ -701,5 +763,18 @@ mod tests {
         assert_eq!(url_for(""), "about:blank");
         assert_eq!(shown_url("https://github.com/"), "github.com");
         assert_eq!(shown_url("http://a.b/c"), "http://a.b/c");
+    }
+}
+
+#[cfg(test)]
+mod list_tests {
+    #[test]
+    fn newest_first_once() {
+        let mut v = vec![("A".to_string(), "https://a".to_string()), ("B".to_string(), "https://b".to_string())];
+        super::remember(&mut v, "B2", "https://b", 2);
+        assert_eq!(v, vec![("B2".to_string(), "https://b".to_string()), ("A".to_string(), "https://a".to_string())]);
+        super::remember(&mut v, "", "https://c", 2);
+        assert_eq!(v[0], ("https://c".to_string(), "https://c".to_string()));
+        assert_eq!(v.len(), 2);
     }
 }
