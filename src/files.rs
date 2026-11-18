@@ -42,6 +42,17 @@ pub struct Entry {
     pub size: u64,
     pub modified: u64, // FILETIME
     pub kind: String,
+    pub attrs: u32, // FILE_ATTRIBUTE_* (OneDrive's cloud state lives here)
+}
+
+/// OneDrive's Status glyph for a file's attributes: online-only cloud, always-keep (filled check), or none.
+pub fn cloud_status(attrs: u32) -> Option<(char, u32)> {
+    const PINNED: u32 = 0x0008_0000;
+    const UNPINNED: u32 = 0x0010_0000;
+    const RECALL: u32 = 0x0040_0000;
+    if attrs & PINNED != 0 { Some(('\u{E930}', 0x6CCB5F)) } // CompletedSolid, green
+    else if attrs & (UNPINNED | RECALL) != 0 { Some(('\u{E753}', 0x60CDFF)) } // Cloud, blue
+    else { None }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -579,6 +590,7 @@ fn drives() -> Vec<Entry> {
                 size: total,
                 modified: free, // drives have no date; the tile's bar needs the free space
                 kind: format!("{:.0} GB free of {:.0} GB", (free as f64 / 1073741824.0).floor(), (total as f64 / 1073741824.0).floor()) /* Windows rounds down */,
+            attrs: 0,
             });
         }
     }
@@ -627,7 +639,7 @@ pub fn list(path: &str) -> Vec<Entry> {
             dir: false,
             size: *size,
             modified: *when,
-            kind: std::path::Path::new(p).parent().and_then(|d| d.file_name()).map(|d| d.to_string_lossy().to_string()).unwrap_or_default(),
+            kind: std::path::Path::new(p).parent().and_then(|d| d.file_name()).map(|d| d.to_string_lossy().to_string()).unwrap_or_default(), attrs: 0,
         }).collect();
     }
     let mut types = HashMap::new();
@@ -640,7 +652,7 @@ pub fn list(path: &str) -> Vec<Entry> {
         }
         let name = e.file_name().to_string_lossy().to_string();
         let full = e.path().display().to_string();
-        out.push(Entry { kind: type_name(&full, m.is_dir(), &mut types), name, dir: m.is_dir(), size: m.len(), modified: m.last_write_time() });
+        out.push(Entry { kind: type_name(&full, m.is_dir(), &mut types), name, dir: m.is_dir(), size: m.len(), modified: m.last_write_time(), attrs: std::os::windows::fs::MetadataExt::file_attributes(&m) });
     }
     out
 }
@@ -1676,7 +1688,10 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             continue;
         }
         icon16(ui, &key, &p, cols()[0].1 + 4.0, y + 6.0);
-        gtxt(&shown, &ui9, rect(cols()[0].1 + 24.0, y, cols()[1].1 - 8.0, y + ROW), &white);
+        gtxt(&shown, &ui9, rect(cols()[0].1 + 24.0, y, cols()[1].1 - 30.0, y + ROW), &white);
+        if let Some((g, c)) = cloud_status(e.attrs) {
+            ico(g as u32, &icons10, rect(cols()[1].1 - 26.0, y, cols()[1].1 - 10.0, y + ROW), &b(c)?);
+        }
         gtxt(&date_text(e.modified), &ui9, rect(cols()[1].1 + 6.0, y, cols()[2].1 - 8.0, y + ROW), &dim);
         gtxt(&e.kind, &ui9, rect(cols()[2].1 + 6.0, y, cols()[3].1 - 8.0, y + ROW), &dim);
         if !e.dir && ex == 0.0 {
@@ -2734,7 +2749,7 @@ mod tests {
     #[test]
     fn views_lay_items_out() {
         // details: one per row, full width
-        let d = Entry { name: "apple".into(), dir: false, size: 1, modified: 1000 * 864_000_000_000, kind: "Text Document".into() };
+        let d = Entry { name: "apple".into(), dir: false, size: 1, modified: 1000 * 864_000_000_000, kind: "Text Document".into(), attrs: 0 };
         assert_eq!(group_of(&d, 1, 0).1, "A");
         assert_eq!(group_of(&d, 2, 1000 * 864_000_000_000 + 5).1, "Today");
         assert_eq!(group_of(&d, 2, 1001 * 864_000_000_000 + 5).1, "Yesterday");
@@ -2748,7 +2763,7 @@ mod tests {
         assert_eq!(cell(1, 0, 0, 430.0).1, 0.0);
     }
     fn e(name: &str, dir: bool, size: u64) -> Entry {
-        Entry { name: name.into(), dir, size, modified: size, kind: String::new() }
+        Entry { name: name.into(), dir, size, modified: size, kind: String::new(), attrs: 0 }
     }
     #[test]
     fn folders_first_then_column() {
