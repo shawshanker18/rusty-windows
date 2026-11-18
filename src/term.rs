@@ -275,7 +275,8 @@ fn shell_file() -> std::path::PathBuf {
 
 /// The shell new consoles start: Command Prompt unless PowerShell was chosen (terminal-shell.txt).
 pub fn uses_powershell() -> bool {
-    std::fs::read_to_string(shell_file()).map(|s| s.trim() == "powershell").unwrap_or(false)
+    // PowerShell unless chosen otherwise: the Claude app's terminal pane opens PowerShell
+    std::fs::read_to_string(shell_file()).map(|s| s.trim() != "cmd").unwrap_or(true)
 }
 
 pub fn set_powershell(on: bool) {
@@ -300,7 +301,7 @@ pub fn start(dir: &str, cols: usize, rows: usize, changed: fn()) -> Result<Conso
         UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize, Some(pc.0 as *const _), std::mem::size_of::<HPCON>(), None, None)?;
         let si = STARTUPINFOEXW { StartupInfo: STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOEXW>() as u32, dwFlags: STARTF_USESTDHANDLES, ..Default::default() } /* no inherited std handles: everything goes through the pseudo console */, lpAttributeList: list };
         let mut pi = PROCESS_INFORMATION::default();
-        let mut cmd: Vec<u16> = if uses_powershell() { "powershell.exe -NoLogo\0" } else { "cmd.exe\0" }.encode_utf16().collect();
+        let mut cmd: Vec<u16> = if uses_powershell() { "powershell.exe\0" } else { "cmd.exe\0" }.encode_utf16().collect();
         CreateProcessW(None, Some(PWSTR(cmd.as_mut_ptr())), None, None, false, EXTENDED_STARTUPINFO_PRESENT, None, &HSTRING::from(dir), &si.StartupInfo, &mut pi)?;
         DeleteProcThreadAttributeList(list);
         let _ = CloseHandle(pi.hThread);

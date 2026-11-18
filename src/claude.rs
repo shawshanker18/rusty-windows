@@ -711,6 +711,9 @@ pub fn listening(netstat: &str) -> Vec<(u16, u32)> {
     v
 }
 
+/// The Preview pane lists local servers only after "Detect dev server" (the app opens on an empty page).
+static DETECTED: AtomicBool = AtomicBool::new(false);
+
 fn load_servers() {
     *SERVERS.lock().unwrap() = Vec::new();
     std::thread::spawn(|| {
@@ -2993,7 +2996,15 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             Pane::Preview => "Preview".to_string(),
             Pane::Settings => "Settings".to_string(),
         };
-        txt(&title, &g.side, rect(x + 17.0, TOP + 8.0, cw - 48.0, TOP + 36.0), &white);
+        if matches!(pane, Pane::Terminal | Pane::Preview) {
+            // the app shows these as a tab strip: the tab's name, then +
+            let tab = if pane == Pane::Terminal { "Terminal" } else { "New tab" };
+            let tw = measure_side(g, tab);
+            txt(tab, &g.side, rect(x + 20.0, TOP + 8.0, cw - 48.0, TOP + 36.0), &white);
+            lucide(rt, "plus", rect(x + 32.0 + tw, TOP + 12.0, x + 52.0 + tw, TOP + 32.0), 16.0, &white);
+        } else {
+            txt(&title, &g.side, rect(x + 17.0, TOP + 8.0, cw - 48.0, TOP + 36.0), &white);
+        }
         let close = rect(cw - 40.0, TOP + 8.0, cw - 12.0, TOP + 36.0);
         if hov(Act::PaneClose) {
             rt.FillRoundedRectangle(&rrect(close, 5.0), &b(C_HOVER)?);
@@ -3147,12 +3158,42 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             }
             Pane::Preview => {
                 // the app previews a running dev server; here: the local servers, click opens one
-                let servers = SERVERS.lock().unwrap().clone();
+                let servers = if DETECTED.load(Relaxed) { SERVERS.lock().unwrap().clone() } else { Vec::new() };
+                // the app's address row: back, forward, reload, the address box
+                lucide(rt, "chevron-left", rect(x + 12.0, top, x + 30.0, top + 30.0), 15.0, &dim);
+                lucide(rt, "chevron-right", rect(x + 36.0, top, x + 54.0, top + 30.0), 15.0, &dim);
+                lucide(rt, "rotate-cw", rect(x + 60.0, top, x + 78.0, top + 30.0), 14.0, &soft);
+                rt.FillRoundedRectangle(&rrect(rect(x + 86.0, top + 2.0, cw - 44.0, top + 28.0), 6.0), &b(0x2A2A2A)?);
+                txt("Type a URL", &g.small, rect(x + 98.0, top + 2.0, cw - 50.0, top + 28.0), &dim);
+                rt.FillRectangle(&rect(x + 1.0, top + 36.0, cw, top + 37.0), &b(C_LINE)?);
+                let top = top + 44.0;
                 if servers.is_empty() {
-                    txt("No local server is running. Start one (npm run dev, cargo run ...) and it shows here.", &g.small, rect(x + 17.0, top, cw - 16.0, top + 26.0), &soft);
+                    // the app's empty page
+                    let cx = (x + cw) / 2.0;
+                    let my = (top + bot) / 2.0 + 120.0;
+                    lucide(rt, "globe", rect(cx - 12.0, my - 30.0, cx + 12.0, my - 6.0), 22.0, &soft);
+                    let centred = |s: &str, f: &IDWriteTextFormat, y: f32, br: &ID2D1SolidColorBrush| {
+                        let w = measure(g, s);
+                        txt(s, f, rect(cx - w / 2.0 - 40.0, y, cx + w / 2.0 + 40.0, y + 20.0), br);
+                    };
+                    let w = measure_side(g, "Browse with Claude");
+                    txt("Browse with Claude", &g.side, rect(cx - w / 2.0, my + 6.0, cx + w / 2.0 + 4.0, my + 28.0), &white);
+                    centred("Type a URL or ask Claude to open a site. Claude can", &g.small, my + 32.0, &soft);
+                    centred("read, click, and type.", &g.small, my + 50.0, &soft);
+                    let a = "Preview your app instead?";
+                    let d = "Detect dev server";
+                    let (aw, dw_) = (measure(g, a), measure(g, d));
+                    let sx = cx - (aw + dw_ + 10.0) / 2.0;
+                    txt(a, &g.small, rect(sx, my + 82.0, sx + aw + 4.0, my + 102.0), &soft);
+                    let dr = rect(sx + aw + 6.0, my + 80.0, sx + aw + dw_ + 16.0, my + 104.0);
+                    if hov(Act::PaneUp) {
+                        rt.FillRoundedRectangle(&rrect(dr, 4.0), &b(C_HOVER)?);
+                    }
+                    txt(d, &g.small, rect(dr.left + 4.0, dr.top + 2.0, dr.right, dr.bottom), &white);
+                    hits.push((dr, Act::PaneUp)); // Detect dev server: look for local servers again
                 }
                 for (k, (port, name)) in servers.iter().enumerate() {
-                    let y = top + k as f32 * 44.0;
+                    let y = top + 44.0 + k as f32 * 44.0;
                     let r = rect(x + 8.0, y, cw - 8.0, y + 40.0);
                     if hov(Act::PaneRow(k)) {
                         rt.FillRoundedRectangle(&rrect(r, 5.0), &b(C_HOVER)?);
@@ -4952,6 +4993,10 @@ unsafe fn click(hwnd: HWND, act: Act) {
             UI.with(|u| u.borrow_mut().pane = None);
             place_edit(hwnd);
         }
+        Act::PaneUp if UI.with(|u| u.borrow().pane == Some(Pane::Preview)) => {
+            DETECTED.store(true, Relaxed);
+            load_servers();
+        }
         Act::PaneUp => UI.with(|u| {
             let u = &mut *u.borrow_mut();
             if let Some(parent) = std::path::Path::new(&u.pane_dir).parent().map(|p| p.to_string_lossy().into_owned()).filter(|p| !p.is_empty()) {
@@ -5094,6 +5139,7 @@ unsafe fn click(hwnd: HWND, act: Act) {
                         place_edit(hwnd);
                     }
                     if open && k == 2 {
+                        DETECTED.store(false, Relaxed);
                         load_servers();
                     }
                 }
@@ -5517,11 +5563,8 @@ pub unsafe fn snapshot(path: &str) -> windows::core::Result<()> {
             }),
             "terminal" => {
                 *TERM_DIR.lock().unwrap() = first.cwd.clone();
-                term_send("echo hello from the terminal pane\r");
-                term_send("set /p NAME=Your name? \r");
-                std::thread::sleep(std::time::Duration::from_millis(800));
-                term_send("Rusty\r");
-                term_send("echo hi %NAME%\r");
+                term_send("echo 'hello from the terminal pane'\r");
+                term_send("Get-Location\r");
                 term_send("powershell -nop -c \"Write-Host 'an error line' -ForegroundColor Red; Write-Host 'done' -ForegroundColor Green\"\r");
                 std::thread::sleep(std::time::Duration::from_millis(3500));
                 UI.with(|u| { let u = &mut *u.borrow_mut(); u.pane = Some(Pane::Terminal); u.pane_scroll = f32::MAX; });
