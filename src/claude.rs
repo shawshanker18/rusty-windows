@@ -1769,7 +1769,10 @@ pub fn overlay(mut list: Vec<SessionInfo>, app: &std::collections::HashMap<Strin
             if !a.folder.is_empty() {
                 s.cwd = a.folder.clone();
             }
-            s.modified = s.modified.max(a.last);
+            // the app orders by its own last-activity time
+            if a.last > 0 {
+                s.modified = a.last;
+            }
         }
     }
     list.sort_by(|x, y| (app.contains_key(&y.id), y.modified).cmp(&(app.contains_key(&x.id), x.modified)));
@@ -4103,12 +4106,8 @@ pub fn grouped(sessions: &[SessionInfo], pins: &[String], filter: &str) -> Vec<(
             None => groups.push((name, vec![i])),
         }
     }
-    // a group you made keeps the order you dragged its sessions into in the app
-    if let Some(m) = GROUP_OF.lock().unwrap().as_ref() {
-        for g in groups.iter_mut() {
-            g.1.sort_by_key(|i| m.get(&sessions[*i].id).map_or(usize::MAX, |x| x.1));
-        }
-    }
+    // a group you made is sorted by recency too (the app's section sortBy "recency"), as `sessions` already is
+    let _ = sessions.len();
     // groups you made come first, as in the app; folders after
     if let Some(m) = GROUP_OF.lock().unwrap().as_ref() {
         let mine: std::collections::HashSet<&String> = m.values().map(|v| &v.0).collect();
