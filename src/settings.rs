@@ -2527,7 +2527,7 @@ pub fn page_for_uri(uri: &str) -> Option<&'static str> {
         "datausage" => "Data usage", "videoplayback" => "Video playback", "backup" => "Windows backup", "storagerecommendations" => "Cleanup recommendations",
         "maps" => "Offline maps", "findmydevice" => "Find my device", "network-dialup" => "Dial-up", "energyrecommendations" => "Energy recommendations",
         "network-mobilehotspot" => "Mobile hotspot", "savedpasskeys" => "Passkeys", "crossdevice" => "Resume", "mobile-devices" => "Mobile devices",
-        "easeofaccess-speechrecognition" => "Voice access", "personalization-textinput" => "Text input", "family-group" => "Family",
+        "easeofaccess-speechrecognition" => "Voice access", "personalization-textinput" => "Text input", "family-group" => "Family", "apps-volume" => "Volume mixer",
         "windowsupdate-options" => "Advanced options", "windowsinsider" => "Windows Insider Program", "troubleshoot" => "Troubleshoot",
         _ => return None,
     })
