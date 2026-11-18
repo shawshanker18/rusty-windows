@@ -738,6 +738,57 @@ static DIFF_REPO: Mutex<(String, String)> = Mutex::new((String::new(), String::n
 static DIFF_BASE: Mutex<String> = Mutex::new(String::new());
 static DIFF_OPEN: Mutex<Option<(usize, Vec<String>)>> = Mutex::new(None);
 
+/// The commit the app measures a session's changes from: the last one made before the session began
+/// (else the repository's first commit).
+fn diff_base(folder: &str, since: Option<u64>) -> String {
+    use std::os::windows::process::CommandExt;
+    let out = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(folder).args(args).creation_flags(0x0800_0000).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+    since.and_then(|s| out(&["rev-list", "-1", &format!("--before={s}"), "HEAD"])).map(|b| b.trim().to_string()).filter(|b| !b.is_empty())
+        .or_else(|| out(&["rev-list", "--max-parents=0", "HEAD"]).and_then(|b| b.lines().next().map(str::to_string)))
+        .unwrap_or_else(|| "HEAD".into())
+}
+
+fn session_start(id: &str) -> Option<u64> {
+    session_file(id).and_then(|f| std::fs::metadata(f).ok()?.created().ok()).and_then(|c| c.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs())
+}
+
+/// The right panel's Changes total for a session whose shell worked in a git repository: lines added
+/// and removed there since the session began (tracked files plus new ones), counted in the background
+/// at most once a minute. None until counted, or when the session has no repository.
+fn git_changes(id: &str) -> Option<(usize, usize)> {
+    static C: Mutex<Option<std::collections::HashMap<String, (std::time::Instant, Option<(usize, usize)>)>>> = Mutex::new(None);
+    let repo = APP_GIT.lock().unwrap().as_ref().and_then(|m| m.get(id).cloned())?;
+    let mut c = C.lock().unwrap();
+    let m = c.get_or_insert_with(Default::default);
+    let stale = m.get(id).is_none_or(|e| e.0.elapsed().as_secs() >= 60);
+    let now = m.get(id).and_then(|e| e.1);
+    if stale {
+        m.insert(id.to_string(), (std::time::Instant::now(), now));
+        let key = id.to_string();
+        let (id, since) = (id.to_string(), session_start(id));
+        drop(c);
+        let job = std::thread::spawn(move || {
+            use std::os::windows::process::CommandExt;
+            let base = diff_base(&repo, since);
+            let out = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&repo).args(args).creation_flags(0x0800_0000).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+            let Some(ns) = out(&["diff", "--no-renames", &base, "--numstat"]) else { return };
+            let (mut a, mut d) = numstat(&ns).iter().fold((0, 0), |s, f| (s.0 + f.1, s.1 + f.2));
+            for f in out(&["ls-files", "--others", "--exclude-standard"]).unwrap_or_default().lines().take(500) {
+                a += std::fs::read_to_string(std::path::Path::new(&repo).join(f)).map_or(0, |s| s.lines().count());
+            }
+            let _ = &mut d;
+            C.lock().unwrap().get_or_insert_with(Default::default).insert(id, (std::time::Instant::now(), Some((a, d))));
+            notify();
+        });
+        if std::env::var_os("SHELLBITS_SNAPSHOT").is_some() {
+            // a render waits for the count, so the picture has it
+            let _ = job.join();
+            return C.lock().unwrap().as_ref().and_then(|m| m.get(&key).and_then(|e| e.1));
+        }
+    }
+    now
+}
+
 /// `git diff --numstat` lines -> (path, added, removed); binary files ("-") count as 0.
 pub fn numstat(text: &str) -> Vec<(String, usize, usize)> {
     text.lines().filter_map(|l| {
@@ -794,14 +845,11 @@ fn load_diff(folder: String) {
     let folder = settings().session.and_then(|id| APP_GIT.lock().unwrap().as_ref().and_then(|m| m.get(&id).cloned())).unwrap_or(folder);
     *DIFF_OPEN.lock().unwrap() = None;
     // the app counts what changed since the session began: the last commit from before its first line
-    let since = settings().session.and_then(|id| session_file(&id)).and_then(|f| std::fs::metadata(f).ok()?.created().ok())
-        .and_then(|c| c.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
+    let since = settings().session.and_then(|id| session_start(&id));
     std::thread::spawn(move || {
         use std::os::windows::process::CommandExt;
         let out = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&folder).args(args).creation_flags(0x0800_0000).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-        let base = since.and_then(|s| out(&["rev-list", "-1", &format!("--before={s}"), "HEAD"])).map(|b| b.trim().to_string()).filter(|b| !b.is_empty())
-            .or_else(|| out(&["rev-list", "--max-parents=0", "HEAD"]).and_then(|b| b.lines().next().map(str::to_string)))
-            .unwrap_or_else(|| "HEAD".into());
+        let base = diff_base(&folder, since);
         if let Some(ns) = out(&["diff", "--no-renames", &base, "--numstat"]) {
             let mut files: Vec<(String, usize, usize, bool)> = numstat(&ns).into_iter().map(|(p, a, d)| (p, a, d, false)).collect();
             // files git does not track yet count as new, every line added
@@ -3305,7 +3353,10 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         }
         outputs_list = files;
         // Changes: lines this session added and removed (the app's "+14,237 -693"); a click opens the diff pane
-        if let Some((a, d)) = set.session.as_ref().and_then(|id| changes_for(id)).filter(|c| c.0 + c.1 > 0) {
+        // git's count when the session works in a repository (what the app shows), else its edits' count
+        let in_git = set.session.as_ref().is_some_and(|id| APP_GIT.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(id)));
+        let counted = set.session.as_ref().and_then(|id| if in_git { git_changes(id) } else { changes_for(id) });
+        if let Some((a, d)) = counted.filter(|c| c.0 + c.1 > 0) {
             if py + 70.0 < ch {
                 rt.FillRectangle(&rect(x + 16.0, py, cw - 16.0, py + 1.0), &b(C_LINE)?);
                 txt("Changes", &g.small, rect(x + 17.0, py + 12.0, cw - 16.0, py + 34.0), &white);
