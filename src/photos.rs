@@ -138,6 +138,50 @@ thread_local! {
 // ======================= loading =======================
 
 /// Decode a picture, turned upright, no bigger than `max` on either side, as premultiplied BGRA.
+/// Ctrl+S after rotating: write the picture turned, in its own format, after asking (it replaces the file).
+unsafe fn save_rotation(hwnd: HWND) {
+    let (path, rot) = ST.with(|s| { let s = s.borrow(); (s.list.get(s.i).cloned(), s.rot) });
+    let Some(path) = path.filter(|_| rot != 0) else { return };
+    let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if crate::dialog::ask(Some(hwnd), "Save rotation?", &format!("{name} will be saved turned, replacing the file."), &["Save", "Cancel"], 0) != Some(0) {
+        return;
+    }
+    if rotate_file(&path, rot).is_ok() {
+        ST.with(|s| { let mut s = s.borrow_mut(); s.rot = 0; s.pic = None; });
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+/// Rewrite `path` turned `rot` quarter turns clockwise, in the same container format (via a temp file).
+unsafe fn rotate_file(path: &str, rot: u8) -> windows::core::Result<()> {
+    let tmp = format!("{path}.rotating");
+    // everything that holds the file is released before it is replaced
+    {
+    let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+    let dec = wic.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnLoad)?;
+    let format = dec.GetContainerFormat()?;
+    let frame = dec.GetFrame(0)?;
+    let rotator = wic.CreateBitmapFlipRotator()?;
+    let how = [WICBitmapTransformRotate0, WICBitmapTransformRotate90, WICBitmapTransformRotate180, WICBitmapTransformRotate270][rot as usize % 4];
+    rotator.Initialize(&frame, how)?;
+    {
+        let stream = wic.CreateStream()?;
+        stream.InitializeFromFilename(&HSTRING::from(&tmp), GENERIC_WRITE.0)?;
+        let enc = wic.CreateEncoder(&format, std::ptr::null())?;
+        enc.Initialize(&stream, WICBitmapEncoderNoCache)?;
+        let mut fr = None;
+        enc.CreateNewFrame(&mut fr, std::ptr::null_mut())?;
+        let fr = fr.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+        fr.Initialize(None)?;
+        fr.WriteSource(&rotator, std::ptr::null())?;
+        fr.Commit()?;
+        enc.Commit()?;
+    }
+    }
+    std::fs::rename(&tmp, path).map_err(|_| windows::core::Error::from(E_FAIL))?;
+    Ok(())
+}
+
 pub(crate) unsafe fn decode(path: &str, max: u32) -> Option<(u32, u32, (u32, u32), Vec<u8>)> {
     let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
     let dec = wic.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
@@ -701,6 +745,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 VK_S if !ctrl => CMD_STRIP,
                 VK_I => CMD_INFO,
                 VK_C if ctrl => CMD_COPY,
+                VK_S if ctrl => {
+                    save_rotation(hwnd);
+                    return LRESULT(0);
+                }
                 VK_DELETE => CMD_DELETE,
                 VK_ESCAPE if ST.with(|s| s.borrow().slideshow) => CMD_SLIDES,
                 _ => 0,
@@ -846,6 +894,17 @@ pub fn write_bmp(out: &str, w: i32, h: i32, px: &[u8]) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rotation_is_saved() {
+        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
+        let p = std::env::temp_dir().join("sb-rot-test.bmp").display().to_string();
+        super::write_bmp(&p, 3, 1, &[0u8; 12]);
+        unsafe { super::rotate_file(&p, 1).unwrap(); }
+        let (w, h, _, _) = unsafe { super::decode(&p, 100).unwrap() };
+        assert_eq!((w, h), (1, 3));
+        let _ = std::fs::remove_file(&p);
+    }
+
     #[test]
     fn folder_order_and_fit() {
         let names: Vec<String> = ["b.JPG", "notes.txt", "a.png", "C.webp"].iter().map(|s| s.to_string()).collect();
