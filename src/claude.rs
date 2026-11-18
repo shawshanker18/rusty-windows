@@ -475,8 +475,23 @@ pub enum Pane {
 /// A docked pane takes half the window, as in the app; its expand button gives it everything right of
 /// the sidebar.
 static PANE_FULL: AtomicBool = AtomicBool::new(false);
-fn pane_w(cw: f32) -> f32 {
+fn pane_target(cw: f32) -> f32 {
     if PANE_FULL.load(Relaxed) { (cw - side() - 1.0).max(300.0) } else { (cw * 0.5).round().max(300.0) }
+}
+fn pane_w(cw: f32) -> f32 {
+    let w = pane_target(cw);
+    // a pane that just opened slides in from the right edge (ease-out over PANE_MS)
+    let from = RIGHT.min(w);
+    from + (w - from) * pane_ease(PANE_T0.lock().unwrap().map_or(1.0, |t0| t0.elapsed().as_millis() as f32 / PANE_MS))
+}
+/// When the open pane started sliding in, and how long the slide takes.
+static PANE_T0: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+const PANE_MS: f32 = 180.0;
+const T_PANE: usize = 0x5041;
+/// Cubic ease-out, clamped: 0 -> 0, 1 -> 1.
+pub fn pane_ease(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
 }
 const T_GLIDE: usize = 0x6C3;
 
@@ -3054,12 +3069,13 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
 
     // ---- right panel ----
     let right = match ui.pane {
-        Some(_) => pane_w(cw),
+        Some(_) => pane_target(cw), // the conversation takes its final width at once; only the pane slides
         None if ui.panel => RIGHT,
         None => 0.0,
     };
     if let Some(pane) = ui.pane {
-        let x = cw - right;
+        let x = cw - pane_w(cw);
+        rt.FillRectangle(&rect(x, TOP, cw, ch), &b(C_MAIN)?);
         rt.FillRectangle(&rect(x, TOP, x + 1.0, ch), &b(C_LINE)?);
         // header: what it shows, and a close button
         let title = match pane {
@@ -4972,6 +4988,17 @@ fn saved_folded() -> std::collections::HashSet<String> {
 }
 
 unsafe fn click(hwnd: HWND, act: Act) {
+    let pane_before = UI.with(|u| u.borrow().pane);
+    click_inner(hwnd, act);
+    let pane_now = UI.with(|u| u.borrow().pane);
+    if pane_now.is_some() && pane_now != pane_before && pane_before.is_none() {
+        // the pane widens from the panel's width to its own
+        *PANE_T0.lock().unwrap() = Some(std::time::Instant::now());
+        SetTimer(Some(hwnd), T_PANE, 15, None);
+    }
+}
+
+unsafe fn click_inner(hwnd: HWND, act: Act) {
     match act {
         Act::New => {
             if let Some(f) = pick(hwnd, true) {
@@ -5517,6 +5544,14 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let _ = SetFocus(Some(e));
             return LRESULT(0);
         }
+        WM_TIMER if wp.0 == T_PANE => {
+            if PANE_T0.lock().unwrap().is_none_or(|t0| t0.elapsed().as_millis() as f32 >= PANE_MS) {
+                *PANE_T0.lock().unwrap() = None;
+                let _ = KillTimer(Some(hwnd), T_PANE);
+            }
+            place_edit(hwnd);
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
         WM_TIMER if wp.0 == T_GLIDE => {
             let more = UI.with(|u| {
                 let mut u = u.borrow_mut();
@@ -5861,6 +5896,14 @@ pub unsafe fn snapshot(path: &str) -> windows::core::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pane_slide_eases_out() {
+        assert_eq!(pane_ease(0.0), 0.0);
+        assert_eq!(pane_ease(1.0), 1.0);
+        assert_eq!(pane_ease(2.0), 1.0);
+        assert!(pane_ease(0.5) > 0.8);
+    }
+
     #[test]
     fn reads_the_apps_pinned_order() {
         let c = r#"{"preferences":{"epitaxyPrefs":{"dframe-local-slice":{"pinnedOrder":["code:local_b","code:local_a"]}}}}"#;
