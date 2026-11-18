@@ -219,11 +219,58 @@ fn charmap() -> Vec<Vec<String>> {
     BLOCKS.iter().flat_map(|(name, a, b)| (*a..=*b).filter_map(move |c| char::from_u32(c).map(|ch| vec![ch.to_string(), format!("U+{c:04X}"), name.to_string()]))).collect()
 }
 
+// ---- Sound Recorder: Windows' MCI waveaudio device records the default microphone to WAV ----
+fn rec_dir() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join("Documents").join("Sound recordings")
+}
+fn mci(cmd: &str) -> bool {
+    let c = HSTRING::from(cmd);
+    unsafe { windows::Win32::Media::Multimedia::mciSendStringW(&c, None, None) == 0 }
+}
+static REC_START: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// R: start recording, or stop and save it as "Recording N.wav".
+fn toggle_record() -> Option<String> {
+    let mut at = REC_START.lock().unwrap();
+    if at.take().is_some() {
+        let _ = std::fs::create_dir_all(rec_dir());
+        let n = (1..).find(|n| !rec_dir().join(format!("Recording ({n}).wav")).exists()).unwrap_or(1);
+        let path = rec_dir().join(format!("Recording ({n}).wav"));
+        mci("stop rec");
+        let ok = mci(&format!("save rec \"{}\"", path.display()));
+        mci("close rec");
+        return Some(if ok { format!("Saved {}", path.display()) } else { "Could not save the recording".into() });
+    }
+    mci("close rec");
+    if mci("open new type waveaudio alias rec") && mci("set rec bitspersample 16 samplespersec 44100 channels 1") && mci("record rec") {
+        *at = Some(std::time::Instant::now());
+        None
+    } else {
+        mci("close rec");
+        Some("No microphone could be opened".into())
+    }
+}
+
+fn recordings() -> Vec<Vec<String>> {
+    let mut v: Vec<(std::time::SystemTime, Vec<String>)> = std::fs::read_dir(rec_dir()).into_iter().flatten().flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("wav") || x.eq_ignore_ascii_case("m4a")))
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            let secs = m.len().saturating_sub(44) / 88_200; // 16-bit mono 44.1 kHz
+            let when = m.modified().ok()?;
+            let ago = when.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            Some((when, vec![e.file_name().to_string_lossy().into(), format!("{}:{:02}", secs / 60, secs % 60), crate::launcher::ago(ago, false), e.path().to_string_lossy().into()]))
+        }).collect();
+    v.sort_by(|a, b| b.0.cmp(&a.0));
+    v.into_iter().map(|x| x.1).collect()
+}
+
 fn load(st: &mut St) {
     let (title, cols, rows): (&str, Vec<(&str, f32)>, Vec<Vec<String>>) = match st.tool.as_str() {
         "events" => ("Event Viewer", vec![("Level", 110.0), ("Date and time", 180.0), ("Source", 300.0), ("Event ID", 90.0), ("Log", 120.0)], events()),
         "devices" => ("Device Manager", vec![("Class", 170.0), ("Device", 420.0), ("Status", 120.0), ("Instance ID", 600.0)], devices()),
         "control" => ("Control Panel", vec![("Category", 220.0), ("Item", 360.0), ("Opens", 400.0)], APPLETS.iter().map(|(c, n, k)| vec![c.to_string(), n.to_string(), format!("control /name {k}")]).collect()),
+        "recorder" => ("Sound Recorder", vec![("Recording", 360.0), ("Length", 100.0), ("Date", 220.0), ("File", 480.0)], recordings()),
         "charmap" => ("Character Map", vec![("Character", 120.0), ("Code", 120.0), ("Block", 300.0)], charmap()),
         "disks" => ("Disk Management", vec![("Volume", 80.0), ("Label", 200.0), ("Type", 110.0), ("File system", 110.0), ("Capacity", 120.0), ("Free", 120.0), ("% Free", 80.0)], disks()),
         _ => ("Registry Editor", vec![("Name", 360.0), ("Type", 130.0), ("Data", 700.0)], registry(&st.path)),
@@ -252,7 +299,12 @@ unsafe fn draw(st: &St, w: f32, h: f32) -> windows::core::Result<()> {
     let (title, body, head) = (f(20.0, true)?, f(13.0, false)?, f(12.0, true)?);
     rt.Clear(Some(&rgb(0x202020)));
     rt.DrawText(&utf16(&st.title), &title, &rect(20.0, 6.0, w - 20.0, 40.0), &b(0xFFFFFF)?, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
-    let where_ = if st.tool == "registry" { format!("Computer\\{}", st.path.join("\\")) } else { format!("{} items  ·  F5 refresh", st.rows.len()) };
+    let where_ = if st.tool == "recorder" {
+        match *REC_START.lock().unwrap() {
+            Some(t0) => { let s = t0.elapsed().as_secs(); format!("● Recording  {}:{:02}   ·   R stops and saves", s / 60, s % 60) }
+            None => "R record   ·   Enter play   ·   Delete remove   ·   F5 refresh".into(),
+        }
+    } else if st.tool == "registry" { format!("Computer\\{}", st.path.join("\\")) } else { format!("{} items  ·  F5 refresh", st.rows.len()) };
     rt.DrawText(&utf16(&where_), &body, &rect(20.0, 40.0, w - 20.0, 60.0), &b(0xA0A0A0)?, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
     rt.FillRectangle(&rect(0.0, HEAD - 1.0, w, HEAD), &b(0x333333)?);
     let mut x = 20.0;
@@ -289,6 +341,13 @@ unsafe fn open_row(hwnd: HWND) {
             "control" => {
                 let name = APPLETS.iter().find(|a| a.1 == row[1]).map(|a| a.2).unwrap_or("");
                 let _ = std::process::Command::new("control.exe").args(["/name", name]).spawn();
+                None
+            }
+            "recorder" => {
+                // Enter plays the recording (again: stops it)
+                if !mci("stop play") || !mci("close play") {}
+                mci(&format!("open \"{}\" type waveaudio alias play", row[3]));
+                mci("play play");
                 None
             }
             "charmap" => {
@@ -344,6 +403,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
+        WM_TIMER => { redraw(); LRESULT(0) } // the recording clock
         WM_SIZE => { redraw(); LRESULT(0) }
         WM_MOUSEWHEEL => {
             let d = ((wp.0 >> 16) & 0xFFFF) as i16 as f32;
@@ -372,6 +432,26 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 0x0D => open_row(hwnd),
                 0x08 => ST.with(|c| { let mut st = c.borrow_mut(); if st.tool == "registry" && st.path.pop().is_some() { load(&mut st); } }),
                 0x74 => ST.with(|c| load(&mut c.borrow_mut())),
+                0x52 if ST.with(|c| c.borrow().tool == "recorder") => {
+                    let msg = toggle_record();
+                    if REC_START.lock().unwrap().is_some() { SetTimer(Some(hwnd), 1, 500, None); } else { let _ = KillTimer(Some(hwnd), 1); }
+                    ST.with(|c| load(&mut c.borrow_mut()));
+                    if let Some(m) = msg { crate::dialog::ask(Some(hwnd), "Sound Recorder", &m, &["OK"], 0); }
+                }
+                0x2E if ST.with(|c| c.borrow().tool == "recorder") => {
+                    let file = ST.with(|c| { let st = c.borrow(); st.rows.get(st.sel).map(|r| (r[0].clone(), r[3].clone())) });
+                    if let Some((name, path)) = file {
+                        if crate::dialog::ask(Some(hwnd), "Delete recording", &format!("{name} will be moved to the Recycle Bin."), &["Delete", "Cancel"], 1) == Some(0) {
+                            unsafe {
+                                use windows::Win32::UI::Shell::*;
+                                let from: Vec<u16> = path.encode_utf16().chain([0, 0]).collect();
+                                let mut op = SHFILEOPSTRUCTW { hwnd, wFunc: FO_DELETE, pFrom: windows::core::PCWSTR(from.as_ptr()), fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT).0 as u16, ..Default::default() };
+                                let _ = SHFileOperationW(&mut op);
+                            }
+                            ST.with(|c| load(&mut c.borrow_mut()));
+                        }
+                    }
+                }
                 _ => {}
             }
             redraw();

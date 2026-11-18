@@ -1066,6 +1066,7 @@ pub(crate) unsafe fn open_rust(target: &str) -> bool {
         "regedit" => Some("registry"),
         "control" => Some("control"),
         "charmap" => Some("charmap"),
+        "soundrecorder" => Some("recorder"),
         _ => None,
     };
     if low.starts_with("microsoft.microsoftstickynotes_") || low == "stikynot" {
@@ -1682,7 +1683,7 @@ fn bitmap_from(rt: &ID2D1DCRenderTarget, px: &[u8], size: u32) -> Option<ID2D1Bi
 }
 
 /// "1 hour ago" / "19 hours ago" / "2 days ago" (search) and "22h ago" / "Yesterday" (Start).
-fn ago(t: u64, short: bool) -> String {
+pub(crate) fn ago(t: u64, short: bool) -> String {
     let d = now().saturating_sub(t);
     let (m, h, days) = (d / 60, d / 3600, d / 86400);
     let pl = |n: u64, w: &str| format!("{n} {w}{} ago", if n == 1 { "" } else { "s" });
