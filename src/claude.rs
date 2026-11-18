@@ -2770,9 +2770,14 @@ unsafe fn text_layout(g: &Gfx, md: &str, width: f32) -> Option<IDWriteTextLayout
 }
 
 /// The layout, and its links as (start, length, address) in UTF-16 units.
+/// Marks an inline-code range in a text part's link list.
+const CODE_MARK: &str = "\u{0}code";
+
 unsafe fn text_layout_links(g: &Gfx, md: &str, width: f32) -> Option<(IDWriteTextLayout, Vec<(u32, u32, String)>, String)> {
     let (plain, runs, urls) = inline_links(&lines(md));
-    let links: Vec<(u32, u32, String)> = runs.iter().filter(|r| r.2 == Style::Link).zip(urls).map(|(r, u)| (r.0, r.1, u)).collect();
+    let mut links: Vec<(u32, u32, String)> = runs.iter().filter(|r| r.2 == Style::Link).zip(urls).map(|(r, u)| (r.0, r.1, u)).collect();
+    // inline code ranges ride along, marked CODE_MARK (never a link: safe_link refuses it), for their boxes
+    links.extend(runs.iter().filter(|r| r.2 == Style::Code).map(|r| (r.0, r.1, CODE_MARK.to_string())));
     let l = g.dw.CreateTextLayout(&utf16(&plain), &g.body, width, 1e6).ok()?;
     let _ = l.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 21.0, 16.0);
     for (start, len, style) in runs {
@@ -3930,6 +3935,16 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                                             hits.push((rect(m.left, m.top, m.left + m.width, m.top + m.height), Act::Link(links.len())));
                                         }
                                         links.push(url.clone());
+                                    }
+                                }
+                                // inline code: the app's #2A2A2A box with 4 px corners behind it
+                                for (start, len, _) in part_links.iter().filter(|x| x.2 == CODE_MARK) {
+                                    let mut boxes = [DWRITE_HIT_TEST_METRICS::default(); 4];
+                                    let mut n = 0u32;
+                                    if l.HitTestTextRange(*start, *len, x0, yy, Some(&mut boxes), &mut n).is_ok() {
+                                        for m in &boxes[..(n as usize).min(4)] {
+                                            rt.FillRoundedRectangle(&rrect(rect(m.left - 3.0, m.top + 1.0, m.left + m.width + 3.0, m.top + m.height - 1.0), 4.0), &b(0x2A2A2A)?);
+                                        }
                                     }
                                 }
                                 rt.DrawTextLayout(windows_numerics::Vector2 { X: x0, Y: yy }, l, &white, D2D1_DRAW_TEXT_OPTIONS_NONE);
