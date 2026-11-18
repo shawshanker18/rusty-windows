@@ -1391,6 +1391,14 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                     }
                 }
                 txt(&name, &centered, rect(px0 + 12.0, mid + 130.0, cw - 12.0, mid + 160.0), &white);
+                // the details Windows shows for one file: type, size, date modified
+                if let Some(e) = ui.entries.get(one[0]) {
+                    let dim = b(0xA0A0A0)?;
+                    for (k, line) in [e.kind.clone(), size_text(e.size), date_text(e.modified)].iter().filter(|l| !l.is_empty()).enumerate() {
+                        let y = mid + 162.0 + k as f32 * 20.0;
+                        txt(line, &centered, rect(px0 + 12.0, y, cw - 12.0, y + 20.0), &dim);
+                    }
+                }
             }
             None => txt(if one.len() > 1 { "Select a single file to preview." } else { "Select a file to preview." }, &centered, rect(px0, CMD, cw, ch - STATUS + 6.0), &white),
         }
