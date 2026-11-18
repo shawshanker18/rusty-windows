@@ -100,8 +100,10 @@ unsafe fn has_video(p: &IMFPMediaPlayer) -> bool {
     p.GetNativeVideoSize(Some(&mut s), None).is_ok() && s.cx > 0
 }
 
+/// The player, if any. Messages can arrive (the video window repainting) while the main window's paint
+/// holds the state: then there is no player to hand out for that moment, rather than a panic.
 fn player() -> Option<IMFPMediaPlayer> {
-    ST.with(|s| s.borrow().player.clone())
+    ST.with(|s| s.try_borrow().ok().and_then(|s| s.player.clone()))
 }
 
 unsafe fn playing(p: &IMFPMediaPlayer) -> bool {
