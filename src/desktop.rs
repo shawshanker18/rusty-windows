@@ -48,6 +48,10 @@ struct State {
     hover: Option<usize>,
     size: (i32, i32),
     scale: f32, // the main screen's scale: layout is in 100% units, drawn at this scale
+    cells: Vec<(usize, usize)>, // each item's grid cell (column, row)
+    press: Option<(f32, f32, Option<usize>)>, // mouse down: where (100% units) and on which item
+    drag: Option<(f32, f32)>, // icons being dragged: offset from where they were pressed
+    band: Option<(f32, f32, f32, f32)>, // selection rectangle being drawn (x0, y0, x1, y1)
 }
 
 thread_local! {
@@ -56,15 +60,97 @@ thread_local! {
 
 /// Grid cell of the i-th item: column-major, top to bottom then left to right (Explorer's auto-arrange).
 pub fn cell(i: usize, screen_h: f32) -> (f32, f32) {
-    let rows = ((screen_h - MARGIN) / CELL_H).floor().max(1.0) as usize;
+    let rows = rows_for(screen_h);
     (MARGIN + (i / rows) as f32 * CELL_W, MARGIN + (i % rows) as f32 * CELL_H)
 }
 
-pub fn hit(n: usize, screen_h: f32, x: f32, y: f32) -> Option<usize> {
-    (0..n).find(|&i| {
-        let (cx, cy) = cell(i, screen_h);
+fn rows_for(screen_h: f32) -> usize {
+    ((screen_h - MARGIN) / CELL_H).floor().max(1.0) as usize
+}
+
+/// Top-left of a grid cell (100% units).
+pub fn cell_xy(c: (usize, usize)) -> (f32, f32) {
+    (MARGIN + c.0 as f32 * CELL_W, MARGIN + c.1 as f32 * CELL_H)
+}
+
+/// The grid cell under a point (100% units), clamped to the screen's grid.
+pub fn cell_at(x: f32, y: f32, rows: usize, cols: usize) -> (usize, usize) {
+    let c = ((x - MARGIN) / CELL_W).floor().max(0.0) as usize;
+    let r = ((y - MARGIN) / CELL_H).floor().max(0.0) as usize;
+    (c.min(cols.saturating_sub(1)), r.min(rows.saturating_sub(1)))
+}
+
+/// Where every icon goes: icons you placed keep their cell (if it is on screen and free), the rest fill
+/// the free cells column by column, like Explorer with "Align icons to grid" on and "Auto arrange" off.
+pub fn place(keys: &[String], saved: &std::collections::HashMap<String, (usize, usize)>, rows: usize, cols: usize) -> Vec<(usize, usize)> {
+    let mut taken = std::collections::HashSet::new();
+    let mut out: Vec<Option<(usize, usize)>> = keys.iter().map(|k| {
+        saved.get(k).copied().filter(|c| c.0 < cols && c.1 < rows && taken.insert(*c))
+    }).collect();
+    let mut next = 0usize;
+    for o in out.iter_mut().filter(|o| o.is_none()) {
+        while taken.contains(&(next / rows, next % rows)) {
+            next += 1;
+        }
+        let c = (next / rows, next % rows);
+        taken.insert(c);
+        *o = Some(c);
+    }
+    out.into_iter().map(|o| o.unwrap()).collect()
+}
+
+/// Move the dragged icons by a whole number of cells; one that would land on another icon or off the
+/// grid takes the nearest free cell (column-major from there). Returns the new cells.
+pub fn moved(cells: &[(usize, usize)], sel: &[usize], dc: i64, dr: i64, rows: usize, cols: usize) -> Vec<(usize, usize)> {
+    let mut out = cells.to_vec();
+    let mut taken: std::collections::HashSet<(usize, usize)> = cells.iter().enumerate().filter(|(i, _)| !sel.contains(i)).map(|(_, c)| *c).collect();
+    for &i in sel {
+        let Some(c) = cells.get(i) else { continue };
+        let want = ((c.0 as i64 + dc).clamp(0, cols as i64 - 1) as usize, (c.1 as i64 + dr).clamp(0, rows as i64 - 1) as usize);
+        let mut k = want.0 * rows + want.1;
+        while taken.contains(&(k / rows % cols.max(1), k % rows)) {
+            k += 1;
+        }
+        let c = (k / rows % cols.max(1), k % rows);
+        taken.insert(c);
+        out[i] = c;
+    }
+    out
+}
+
+pub fn hit_cells(cells: &[(usize, usize)], x: f32, y: f32) -> Option<usize> {
+    cells.iter().position(|c| {
+        let (cx, cy) = cell_xy(*c);
         x >= cx && x < cx + CELL_W && y >= cy && y < cy + CELL_H
     })
+}
+
+fn positions_path() -> std::path::PathBuf {
+    if let Some(d) = std::env::var_os("SHELLBITS_DESK_DIR") {
+        return std::path::PathBuf::from(d).with_extension("positions.txt"); // tests keep their own
+    }
+    std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("shellbits").join("desktop-positions.txt")
+}
+
+/// Saved icon cells: one line per icon, "column row path".
+fn load_positions() -> std::collections::HashMap<String, (usize, usize)> {
+    std::fs::read_to_string(positions_path()).unwrap_or_default().lines().filter_map(|l| {
+        let mut it = l.splitn(3, ' ');
+        Some((it.nth(2)?.to_string(), (l.split(' ').next()?.parse().ok()?, l.split(' ').nth(1)?.parse().ok()?)))
+    }).collect()
+}
+
+fn save_positions(items: &[Item], cells: &[(usize, usize)]) {
+    let text: String = items.iter().zip(cells).map(|(it, c)| format!("{} {} {}\r\n", c.0, c.1, it.parse)).collect();
+    let _ = std::fs::create_dir_all(positions_path().parent().unwrap());
+    let _ = std::fs::write(positions_path(), text);
+}
+
+/// The grid's size on this screen (100% units).
+fn grid(st: &State) -> (usize, usize) {
+    let sc = if st.scale > 0.0 { st.scale } else { 1.0 };
+    let (w, h) = (st.size.0 as f32 / sc, st.size.1 as f32 / sc);
+    (rows_for(h), (((w - MARGIN) / CELL_W).floor().max(1.0)) as usize)
 }
 
 /// Explorer's "Desktop icon settings": a ::{GUID} item shows when its HideDesktopIcons value is 0.
@@ -102,6 +188,13 @@ fn hide_all() -> bool {
 /// The desktop namespace, the way Explorer lists it (shell items first, then by name).
 unsafe fn enumerate() -> Vec<Item> {
     let mut out = Vec::new();
+    // tests: SHELLBITS_DESK_DIR shows that folder instead of the real desktop, so a test can drag, drop
+    // and delete without ever touching the user's files
+    if let Some(dir) = std::env::var_os("SHELLBITS_DESK_DIR") {
+        out = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| Item { name: e.file_name().to_string_lossy().into(), parse: e.path().to_string_lossy().into() }).collect();
+        sort(&mut out);
+        return out;
+    }
     if hide_all() && std::env::var_os("SHELLBITS_SHOW_ICONS").is_none() {
         return out;
     }
@@ -202,7 +295,7 @@ unsafe fn render(st: &State, w: i32, h: i32, opaque_bg: bool) -> windows::core::
         dpiY: 96.0,
     };
     for (i, it) in st.items.iter().enumerate() {
-        let (cx, cy) = cell(i, h as f32);
+        let (cx, cy) = st.cells.get(i).map(|c| cell_xy(*c)).unwrap_or_else(|| cell(i, h as f32));
         let sel = st.sel.contains(&i);
         let r = rect(cx + 1.0, cy + 1.0, cx + CELL_W - 1.0, cy + CELL_H - 1.0);
         if sel || st.hover == Some(i) {
@@ -225,6 +318,22 @@ unsafe fn render(st: &State, w: i32, h: i32, opaque_bg: bool) -> windows::core::
             rt.DrawText(&text, &fmt, &rect(tr.left + dx, tr.top + dy, tr.right + dx, tr.bottom + dy), &shadow, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
         }
         rt.DrawText(&text, &fmt, &tr, &white, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+    }
+    // dragged icons follow the pointer, see-through, like Explorer's drag image
+    if let Some((dx, dy)) = st.drag {
+        for &i in &st.sel {
+            let (Some(c), Some(Some(px))) = (st.cells.get(i), st.icons.get(i)) else { continue };
+            let (cx, cy) = cell_xy(*c);
+            if let Some(b) = crate::flyout::icon_bitmap(&rt, px) {
+                rt.DrawBitmap(&b, Some(&rect(cx + dx + (CELL_W - ICON) / 2.0, cy + dy + 2.0, cx + dx + (CELL_W + ICON) / 2.0, cy + dy + 2.0 + ICON)), 0.6, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
+            }
+        }
+    }
+    // the selection rectangle: Windows' translucent accent box with a solid edge
+    if let Some((x0, y0, x1, y1)) = st.band {
+        let r = rect(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
+        rt.FillRectangle(&r, &rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.47, b: 0.84, a: 0.35 }, None)?);
+        rt.DrawRectangle(&rect(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5), &rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.47, b: 0.84, a: 1.0 }, None)?, 1.0, None);
     }
     rt.EndDraw(None, None)?;
     let _ = GdiFlush();
@@ -279,9 +388,14 @@ unsafe fn reload(hwnd: HWND) {
     }
     ST.with(|s| {
         let mut st = s.borrow_mut();
+        // keep the selection by path across a refresh (a rename or new file must not drop it)
+        let picked: Vec<String> = st.sel.iter().filter_map(|&i| st.items.get(i).map(|it| it.parse.clone())).collect();
+        let (rows, cols) = grid(&st);
+        let keys: Vec<String> = items.iter().map(|it| it.parse.clone()).collect();
+        st.cells = place(&keys, &load_positions(), rows, cols);
+        st.sel = keys.iter().enumerate().filter(|(_, k)| picked.contains(k)).map(|(i, _)| i).collect();
         st.items = items;
         st.icons = icons;
-        st.sel.clear();
     });
     present(hwnd);
 }
@@ -359,7 +473,7 @@ static RENAME_PROC: AtomicIsize = AtomicIsize::new(0);
 /// A text box over the icon's name. The desktop is a layered window, which cannot show child
 /// controls, so the box is its own small popup window placed over the label.
 unsafe fn rename_box(hwnd: HWND, k: usize) {
-    let Some((name, path, cx, cy, sc)) = ST.with(|s| { let st = s.borrow(); let sc = if st.scale > 0.0 { st.scale } else { 1.0 }; st.items.get(k).map(|it| { let (x, y) = cell(k, st.size.1 as f32 / sc); (it.name.clone(), it.parse.clone(), x, y, sc) }) }) else { return };
+    let Some((name, path, cx, cy, sc)) = ST.with(|s| { let st = s.borrow(); let sc = if st.scale > 0.0 { st.scale } else { 1.0 }; st.items.get(k).map(|it| { let (x, y) = st.cells.get(k).map(|c| cell_xy(*c)).unwrap_or_default(); (it.name.clone(), it.parse.clone(), x, y, sc) }) }) else { return };
     if path.starts_with("::") { return; } // This PC, Recycle Bin: not renamed here
     *RENAME_OF.lock().unwrap() = path;
     let (x, y, w, h) = (((cx - 6.0) * sc) as i32, ((cy + ICON + 4.0) * sc) as i32, ((CELL_W + 12.0) * sc) as i32, (22.0 * sc) as i32);
@@ -418,16 +532,35 @@ unsafe fn recycle(hwnd: HWND, items: &[Item]) {
     let _ = op.PerformOperations();
 }
 
+/// Icons dropped on a folder (moved; Ctrl copies) or on the Recycle Bin (deleted, undoable).
+unsafe fn drop_into(hwnd: HWND, dest: &Item, files: &[Item], copy: bool) {
+    if dest.parse.eq_ignore_ascii_case(RECYCLE) {
+        recycle(hwnd, files);
+        return;
+    }
+    let Ok(op) = CoCreateInstance::<_, IFileOperation>(&FileOperation, None, CLSCTX_ALL) else { return };
+    let _ = op.SetOwnerWindow(hwnd);
+    let _ = op.SetOperationFlags(FOF_ALLOWUNDO);
+    let Ok(to) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(dest.parse.as_str()), None) else { return };
+    for f in files.iter().filter(|f| !f.parse.starts_with("::")) {
+        if let Ok(si) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(f.parse.as_str()), None) {
+            let _ = if copy { op.CopyItem(&si, &to, None, None) } else { op.MoveItem(&si, &to, None, None) };
+        }
+    }
+    let _ = op.PerformOperations();
+}
+
 /// Refresh when anything changes on either desktop folder.
 fn watch(hwnd: HWND) {
     let h = hwnd.0 as isize;
     std::thread::spawn(move || unsafe {
         use windows::Win32::Storage::FileSystem::*;
         use windows::Win32::System::Threading::WaitForMultipleObjects;
-        let dirs: Vec<String> = [&FOLDERID_Desktop, &FOLDERID_PublicDesktop]
+        let test_dir = std::env::var("SHELLBITS_DESK_DIR").ok();
+        let dirs: Vec<String> = if let Some(d) = test_dir { vec![d] } else { [&FOLDERID_Desktop, &FOLDERID_PublicDesktop]
             .iter()
             .filter_map(|id| SHGetKnownFolderPath(*id, KF_FLAG_DEFAULT, None).ok().map(|p| { let s = p.to_string().unwrap_or_default(); CoTaskMemFree(Some(p.0 as *const c_void)); s }))
-            .collect();
+            .collect() };
         let flags = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_ATTRIBUTES;
         let handles: Vec<HANDLE> = dirs.iter().filter_map(|d| FindFirstChangeNotificationW(&HSTRING::from(d.as_str()), false, flags).ok()).collect();
         if handles.is_empty() {
@@ -450,7 +583,9 @@ fn watch(hwnd: HWND) {
 
 pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let xy = |lp: LPARAM| ((lp.0 & 0xFFFF) as i16 as f32, ((lp.0 >> 16) & 0xFFFF) as i16 as f32);
-    let at = |lp: LPARAM| ST.with(|s| { let st = s.borrow(); let (x, y) = xy(lp); let sc = if st.scale > 0.0 { st.scale } else { 1.0 }; hit(st.items.len(), st.size.1 as f32 / sc, x / sc, y / sc) });
+    // the point in 100% units
+    let dip = |lp: LPARAM| ST.with(|s| { let st = s.borrow(); let (x, y) = xy(lp); let sc = if st.scale > 0.0 { st.scale } else { 1.0 }; (x / sc, y / sc) });
+    let at = |lp: LPARAM| { let (x, y) = dip(lp); ST.with(|s| hit_cells(&s.borrow().cells, x, y)) };
     match msg {
         WM_DESK_REFRESH => reload(hwnd),
         WM_TIMER if wp.0 == T_ICON_RETRY => {
@@ -459,6 +594,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_LBUTTONDOWN => {
             let i = at(lp);
+            let (x, y) = dip(lp);
             let ctrl = (wp.0 & 0x8) != 0; // MK_CONTROL
             ST.with(|s| {
                 let mut st = s.borrow_mut();
@@ -466,11 +602,48 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     (Some(i), true) => {
                         if let Some(p) = st.sel.iter().position(|&x| x == i) { st.sel.remove(p); } else { st.sel.push(i); }
                     }
-                    (Some(i), false) => st.sel = vec![i],
-                    (None, _) => st.sel.clear(),
+                    // pressing on an icon that is already selected keeps the selection, so all of them drag
+                    (Some(i), false) => if !st.sel.contains(&i) { st.sel = vec![i] },
+                    (None, true) => {}
+                    (None, false) => st.sel.clear(),
                 }
+                st.press = Some((x, y, i));
             });
             let _ = SetFocus(Some(hwnd));
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
+            present(hwnd);
+        }
+        WM_LBUTTONUP => {
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+            let (x, y) = dip(lp);
+            let target = at(lp);
+            let ctrl = (wp.0 & 0x8) != 0;
+            // what the drag ended on: another icon (a folder or the Recycle Bin takes the files), or a place
+            let drop = ST.with(|s| {
+                let mut st = s.borrow_mut();
+                let press = st.press.take();
+                st.band = None;
+                let Some((px, py, Some(pi))) = press else { return None };
+                if st.drag.take().is_none() {
+                    // a plain click on a selected icon: just that one
+                    if !ctrl && st.sel.len() > 1 { st.sel = vec![pi]; }
+                    return None;
+                }
+                let into = target.filter(|t| !st.sel.contains(t)).and_then(|t| st.items.get(t).cloned());
+                if let Some(dest) = into.filter(|d| d.parse.eq_ignore_ascii_case(RECYCLE) || std::path::Path::new(&d.parse).is_dir()) {
+                    let files: Vec<Item> = st.sel.iter().filter_map(|&k| st.items.get(k).cloned()).collect();
+                    return Some((dest, files, ctrl));
+                }
+                let (rows, cols) = grid(&st);
+                let (dc, dr) = (((x - px) / CELL_W).round() as i64, ((y - py) / CELL_H).round() as i64);
+                let sel = st.sel.clone();
+                st.cells = moved(&st.cells, &sel, dc, dr, rows, cols);
+                save_positions(&st.items, &st.cells);
+                None
+            });
+            if let Some((dest, files, copy)) = drop {
+                drop_into(hwnd, &dest, &files, copy);
+            }
             present(hwnd);
         }
         WM_LBUTTONDBLCLK => {
@@ -500,6 +673,33 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let items = ST.with(|s| { let st = s.borrow(); st.sel.iter().filter_map(|&k| st.items.get(k).cloned()).collect::<Vec<_>>() });
             match wp.0 as u16 {
                 0x2E => recycle(hwnd, &items), // Delete
+                0x41 if windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) < 0 => { // Ctrl+A
+                    ST.with(|s| { let mut st = s.borrow_mut(); st.sel = (0..st.items.len()).collect(); });
+                    present(hwnd);
+                }
+                0x25..=0x28 => { // arrows: the next icon on the grid in that direction
+                    ST.with(|s| {
+                        let mut st = s.borrow_mut();
+                        let cur = st.sel.last().copied();
+                        let next = match cur {
+                            None => (!st.cells.is_empty()).then_some(0),
+                            Some(c) => {
+                                let at = st.cells[c];
+                                let (dc, dr): (i64, i64) = match wp.0 { 0x25 => (-1, 0), 0x26 => (0, -1), 0x27 => (1, 0), _ => (0, 1) };
+                                // nearest icon in that direction: same row/column first, then closest
+                                st.cells.iter().enumerate().filter(|(i, k)| *i != c && {
+                                    let (ex, ey) = (k.0 as i64 - at.0 as i64, k.1 as i64 - at.1 as i64);
+                                    if dc != 0 { ex.signum() == dc } else { ey.signum() == dr }
+                                }).min_by_key(|(_, k)| {
+                                    let (ex, ey) = ((k.0 as i64 - at.0 as i64).abs(), (k.1 as i64 - at.1 as i64).abs());
+                                    if dc != 0 { (ey, ex) } else { (ex, ey) }
+                                }).map(|(i, _)| i).or(Some(c))
+                            }
+                        };
+                        if let Some(n) = next { st.sel = vec![n]; }
+                    });
+                    present(hwnd);
+                }
                 0x0D => items.iter().for_each(|i| open(i)), // Enter
                 0x74 => reload(hwnd), // F5
                 0x71 => { // F2: rename the selected icon in place
@@ -508,6 +708,29 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 }
                 _ => return DefWindowProcW(hwnd, msg, wp, lp),
             }
+        }
+        WM_MOUSEMOVE if wp.0 & 0x1 != 0 => {
+            // the button is down: dragging icons, or drawing the selection rectangle
+            let (x, y) = dip(lp);
+            let changed = ST.with(|s| {
+                let mut st = s.borrow_mut();
+                let Some((px, py, on)) = st.press else { return false };
+                let far = (x - px).abs() > 4.0 || (y - py).abs() > 4.0;
+                match on {
+                    Some(_) if far || st.drag.is_some() => { st.drag = Some((x - px, y - py)); true }
+                    None if far || st.band.is_some() => {
+                        st.band = Some((px, py, x, y));
+                        let (l, r, t, b) = (px.min(x), px.max(x), py.min(y), py.max(y));
+                        st.sel = st.cells.iter().enumerate().filter(|(_, c)| {
+                            let (cx, cy) = cell_xy(**c);
+                            cx + CELL_W > l && cx < r && cy + CELL_H > t && cy < b
+                        }).map(|(i, _)| i).collect();
+                        true
+                    }
+                    _ => false,
+                }
+            });
+            if changed { present(hwnd); }
         }
         WM_MOUSEMOVE => {
             let i = at(lp);
@@ -558,7 +781,12 @@ pub unsafe fn snapshot(path: &str) -> windows::core::Result<()> {
     let items = enumerate();
     let icons = load_icons(&items);
     let (w, h) = (1920, 1032);
-    let st = State { scale: crate::flyout::primary_scale(), sel: if items.len() > 1 { vec![1] } else { vec![] }, hover: (items.len() > 2).then_some(2), items, icons, size: (w, h) };
+    let mut st = State { scale: crate::flyout::primary_scale(), sel: if items.len() > 1 { vec![1] } else { vec![] }, hover: (items.len() > 2).then_some(2), items, icons, size: (w, h), ..Default::default() };
+    let (rows, cols) = grid(&st);
+    st.cells = place(&st.items.iter().map(|i| i.parse.clone()).collect::<Vec<_>>(), &load_positions(), rows, cols);
+    if std::env::var_os("SHELLBITS_DESK_BAND").is_some() {
+        st.band = Some((40.0, 40.0, 300.0, 260.0)); // renders only: show the selection rectangle
+    }
     let (dib, bits) = render(&st, w, h, true)?;
     let px = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize);
     let mut out = Vec::with_capacity(54 + px.len());
@@ -589,8 +817,31 @@ mod tests {
         assert_eq!(cell(0, 1032.0), (MARGIN, MARGIN));
         assert_eq!(cell(1, 1032.0), (MARGIN, MARGIN + CELL_H));
         assert_eq!(cell(11, 1032.0), (MARGIN + CELL_W, MARGIN));
-        assert_eq!(hit(12, 1032.0, MARGIN + CELL_W + 5.0, MARGIN + 5.0), Some(11));
-        assert_eq!(hit(5, 1032.0, 1000.0, 5.0), None);
+        let cells: Vec<(usize, usize)> = (0..12).map(|i| (i / 11, i % 11)).collect();
+        assert_eq!(hit_cells(&cells, MARGIN + CELL_W + 5.0, MARGIN + 5.0), Some(11));
+        assert_eq!(hit_cells(&cells[..5], 1000.0, 5.0), None);
+    }
+    #[test]
+    fn placed_icons_keep_their_cells() {
+        let keys: Vec<String> = ["a", "b", "c"].iter().map(|s| s.to_string()).collect();
+        let mut saved = std::collections::HashMap::new();
+        saved.insert("b".to_string(), (3, 2));
+        saved.insert("c".to_string(), (0, 0)); // c owns the first cell, so a goes next
+        assert_eq!(place(&keys, &saved, 5, 10), vec![(0, 1), (3, 2), (0, 0)]);
+        // a saved cell off this screen is ignored
+        saved.insert("b".to_string(), (40, 2));
+        assert_eq!(place(&keys, &saved, 5, 10)[1], (0, 2));
+    }
+    #[test]
+    fn dragged_icons_skip_taken_cells() {
+        let cells = vec![(0, 0), (0, 1), (0, 2)];
+        // move the first one down by two: (0,2) is taken, so it takes the next free cell (0,3)
+        assert_eq!(moved(&cells, &[0], 0, 2, 5, 10), vec![(0, 3), (0, 1), (0, 2)]);
+        // to another column
+        assert_eq!(moved(&cells, &[1], 2, 0, 5, 10)[1], (2, 1));
+        // clamped at the grid edge
+        assert_eq!(moved(&cells, &[2], 50, 0, 5, 10)[2], (9, 2));
+        assert_eq!(cell_at(MARGIN + CELL_W * 2.5, MARGIN + 5.0, 5, 10), (2, 0));
     }
     #[test]
     fn shell_items_first_then_names() {

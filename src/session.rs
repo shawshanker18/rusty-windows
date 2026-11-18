@@ -13,6 +13,23 @@ use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
+/// The desktop this copy runs on, as a name suffix: "" on the normal desktop, ".shellbits-dev" on the
+/// isolated development desktop (dev-desktop.ps1). Named mutexes are shared by the whole sign-in, so the
+/// one-copy guards carry it: a dev copy never stops (or is stopped by) the user's own.
+pub fn desk_suffix() -> String {
+    use windows::Win32::System::StationsAndDesktops::{GetThreadDesktop, GetUserObjectInformationW, UOI_NAME};
+    unsafe {
+        let Ok(d) = GetThreadDesktop(windows::Win32::System::Threading::GetCurrentThreadId()) else { return String::new() };
+        let mut buf = [0u16; 128];
+        let mut n = 0u32;
+        if GetUserObjectInformationW(windows::Win32::Foundation::HANDLE(d.0), UOI_NAME, Some(buf.as_mut_ptr() as *mut _), 256, Some(&mut n)).is_err() {
+            return String::new();
+        }
+        let name = String::from_utf16_lossy(&buf[..buf.iter().position(|c| *c == 0).unwrap_or(0)]);
+        if name.eq_ignore_ascii_case("Default") { String::new() } else { format!(".{name}") }
+    }
+}
+
 pub static SHELL: AtomicBool = AtomicBool::new(false);
 const WINLOGON: PCWSTR = w!("Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon");
 
@@ -167,7 +184,7 @@ pub fn startup_entries() -> Vec<String> {
 pub fn run_startup() {
     use windows::Win32::System::Threading::CreateMutexW;
     unsafe {
-        let _ = CreateMutexW(None, true, w!("shellbits.startup.ran"));
+        let _ = CreateMutexW(None, true, &windows::core::HSTRING::from(format!("shellbits.startup.ran{}", desk_suffix())));
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return;
         }

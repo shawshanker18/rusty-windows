@@ -260,6 +260,12 @@ fn main() -> windows::core::Result<()> {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             return notepad::snapshot(args.get(2).map(String::as_str).unwrap_or("notepad.bmp"), args.get(3).map(String::as_str).unwrap_or(""));
         }
+        if args.get(1).map(String::as_str) == Some("--ask") {
+            // test entry: show the dark dialog, write the button index (or "none") to %TEMP%/shellbits-ask.txt
+            let r = dialog::ask(None, args.get(2).map(String::as_str).unwrap_or("Test"), args.get(3).map(String::as_str).unwrap_or(""), &["Uninstall", "Cancel"], 1);
+            let _ = std::fs::write(std::env::temp_dir().join("shellbits-ask.txt"), r.map(|i| i.to_string()).unwrap_or_else(|| "none".into()));
+            return Ok(());
+        }
         if args.get(1).map(String::as_str) == Some("--snapshot-dialog") {
             return dialog::snapshot(args.get(2).map(String::as_str).unwrap_or("dialog.bmp"), args.get(3).map(String::as_str).unwrap_or(""));
         }
@@ -400,7 +406,7 @@ fn main() -> windows::core::Result<()> {
             return launcher::snapshot(args.get(2).map(String::as_str).unwrap_or("start.bmp"), &mode, &q, scroll);
         }
         // one copy only: a second launch just exits (or asks the running one to open Claude Code)
-        let single = windows::Win32::System::Threading::CreateMutexW(None, true, w!("shellbits.single"));
+        let single = windows::Win32::System::Threading::CreateMutexW(None, true, &windows::core::HSTRING::from(format!("shellbits.single{}", session::desk_suffix())));
         if GetLastError() == ERROR_ALREADY_EXISTS && session::SHELL.load(Relaxed) {
             // the shell always wins: ask the normal copy (started by the logon task) to quit, take over
             if let Ok(f) = FindWindowW(w!("shellbits_flyout"), None) {
