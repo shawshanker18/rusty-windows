@@ -128,6 +128,7 @@ struct State {
     canvas: Canvas,
     undo: Vec<Canvas>,
     redo: Vec<Canvas>,
+    lifted: Option<(Vec<u32>, i32, i32, (i32, i32))>, // moving a selection: its pixels, w, h, its corner minus the grab point
     sel: Option<(i32, i32, i32, i32)>, // Select tool: the chosen area, x0 y0 x1 y1 (x1 y1 not included)
     before: Option<Canvas>, // the picture when a shape drag started (shapes are redrawn while dragging)
     tool: Tool,
@@ -145,7 +146,7 @@ struct State {
 
 impl Default for State {
     fn default() -> Self {
-        State { canvas: Canvas::new(1152, 648), undo: Vec::new(), redo: Vec::new(), sel: None, before: None, tool: Tool::Brush, color: 0x000000, size: 3, last: None, start: None, file: None, dirty: false, hits: Vec::new(), hover: None, rt: None, dw: None }
+        State { canvas: Canvas::new(1152, 648), undo: Vec::new(), redo: Vec::new(), lifted: None, sel: None, before: None, tool: Tool::Brush, color: 0x000000, size: 3, last: None, start: None, file: None, dirty: false, hits: Vec::new(), hover: None, rt: None, dw: None }
     }
 }
 
@@ -399,7 +400,18 @@ pub fn blend(under: u32, top: u32, a: u32) -> u32 {
 fn stroke(s: &mut State, p: (i32, i32), first: bool) {
     let r = (s.size as i32 / 2).max(0);
     if s.tool == Tool::Select {
-        if let Some(a) = s.start { s.sel = sel_rect(a, p, s.canvas.w, s.canvas.h); }
+        if let (Some((px, w, h, off)), Some(b)) = (s.lifted.clone(), s.before.clone()) {
+            s.canvas = b;
+            let (ox, oy) = (p.0 + off.0, p.1 + off.1);
+            let (cw, ch) = (s.canvas.w, s.canvas.h);
+            for y in 0..h { for x in 0..w {
+                let (cx, cy) = (ox + x, oy + y);
+                if cx >= 0 && cy >= 0 && cx < cw && cy < ch { s.canvas.px[(cy * cw + cx) as usize] = px[(y * w + x) as usize]; }
+            } }
+            s.sel = Some((ox.max(0), oy.max(0), (ox + w).min(cw), (oy + h).min(ch)));
+        } else if let Some(a) = s.start {
+            s.sel = sel_rect(a, p, s.canvas.w, s.canvas.h);
+        }
         return;
     }
     match s.tool {
@@ -572,7 +584,26 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             let p = to_canvas(x, y);
             if ST.with(|s| s.borrow().tool == Tool::Select) {
-                ST.with(|s| { let mut s = s.borrow_mut(); s.start = Some(p); s.sel = None; });
+                ST.with(|s| {
+                    let mut s = s.borrow_mut();
+                    match s.sel.filter(|r| p.0 >= r.0 && p.0 < r.2 && p.1 >= r.1 && p.1 < r.3) {
+                        // pressed inside the selection: lift it (white left behind), it follows the pointer
+                        Some((x0, y0, x1, y1)) => {
+                            let snap = s.canvas.clone();
+                            s.undo.push(snap);
+                            if s.undo.len() > 40 { s.undo.remove(0); }
+                            s.redo.clear();
+                            let cw = s.canvas.w;
+                            let mut px = Vec::with_capacity(((x1 - x0) * (y1 - y0)) as usize);
+                            for y in y0..y1 { for x in x0..x1 { let i = (y * cw + x) as usize; px.push(s.canvas.px[i]); s.canvas.px[i] = 0xFFFFFF; } }
+                            s.lifted = Some((px, x1 - x0, y1 - y0, (x0 - p.0, y0 - p.1)));
+                            s.before = Some(s.canvas.clone());
+                            s.start = Some(p);
+                            s.dirty = true;
+                        }
+                        None => { s.start = Some(p); s.sel = None; }
+                    }
+                });
                 SetCapture(hwnd);
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 return LRESULT(0);
@@ -628,7 +659,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            ST.with(|st| { let mut st = st.borrow_mut(); st.start = None; st.before = None; st.last = None; });
+            ST.with(|st| { let mut st = st.borrow_mut(); st.start = None; st.before = None; st.last = None; st.lifted = None; });
             let _ = ReleaseCapture();
             LRESULT(0)
         }
