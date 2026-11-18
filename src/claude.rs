@@ -3441,8 +3441,11 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             let redo = live.as_ref().map_or(0, |l| to_reconnect(l));
             rt.FillRectangle(&rect(x + 16.0, py, cw - 16.0, py + 1.0), &b(C_LINE)?);
             txt("Connectors", &g.small, rect(x + 17.0, py + 12.0, cw - 16.0, py + 34.0), &white);
+            // the app's heading: "Connectors >", and how many need signing in again at the right
+            let hw = measure(g, "Connectors");
+            lucide(rt, "chevron-right", rect(x + 21.0 + hw, py + 13.0, x + 35.0 + hw, py + 33.0), 12.0, &white);
             if redo > 0 {
-                let t = format!("{redo} to reconnect \u{203A}");
+                let t = format!("{redo} to reconnect");
                 txt(&t, &g.small, rect(cw - 16.0 - measure(g, &t) - 2.0, py + 12.0, cw - 8.0, py + 34.0), &soft);
             }
             py += 40.0;
@@ -3478,7 +3481,8 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                 }
                 let name = f.rsplit(['\\', '/']).next().unwrap_or(f);
                 let code = ["rs", "py", "js", "ts", "tsx", "jsx", "c", "cpp", "h", "go", "java", "cs", "html", "css", "json", "toml"].contains(&name.rsplit('.').next().unwrap_or(""));
-                lucide(rt, if code { "code-xml" } else { "file" }, icon(r), 18.0, &soft);
+                let md = matches!(name.rsplit('.').next().unwrap_or(""), "md" | "markdown" | "txt");
+                lucide(rt, if code { "code-xml" } else if md { "file-pen" } else { "file" }, icon(r), 18.0, &soft);
                 txt(name, &g.side, label(r), &white);
                 hits.push((r, Act::Output(k)));
                 py += 32.0;
