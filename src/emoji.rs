@@ -292,6 +292,14 @@ unsafe fn paint(hwnd: HWND) {
             f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
             Ok(f)
         })() else { return };
+        // kaomoji are plain text: Segoe UI draws their marks (¯ ツ ╯) as text, not as emoji
+        let Ok(kao_font) = (|| -> windows::core::Result<IDWriteTextFormat> {
+            let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let f = dw.CreateTextFormat(w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 16.0, w!("ja-jp"))?;
+            f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            Ok(f)
+        })() else { return };
         let ok = (|| -> windows::core::Result<()> {
             rt.BindDC(mem, &rc)?;
             rt.SetDpi(dpi, dpi);
@@ -337,7 +345,7 @@ unsafe fn paint(hwnd: HWND) {
                     b.SetColor(&rgb(0xFFFFFF));
                 }
                 // ENABLE_COLOR_FONT: draw the font's colour layers, not its black-and-white outline
-                rt.DrawText(&typed(st.shown[i]), if st.shown[i] >= KAO { &small_glyphs } else { &glyphs }, &c, &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, DWRITE_MEASURING_MODE_NATURAL);
+                rt.DrawText(&typed(st.shown[i]), if st.shown[i] >= KAO { &kao_font } else { &glyphs }, &c, &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, DWRITE_MEASURING_MODE_NATURAL);
             }
             rt.EndDraw(None, None)
         })();
