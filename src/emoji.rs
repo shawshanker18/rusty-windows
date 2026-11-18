@@ -45,6 +45,7 @@ struct State {
     top: usize,    // first row shown
     sel: usize,
     hover: Option<usize>,
+    kao: bool,           // Tab again: the Kaomoji page
     symbols: bool,       // Tab: the Symbols page (punctuation, currency, arrows, maths, shapes) instead of emoji
     saved: Vec<u32>,     // the emoji list while Symbols is shown
     query: String, // typed while the panel is open: only emoji whose name holds it are shown
@@ -159,7 +160,24 @@ pub fn takes_tone(cp: u32) -> bool {
     f.is_some_and(|f| unsafe { f(cp as i32, 60) != 0 }) // 60 = UCHAR_EMOJI_MODIFIER_BASE
 }
 
+/// Kaomoji, like Windows' ;-) page. In the grid each takes four cells: its code (KAO + index) and three blanks.
+const KAOMOJI: [&str; 40] = [
+    "(\u{30C4})", "\u{AF}\\_(\u{30C4})_/\u{AF}", "(\u{2565}\u{FE4F}\u{2565})", "(\u{2022}\u{203F}\u{2022})", "(\u{FF89}\u{25D5}\u{30EE}\u{25D5})\u{FF89}*:\u{FF65}\u{FF9F}\u{2727}", "(\u{256F}\u{B0}\u{25A1}\u{B0})\u{256F}\u{FE35} \u{253B}\u{2501}\u{253B}", "\u{252C}\u{2500}\u{252C}\u{30CE}( \u{BA} _ \u{BA}\u{30CE})", "(\u{3065}\u{FF61}\u{25D5}\u{203F}\u{203F}\u{25D5}\u{FF61})\u{3065}",
+    "\u{0CA0}_\u{0CA0}", "(\u{2310}\u{25A0}_\u{25A0})", "\u{30FD}(\u{2022}\u{2027}\u{2022})\u{FF89}", "(\u{FF61}\u{25D5}\u{203F}\u{25D5}\u{FF61})", "( \u{361}\u{B0} \u{35C}\u{296} \u{361}\u{B0})", "(\u{2267}\u{25E1}\u{2266})", "(\u{30FB}\u{3C9}\u{30FB})", "(\u{FF3E}\u{25BD}\u{FF3E})",
+    "(\u{2299}_\u{2299})", "(>_<)", "(^_^)", "(T_T)", "(o_O)", "(^o^)/", "(*^\u{FF3E}^*)", "(\u{2032}\u{FF65}\u{3C9}\u{FF65}`)",
+    "(\u{3063}\u{25D4}\u{25E1}\u{25D4})\u{3063}", "(\u{FF89}\u{B4}\u{30EE}`)\u{FF89}", "\u{FF3C}(^o^)\u{FF0F}", "(\u{2229}\u{FF40}-\u{B4})\u{2283}\u{2501}\u{2606}\u{FF9F}.*\u{FF65}\u{FF61}\u{FF9F}", "(\u{30FC}_\u{30FC}\u{309E})", "(\u{FF61}\u{2022}\u{301C}\u{2022}\u{FF61})", "(\u{2565}_\u{2565})", "(\u{FFE3}\u{30FC}\u{FFE3})",
+    "(\u{FF40}\u{30FB}\u{3C9}\u{30FB}\u{B4})", "(\u{3007}_\u{3007})", "(\u{FF3E}\u{30FC}\u{FF3E})", "(*\u{FF3E}\u{25BD}\u{FF3E}*)", "\u{2665}\u{203F}\u{2665}", "(\u{FF61}\u{2665}\u{203F}\u{2665}\u{FF61})", "(\u{FFE3}\u{25BD}\u{FFE3})", "(\u{30CE}\u{FF9F}\u{2200}\u{FF9F})\u{30CE}",
+];
+const KAO: u32 = 0x11_0000;
+const KAO_W: usize = 4;
+pub fn kaomoji_grid() -> Vec<u32> {
+    (0..KAOMOJI.len() as u32).flat_map(|i| std::iter::once(KAO + i).chain(std::iter::repeat_n(0, KAO_W - 1))).collect()
+}
+
 pub fn typed(cp: u32) -> Vec<u16> {
+    if cp >= KAO {
+        return KAOMOJI.get((cp - KAO) as usize).map(|k| k.encode_utf16().collect()).unwrap_or_default();
+    }
     let mut s: String = char::from_u32(cp).map(String::from).unwrap_or_default();
     let tone = TONE.load(std::sync::atomic::Ordering::Relaxed);
     if tone > 0 && takes_tone(cp) {
@@ -208,6 +226,7 @@ fn cell_at(st: &State, x: f32, y: f32) -> Option<usize> {
         return None;
     }
     let i = (st.top + ((y - HEAD) / CELL) as usize) * COLS + ((x - PAD) / CELL) as usize;
+    let i = if st.kao { i - i % KAO_W } else { i };
     (i < st.shown.len() && st.shown[i] != 0).then_some(i)
 }
 
@@ -279,11 +298,11 @@ unsafe fn paint(hwnd: HWND) {
             rt.BeginDraw();
             rt.Clear(Some(&crate::flyout::base(rgb(0x2C2C2C))));
             let b = rt.CreateSolidColorBrush(&rgb(0xFFFFFF), None)?;
-            let page = if st.symbols { "Symbols" } else { "Emoji" };
-            let head = if st.query.is_empty() { format!("{page}   \u{2022} Tab for {}", if st.symbols { "emoji" } else { "symbols" }) } else { format!("{page} \u{2022} {}", st.query.to_lowercase()) };
+            let page = if st.kao { "Kaomoji" } else if st.symbols { "Symbols" } else { "Emoji" };
+            let head = if st.query.is_empty() { format!("{page}   \u{2022} Tab for {}", if st.kao { "emoji" } else if st.symbols { "kaomoji" } else { "symbols" }) } else { format!("{page} \u{2022} {}", st.query.to_lowercase()) };
             rt.DrawText(&utf16(&head), &title, &rect(PAD + 4.0, 0.0, W, TITLE), &b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
             // one button per block, showing its first emoji; the block you are looking at is underlined
-            let starts = if st.symbols { [None; 6] } else { block_rows(&st.shown) };
+            let starts = if st.symbols || st.kao { [None; 6] } else { block_rows(&st.shown) };
             let current = starts.iter().enumerate().filter(|(_, r)| r.is_some_and(|r| r <= st.top)).map(|(k, _)| k).last();
             // the skin-tone button: a waving hand in the chosen tone
             {
@@ -310,14 +329,15 @@ unsafe fn paint(hwnd: HWND) {
                     continue;
                 }
                 let (col, row) = ((i % COLS) as f32, (i / COLS - st.top) as f32);
-                let c = rect(PAD + col * CELL, HEAD + row * CELL, PAD + (col + 1.0) * CELL, HEAD + (row + 1.0) * CELL);
+                let span = if st.shown[i] >= KAO { KAO_W as f32 } else { 1.0 };
+                let c = rect(PAD + col * CELL, HEAD + row * CELL, PAD + (col + span) * CELL, HEAD + (row + 1.0) * CELL);
                 if st.hover == Some(i) || st.sel == i {
                     b.SetColor(&rgb(if st.hover == Some(i) { 0x454545 } else { 0x3A3A3A }));
                     rt.FillRoundedRectangle(&rrect(rect(c.left + 2.0, c.top + 2.0, c.right - 2.0, c.bottom - 2.0), 6.0), &b);
                     b.SetColor(&rgb(0xFFFFFF));
                 }
                 // ENABLE_COLOR_FONT: draw the font's colour layers, not its black-and-white outline
-                rt.DrawText(&typed(st.shown[i]), &glyphs, &c, &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, DWRITE_MEASURING_MODE_NATURAL);
+                rt.DrawText(&typed(st.shown[i]), if st.shown[i] >= KAO { &small_glyphs } else { &glyphs }, &c, &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, DWRITE_MEASURING_MODE_NATURAL);
             }
             rt.EndDraw(None, None)
         })();
@@ -345,8 +365,8 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 st.hover = None;
                 st.hover_cat = None;
                 st.query.clear();
-                if st.symbols {
-                    st.symbols = false;
+                if st.symbols || st.kao {
+                    (st.symbols, st.kao) = (false, false);
                     st.all = std::mem::take(&mut st.saved);
                 }
                 st.shown = grid(&load_recent(), &st.all);
@@ -369,19 +389,27 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 let mut st = st.borrow_mut();
                 let k = wp.0 as u32;
                 if k == 0x09 {
-                    st.symbols = !st.symbols;
+                    // Tab: Emoji -> Symbols -> Kaomoji -> Emoji
                     st.query.clear();
-                    if st.symbols {
+                    if st.kao {
+                        st.kao = false;
+                        st.all = std::mem::take(&mut st.saved);
+                        st.shown = grid(&load_recent(), &st.all);
+                    } else if st.symbols {
+                        (st.symbols, st.kao) = (false, true);
+                        st.shown = kaomoji_grid();
+                    } else {
+                        st.symbols = true;
                         st.saved = std::mem::take(&mut st.all);
                         st.all = symbols();
                         st.shown = st.all.clone();
-                    } else {
-                        st.all = std::mem::take(&mut st.saved);
-                        st.shown = grid(&load_recent(), &st.all);
                     }
                     st.top = 0;
                     st.sel = st.shown.iter().position(|c| *c != 0).unwrap_or(0);
                     return None;
+                }
+                if st.kao && k != 0x08 && k != 0x09 && (k == 0x20 || (0x30..=0x39).contains(&k) || (0x41..=0x5A).contains(&k)) {
+                    return None; // kaomoji have no names to search
                 }
                 if k == 0x08 || k == 0x20 || (0x30..=0x39).contains(&k) || (0x41..=0x5A).contains(&k) {
                     if k == 0x08 { st.query.pop(); } else { st.query.push(k as u8 as char); }
@@ -418,7 +446,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 hide(hwnd);
             } else if let Some(cp) = pick {
                 send(cp);
-                save_recent(&used(&load_recent(), cp));
+                if cp < KAO { save_recent(&used(&load_recent(), cp)); }
             }
             redraw();
         }
@@ -473,7 +501,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             });
             if let Some(cp) = pick {
                 send(cp);
-                save_recent(&used(&load_recent(), cp));
+                if cp < KAO { save_recent(&used(&load_recent(), cp)); }
             }
             redraw();
         }
@@ -566,5 +594,15 @@ mod search_tests {
         assert_eq!(super::name(0x1F600), "GRINNING FACE");
         assert_eq!(super::search(&[0x1F600, 0x1F436], "dog"), vec![0x1F436]);
         assert_eq!(super::search(&[0x1F600, 0x1F436], "grin face"), vec![0x1F600]);
+    }
+}
+
+#[cfg(test)]
+mod kao_tests {
+    #[test]
+    fn kaomoji_cells() {
+        let g = super::kaomoji_grid();
+        assert_eq!(g.len(), 40 * 4);
+        assert_eq!(String::from_utf16_lossy(&super::typed(g[4])), "\u{AF}\\_(\u{30C4})_/\u{AF}");
     }
 }
