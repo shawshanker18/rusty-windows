@@ -773,6 +773,78 @@ pub fn outputs(log: &[Entry]) -> Vec<String> {
     seen
 }
 
+/// Lines one edit adds and removes: lines of the new text not in the old, and the other way round
+/// (a line that only moved is neither) - close to what a diff counts.
+pub fn line_delta(old: &str, new: &str) -> (usize, usize) {
+    let mut left: std::collections::HashMap<&str, isize> = std::collections::HashMap::new();
+    for l in old.lines() {
+        *left.entry(l).or_default() += 1;
+    }
+    let mut added = 0;
+    for l in new.lines() {
+        match left.get_mut(l) {
+            Some(n) if *n > 0 => *n -= 1,
+            _ => added += 1,
+        }
+    }
+    (added, left.values().filter(|n| **n > 0).map(|n| *n as usize).sum())
+}
+
+/// The app's "Changes" line for a session: every Edit, MultiEdit and Write the session made, as lines
+/// added and removed (a Write counts its whole text as added). From the session file's tool calls.
+pub fn session_changes(text: &str) -> (usize, usize) {
+    let (mut add, mut del) = (0, 0);
+    for line in text.lines().filter(|l| l.contains("\"tool_use\"") && (l.contains("\"Edit\"") || l.contains("\"Write\"") || l.contains("\"MultiEdit\""))) {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        for c in v["message"]["content"].as_array().into_iter().flatten().filter(|c| c["type"] == "tool_use") {
+            let inp = &c["input"];
+            let s = |k: &str| inp[k].as_str().unwrap_or("").to_string();
+            let edits: Vec<(String, String)> = match c["name"].as_str().unwrap_or("") {
+                "Edit" => vec![(s("old_string"), s("new_string"))],
+                "Write" => vec![(String::new(), s("content"))],
+                "MultiEdit" => inp["edits"].as_array().into_iter().flatten().map(|e| (e["old_string"].as_str().unwrap_or("").to_string(), e["new_string"].as_str().unwrap_or("").to_string())).collect(),
+                _ => vec![],
+            };
+            for (o, n) in edits {
+                let (a, d) = line_delta(&o, &n);
+                add += a;
+                del += d;
+            }
+        }
+    }
+    (add, del)
+}
+
+/// Session id -> (file size when counted, added, removed): counted again only when the file grows.
+static CHANGES: Mutex<Option<(String, u64, usize, usize)>> = Mutex::new(None);
+
+fn changes_for(id: &str) -> Option<(usize, usize)> {
+    let path = session_file(id)?;
+    let size = std::fs::metadata(&path).ok()?.len();
+    let mut c = CHANGES.lock().unwrap();
+    if let Some((cid, csize, a, d)) = c.as_ref() {
+        if cid == id && *csize == size {
+            return Some((*a, *d));
+        }
+    }
+    let (a, d) = session_changes(&std::fs::read_to_string(&path).ok()?);
+    *c = Some((id.to_string(), size, a, d));
+    Some((a, d))
+}
+
+/// "14237" -> "14,237", as the app writes the counts.
+pub fn thousands(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// A model id as the app shows it: "claude-opus-5-5" -> "Opus 5.5", "claude-sonnet-4-5-20250929" ->
 /// "Sonnet 4.5", a "[1m]" suffix -> " (1M)". None for ids that are not a Claude model.
 pub fn model_name(id: &str) -> Option<String> {
@@ -1812,6 +1884,7 @@ enum Act {
     PaneUp,        // Files pane: the parent folder
     PaneRow(usize), // Files pane: an entry (index into Ui::pane_files)
     MoreOutputs,   // "Show more" / "Show less" under the Outputs list
+    ChangesRow,    // the Changes line: opens the diff pane
     Web(u8),  // claude.ai pages the CLI doesn't cover
     Tool(u8), // top-right tools: terminal, diff, browser, folder, more
     Gear, // the settings button in the account row
@@ -2971,6 +3044,24 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             }
         }
         outputs_list = files;
+        // Changes: lines this session added and removed (the app's "+14,237 -693"); a click opens the diff pane
+        if let Some((a, d)) = set.session.as_ref().and_then(|id| changes_for(id)).filter(|c| c.0 + c.1 > 0) {
+            if py + 70.0 < ch {
+                rt.FillRectangle(&rect(x + 16.0, py, cw - 16.0, py + 1.0), &b(C_LINE)?);
+                txt("Changes", &g.small, rect(x + 17.0, py + 12.0, cw - 16.0, py + 34.0), &white);
+                py += 42.0;
+                let r = rect(x + 8.0, py, cw - 8.0, py + 28.0);
+                if hov(Act::ChangesRow) {
+                    rt.FillRoundedRectangle(&rrect(r, 5.0), &b(C_HOVER)?);
+                }
+                lucide(rt, "diff", icon(r), 18.0, &soft);
+                let plus = format!("+{}", thousands(a));
+                txt(&plus, &g.small, rect(x + 47.0, py, cw - 16.0, py + 28.0), &b(0x3FB950)?);
+                txt(&format!("\u{2212}{}", thousands(d)), &g.small, rect(x + 47.0 + measure(g, &plus) + 8.0, py, cw - 16.0, py + 28.0), &b(0xF85149)?);
+                hits.push((r, Act::ChangesRow));
+                py += 32.0;
+            }
+        }
         let tasks_top = py;
         let todos = TODOS.lock().unwrap().clone();
         if !todos.is_empty() {
@@ -4263,6 +4354,7 @@ unsafe fn click(hwnd: HWND, act: Act) {
                 windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &windows::core::HSTRING::from(f), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
             }
         }
+        Act::ChangesRow => UI.with(|u| u.borrow_mut().pane = Some(Pane::Diff)),
         Act::MoreOutputs => UI.with(|u| {
             let u = &mut *u.borrow_mut();
             u.more_outputs = !u.more_outputs;
@@ -4830,6 +4922,17 @@ pub unsafe fn snapshot(path: &str) -> windows::core::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn changes_count_lines_like_a_diff() {
+        assert_eq!(line_delta("a\nb\nc", "a\nB\nc\nd"), (2, 1));
+        assert_eq!(line_delta("", "x\ny"), (2, 0));
+        let log = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Write","input":{"file_path":"f","content":"1\n2\n3"}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Edit","input":{"file_path":"f","old_string":"2","new_string":"two\nzwei"}}]}}"#;
+        assert_eq!(session_changes(log), (5, 1));
+        assert_eq!(thousands(14237), "14,237");
+        assert_eq!(thousands(693), "693");
+    }
+
     #[test]
     fn status_line_counts_up() {
         assert_eq!(super::status_line(12_400), "Working… 12s");
