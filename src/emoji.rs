@@ -45,6 +45,7 @@ struct State {
     top: usize,    // first row shown
     sel: usize,
     hover: Option<usize>,
+    query: String, // typed while the panel is open: only emoji whose name holds it are shown
     gfx: Option<(ID2D1DCRenderTarget, IDWriteTextFormat, IDWriteTextFormat)>,
 }
 thread_local! {
@@ -109,6 +110,29 @@ fn block_rows(shown: &[u32]) -> [Option<usize>; 6] {
     // a first row with blank cells is the recently-used row, not part of any block
     let skip = if shown.iter().take(COLS).any(|c| *c == 0) { COLS } else { 0 };
     BLOCKS.map(|(b0, b1)| shown.iter().skip(skip).position(|c| (b0..=b1).contains(c)).map(|i| (i + skip) / COLS))
+}
+
+/// The Unicode name of a code point ("GRINNING FACE"), from the ICU that ships with Windows.
+pub fn name(cp: u32) -> String {
+    type CharName = unsafe extern "C" fn(i32, i32, *mut u8, i32, *mut i32) -> i32;
+    static F: std::sync::OnceLock<Option<CharName>> = std::sync::OnceLock::new();
+    let f = F.get_or_init(|| unsafe {
+        let m = windows::Win32::System::LibraryLoader::LoadLibraryW(w!("icu.dll")).ok()?;
+        windows::Win32::System::LibraryLoader::GetProcAddress(m, windows::core::s!("u_charName")).map(|p| std::mem::transmute::<_, CharName>(p))
+    });
+    let Some(f) = f else { return String::new() };
+    let mut buf = [0u8; 128];
+    let mut err = 0i32;
+    let n = unsafe { f(cp as i32, 0, buf.as_mut_ptr(), buf.len() as i32, &mut err) };
+    if err > 0 || n <= 0 { return String::new() }
+    String::from_utf8_lossy(&buf[..(n as usize).min(buf.len())]).into_owned()
+}
+
+/// Emoji whose name holds every word typed, ignoring case.
+pub fn search(all: &[u32], query: &str) -> Vec<u32> {
+    let q = query.to_uppercase();
+    let words: Vec<&str> = q.split_whitespace().collect();
+    all.iter().copied().filter(|c| { let n = name(*c); words.iter().all(|w| n.contains(w)) }).collect()
 }
 
 /// What gets typed for a code point, as UTF-16: older symbols need the "show as emoji" mark after them.
@@ -229,7 +253,8 @@ unsafe fn paint(hwnd: HWND) {
             rt.BeginDraw();
             rt.Clear(Some(&crate::flyout::base(rgb(0x2C2C2C))));
             let b = rt.CreateSolidColorBrush(&rgb(0xFFFFFF), None)?;
-            rt.DrawText(&utf16("Emoji"), &title, &rect(PAD + 4.0, 0.0, W, TITLE), &b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+            let head = if st.query.is_empty() { "Emoji".to_string() } else { format!("Emoji \u{2022} {}", st.query.to_lowercase()) };
+            rt.DrawText(&utf16(&head), &title, &rect(PAD + 4.0, 0.0, W, TITLE), &b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
             // one button per block, showing its first emoji; the block you are looking at is underlined
             let starts = block_rows(&st.shown);
             let current = starts.iter().enumerate().filter(|(_, r)| r.is_some_and(|r| r <= st.top)).map(|(k, _)| k).last();
@@ -287,6 +312,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 st.target = lp.0;
                 st.hover = None;
                 st.hover_cat = None;
+                st.query.clear();
                 st.shown = grid(&load_recent(), &st.all);
                 st.top = 0;
                 st.sel = st.shown.iter().position(|c| *c != 0).unwrap_or(0);
@@ -305,6 +331,14 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_EMOJI_KEY => {
             let pick = ST.with(|st| {
                 let mut st = st.borrow_mut();
+                let k = wp.0 as u32;
+                if k == 0x08 || k == 0x20 || (0x30..=0x39).contains(&k) || (0x41..=0x5A).contains(&k) {
+                    if k == 0x08 { st.query.pop(); } else { st.query.push(k as u8 as char); }
+                    st.shown = if st.query.trim().is_empty() { grid(&load_recent(), &st.all) } else { search(&st.all, &st.query) };
+                    st.top = 0;
+                    st.sel = st.shown.iter().position(|c| *c != 0).unwrap_or(0);
+                    return None;
+                }
                 let n = st.shown.len();
                 if n == 0 {
                     return None;
@@ -413,7 +447,9 @@ pub unsafe fn on_key(k: &KBDLLHOOKSTRUCT, up: bool) -> bool {
     if !OPEN.load(Relaxed) || k.dwExtraInfo == crate::launcher::MARK {
         return false;
     }
-    if !matches!(VIRTUAL_KEY(k.vkCode as u16), VK_ESCAPE | VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_RETURN) {
+    let mods = (GetAsyncKeyState(VK_CONTROL.0 as i32) | GetAsyncKeyState(VK_MENU.0 as i32) | GetAsyncKeyState(VK_LWIN.0 as i32)) < 0;
+    let typed = !mods && matches!(k.vkCode, 0x08 | 0x20 | 0x30..=0x39 | 0x41..=0x5A);
+    if !typed && !matches!(VIRTUAL_KEY(k.vkCode as u16), VK_ESCAPE | VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_RETURN) {
         return false;
     }
     if !up {
@@ -463,5 +499,15 @@ mod tests {
         assert_eq!(cat_at(PAD + 1.0, HEAD + 1.0), None);
         assert_eq!(cell_at(&st, PAD + CELL * 7.0 + 1.0, HEAD + CELL + 1.0), Some(31));
         assert_eq!(cell_at(&st, 2.0, HEAD + 1.0), None);
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    #[test]
+    fn finds_by_name() {
+        assert_eq!(super::name(0x1F600), "GRINNING FACE");
+        assert_eq!(super::search(&[0x1F600, 0x1F436], "dog"), vec![0x1F436]);
+        assert_eq!(super::search(&[0x1F600, 0x1F436], "grin face"), vec![0x1F600]);
     }
 }
