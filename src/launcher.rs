@@ -1073,6 +1073,12 @@ pub(crate) unsafe fn open_rust(target: &str) -> bool {
         "soundrecorder" => Some("recorder"),
         _ => None,
     };
+    // Snipping Tool: snip, then the picture opens in the Rust Paint to mark up, crop (Select + Ctrl+X/V) and save
+    if low.starts_with("microsoft.screensketch_") || matches!(low.as_str(), "snippingtool" | "snippingtool.exe") {
+        if let Ok(exe) = std::env::current_exe() {
+            return std::process::Command::new(exe).arg("--snip-edit").spawn().is_ok();
+        }
+    }
     if low.starts_with("microsoft.microsoftstickynotes_") || low == "stikynot" {
         if let Ok(exe) = std::env::current_exe() {
             return std::process::Command::new(exe).arg("--notes").spawn().is_ok();

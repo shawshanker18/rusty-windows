@@ -121,6 +121,9 @@ unsafe fn run() -> Result<()> {
 }
 
 /// Copy the chosen piece to the clipboard and save it as a PNG.
+/// Set by `--snip-edit` (the Snipping Tool app): the saved snip then opens in the Rust Paint.
+pub static EDIT_AFTER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 unsafe fn finish(hwnd: HWND, shot: HBITMAP, r: (i32, i32, i32, i32)) {
     let (w, h) = (r.2 - r.0, r.3 - r.1);
     let screen = GetDC(None);
@@ -133,7 +136,14 @@ unsafe fn finish(hwnd: HWND, shot: HBITMAP, r: (i32, i32, i32, i32)) {
     let _ = DeleteDC(src);
     let _ = DeleteDC(dst);
     ReleaseDC(None, screen);
-    let _ = save_png(piece);
+    if let Ok(path) = save_png(piece) {
+        if EDIT_AFTER.load(std::sync::atomic::Ordering::Relaxed) {
+            crate::paint::request(&path.to_string_lossy());
+            if let Ok(f) = FindWindowW(windows::core::w!("shellbits_flyout"), None) {
+                let _ = PostMessageW(Some(f), WM_HOTKEY, WPARAM(crate::PAINT_ID as usize), LPARAM(0));
+            }
+        }
+    }
     // the clipboard takes the bitmap over: it is not deleted here
     // (tests set SHELLBITS_SNIP_NO_CLIP so they never overwrite the user's clipboard)
     if std::env::var_os("SHELLBITS_SNIP_NO_CLIP").is_none() && OpenClipboard(Some(hwnd)).is_ok() {
@@ -147,11 +157,13 @@ unsafe fn finish(hwnd: HWND, shot: HBITMAP, r: (i32, i32, i32, i32)) {
     }
 }
 
-unsafe fn save_png(piece: HBITMAP) -> Result<()> {
+unsafe fn save_png(piece: HBITMAP) -> Result<std::path::PathBuf> {
     let dir = std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join("Pictures").join("Screenshots");
     let _ = std::fs::create_dir_all(&dir);
     let t = windows::Win32::System::SystemInformation::GetLocalTime();
-    save_png_at(piece, &dir.join(file_name(t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)))
+    let path = dir.join(file_name(t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond));
+    save_png_at(piece, &path)?;
+    Ok(path)
 }
 
 /// Write a bitmap as a PNG file (also used for pictures pasted into the Claude window).
