@@ -55,6 +55,13 @@ impl Item {
 }
 
 const ROW: f32 = 32.0;
+thread_local! {
+    /// Row height of the menus opened now: Windows' 32, or the Claude app's 28 (its menus are denser).
+    static ROW_H: std::cell::Cell<f32> = const { std::cell::Cell::new(ROW) };
+}
+fn row() -> f32 {
+    ROW_H.with(|r| r.get())
+}
 const SEP: f32 = 9.0;
 const PAD: f32 = 4.0;
 const T_OPEN: usize = 0x6D65; // the opening slide
@@ -67,7 +74,7 @@ pub fn layout(items: &[Item]) -> (Vec<(f32, f32)>, f32) {
     let mut y = PAD;
     let mut v = Vec::new();
     for it in items {
-        let h = if it.id == 0 { SEP } else { ROW };
+        let h = if it.id == 0 { SEP } else { row() };
         v.push((y, y + h));
         y += h;
     }
@@ -241,7 +248,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_MOUSEWHEEL => {
             let d = ((wp.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
-            with(hwnd, |st| { let (_, h) = layout(&st.items); let max = (h - st.view).max(0.0); st.scroll = (st.scroll - d * ROW * 3.0).clamp(0.0, max); });
+            with(hwnd, |st| { let (_, h) = layout(&st.items); let max = (h - st.view).max(0.0); st.scroll = (st.scroll - d * row() * 3.0).clamp(0.0, max); });
             let _ = InvalidateRect(Some(hwnd), None, false);
             LRESULT(0)
         }
@@ -383,6 +390,12 @@ enum Out {
 }
 
 unsafe fn show(owner: HWND, items: Vec<Item>, x: i32, y: i32, up: bool, parent: Option<(HWND, i32)>) -> Out {
+    if parent.is_none() {
+        // the Claude window's menus are the app's: 28 px rows
+        let mut cls = [0u16; 32];
+        let n = GetClassNameW(owner, &mut cls) as usize;
+        ROW_H.with(|r| r.set(if String::from_utf16_lossy(&cls[..n]) == "shellbits_claude" { 28.0 } else { ROW }));
+    }
     let inst: HINSTANCE = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).map(|m| HINSTANCE(m.0)).unwrap_or_default();
     static REG: std::sync::Once = std::sync::Once::new();
     REG.call_once(|| {

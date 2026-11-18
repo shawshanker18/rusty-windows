@@ -702,6 +702,22 @@ fn load_servers() {
 
 /// The lines of the Diff pane (git's output), or why there are none.
 static DIFF: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The Changes pane as the app shows it: one row per changed file (path, added, removed, new file),
+/// the repository folder and branch, and which rows are opened into their diff.
+static DIFF_FILES: Mutex<Vec<(String, usize, usize, bool)>> = Mutex::new(Vec::new());
+static DIFF_REPO: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
+static DIFF_BASE: Mutex<String> = Mutex::new(String::new());
+static DIFF_OPEN: Mutex<Option<(usize, Vec<String>)>> = Mutex::new(None);
+
+/// `git diff --numstat` lines -> (path, added, removed); binary files ("-") count as 0.
+pub fn numstat(text: &str) -> Vec<(String, usize, usize)> {
+    text.lines().filter_map(|l| {
+        let mut p = l.splitn(3, '\t');
+        let a = p.next()?.parse().unwrap_or(0);
+        let d = p.next()?.parse().unwrap_or(0);
+        Some((p.next()?.to_string(), a, d))
+    }).collect()
+}
 
 /// Colour of one line of a diff: additions green, removals red, hunk and file headers dimmed.
 pub fn diff_colour(line: &str) -> u32 {
@@ -725,6 +741,20 @@ pub fn sorted_entries(mut entries: Vec<(String, bool)>) -> Vec<(String, bool)> {
     entries
 }
 
+/// Files pane tree: row `i` (a folder, relative path) opens with `children` under it, or closes
+/// (everything under it goes) when it is open already.
+pub fn tree_toggle(mut rows: Vec<(String, bool)>, i: usize, children: Vec<(String, bool)>) -> Vec<(String, bool)> {
+    let Some(dir) = rows.get(i).map(|r| r.0.clone()) else { return rows };
+    let pre = format!("{dir}\\");
+    let end = rows[i + 1..].iter().position(|r| !r.0.starts_with(&pre)).map_or(rows.len(), |p| i + 1 + p);
+    if end > i + 1 {
+        rows.drain(i + 1..end);
+    } else {
+        rows.splice(i + 1..i + 1, children.into_iter().map(|(n, d)| (format!("{pre}{n}"), d)));
+    }
+    rows
+}
+
 fn list_dir(dir: &str) -> Vec<(String, bool)> {
     sorted_entries(std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e.file_type().is_ok_and(|t| t.is_dir()))).collect())
 }
@@ -732,8 +762,31 @@ fn list_dir(dir: &str) -> Vec<(String, bool)> {
 /// Run `git diff` for the session's folder in the background and hand the lines to the Diff pane.
 fn load_diff(folder: String) {
     *DIFF.lock().unwrap() = vec!["Reading changes\u{2026}".to_string()];
+    let folder = settings().session.and_then(|id| APP_GIT.lock().unwrap().as_ref().and_then(|m| m.get(&id).cloned())).unwrap_or(folder);
+    *DIFF_OPEN.lock().unwrap() = None;
+    // the app counts what changed since the session began: the last commit from before its first line
+    let since = settings().session.and_then(|id| session_file(&id)).and_then(|f| std::fs::metadata(f).ok()?.created().ok())
+        .and_then(|c| c.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
     std::thread::spawn(move || {
         use std::os::windows::process::CommandExt;
+        let out = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&folder).args(args).creation_flags(0x0800_0000).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        let base = since.and_then(|s| out(&["rev-list", "-1", &format!("--before={s}"), "HEAD"])).map(|b| b.trim().to_string()).filter(|b| !b.is_empty())
+            .or_else(|| out(&["rev-list", "--max-parents=0", "HEAD"]).and_then(|b| b.lines().next().map(str::to_string)))
+            .unwrap_or_else(|| "HEAD".into());
+        if let Some(ns) = out(&["diff", "--no-renames", &base, "--numstat"]) {
+            let mut files: Vec<(String, usize, usize, bool)> = numstat(&ns).into_iter().map(|(p, a, d)| (p, a, d, false)).collect();
+            // files git does not track yet count as new, every line added
+            for p in out(&["ls-files", "--others", "--exclude-standard"]).unwrap_or_default().lines().take(500) {
+                let n = std::fs::read_to_string(std::path::Path::new(&folder).join(p)).map_or(0, |s| s.lines().count());
+                files.push((p.to_string(), n, 0, true));
+            }
+            files.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+            *DIFF_REPO.lock().unwrap() = (folder.clone(), git_branch(&folder).unwrap_or_else(|| "HEAD".into()));
+            *DIFF_BASE.lock().unwrap() = base.clone();
+            *DIFF_FILES.lock().unwrap() = files;
+        } else {
+            DIFF_FILES.lock().unwrap().clear();
+        }
         let run = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&folder).args(args).creation_flags(0x0800_0000).output();
         let lines = match (run(&["diff", "--stat"]), run(&["diff"])) {
             (Ok(stat), Ok(diff)) if diff.status.success() => {
@@ -1965,6 +2018,7 @@ enum Act {
     PaneRow(usize), // Files pane: an entry (index into Ui::pane_files)
     MoreOutputs,   // "Show more" / "Show less" under the Outputs list
     ChangesRow,    // the Changes line: opens the diff pane
+    DiffOpen(usize), // Changes pane: open that file
     FindPrev,
     FindNext,
     FindClose,
@@ -2846,6 +2900,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         // header: what it shows, and a close button
         let title = match pane {
             Pane::Files => ui.pane_dir.rsplit(['\\', '/']).find(|p| !p.is_empty()).unwrap_or("Files").to_string(),
+            Pane::Diff if !DIFF_FILES.lock().unwrap().is_empty() => format!("{}  \u{2192}  working tree", DIFF_REPO.lock().unwrap().1),
             Pane::Diff => "Changes".to_string(),
             Pane::Terminal => "Terminal".to_string(),
             Pane::Preview => "Preview".to_string(),
@@ -2863,24 +2918,76 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         rt.PushAxisAlignedClip(&rect(x + 1.0, top, cw, bot), D2D1_ANTIALIAS_MODE_ALIASED);
         match pane {
             Pane::Files => {
-                // ".." first, then folders, then files; 28px rows
-                let rows = ui.pane_files.len() + 1;
-                ui.pane_scroll = ui.pane_scroll.clamp(0.0, (rows as f32 * 28.0 - (bot - top)).max(0.0));
+                // the app's tree: folders first with a chevron, files with an icon; a folder opens in place
+                let rows = ui.pane_files.len();
+                ui.pane_scroll = ui.pane_scroll.clamp(0.0, (rows as f32 * 28.0 + 8.0 - (bot - top)).max(0.0));
                 for k in 0..rows {
-                    let y = top + k as f32 * 28.0 - ui.pane_scroll;
+                    let y = top + 4.0 + k as f32 * 28.0 - ui.pane_scroll;
                     if y + 28.0 <= top || y >= bot {
                         continue;
                     }
-                    let r = rect(x + 8.0, y.max(top), cw - 8.0, (y + 26.0).min(bot));
-                    let act = if k == 0 { Act::PaneUp } else { Act::PaneRow(k - 1) };
+                    let r = rect(x + 8.0, y.max(top), cw - 8.0, (y + 28.0).min(bot));
+                    let act = Act::PaneRow(k);
                     if hov(act) {
                         rt.FillRoundedRectangle(&rrect(r, 5.0), &b(C_HOVER)?);
                     }
-                    let (name, is_dir) = if k == 0 { ("..".to_string(), true) } else { ui.pane_files[k - 1].clone() };
-                    let code = ["rs", "py", "js", "ts", "tsx", "jsx", "c", "cpp", "h", "go", "java", "cs", "html", "css", "json", "toml"].contains(&name.rsplit('.').next().unwrap_or(""));
-                    lucide(rt, if is_dir { "folder" } else if code { "code" } else { "file" }, rect(x + 16.0, y, x + 38.0, y + 26.0), 17.0, &soft);
-                    txt(&name, &g.side, rect(x + 47.0, y, cw - 16.0, y + 26.0), &white);
+                    let (path, is_dir) = ui.pane_files[k].clone();
+                    let depth = path.matches('\\').count() as f32;
+                    let name = path.rsplit('\\').next().unwrap_or(&path).to_string();
+                    let ix = x + 16.0 + depth * 16.0;
+                    if is_dir {
+                        let open = ui.pane_files.get(k + 1).is_some_and(|n| n.0.starts_with(&format!("{path}\\")));
+                        lucide(rt, if open { "chevron-down" } else { "chevron-right" }, rect(ix, y, ix + 16.0, y + 28.0), 13.0, &soft);
+                    } else {
+                        lucide(rt, "file", rect(ix, y, ix + 16.0, y + 28.0), 14.0, &soft);
+                    }
+                    txt(&name, &g.side, rect(ix + 22.0, y, cw - 16.0, y + 28.0), &white);
                     hits.push((r, act));
+                }
+            }
+            Pane::Diff if !DIFF_FILES.lock().unwrap().is_empty() => {
+                // the app's list: chevron, file icon, name (green when new) + dim folder, +N -M, open, more
+                let files = DIFF_FILES.lock().unwrap().clone();
+                let open = DIFF_OPEN.lock().unwrap().clone();
+                let extra = open.as_ref().map_or(0.0, |o| o.1.len() as f32 * 18.0 + 8.0);
+                ui.pane_scroll = ui.pane_scroll.clamp(0.0, (files.len() as f32 * 32.0 + extra - (bot - top)).max(0.0));
+                let mut y = top + 4.0 - ui.pane_scroll;
+                for (k, (path, a, d, new)) in files.iter().enumerate() {
+                    if y + 32.0 > top && y < bot {
+                        let r = rect(x + 8.0, y, cw - 8.0, y + 32.0);
+                        if hov(Act::PaneRow(k)) {
+                            rt.FillRoundedRectangle(&rrect(r, 5.0), &b(C_HOVER)?);
+                        }
+                        let opened = open.as_ref().is_some_and(|o| o.0 == k);
+                        lucide(rt, if opened { "chevron-down" } else { "chevron-right" }, rect(x + 10.0, y, x + 28.0, y + 32.0), 14.0, &soft);
+                        lucide(rt, "code", rect(x + 30.0, y, x + 44.0, y + 32.0), 12.0, &soft);
+                        let (dir, name) = path.rsplit_once('/').map_or(("", path.as_str()), |(d, n)| (d, n));
+                        let nw = measure(g, name);
+                        txt(name, &g.small, rect(x + 48.0, y + 5.0, cw - 140.0, y + 27.0), &if *new { b(0x6CCB8E)? } else { white.clone() });
+                        txt(dir, &g.small, rect(x + 54.0 + nw, y + 5.0, cw - 140.0, y + 27.0), &dim);
+                        let del = if *d > 0 { format!("\u{2212}{d}") } else { String::new() };
+                        let dw_ = if del.is_empty() { 0.0 } else { measure(g, &del) + 4.0 };
+                        let add = format!("+{a}");
+                        let aw = measure(g, &add) + 4.0;
+                        let rx = cw - 74.0;
+                        txt(&del, &g.small, rect(rx - dw_, y + 5.0, rx, y + 27.0), &b(0xF85149)?);
+                        txt(&add, &g.small, rect(rx - dw_ - aw, y + 5.0, rx - dw_, y + 27.0), &b(0x3FB950)?);
+                        let open_r = rect(cw - 70.0, y + 6.0, cw - 50.0, y + 26.0);
+                        lucide(rt, "arrow-up-right", open_r, 15.0, &white);
+                        lucide(rt, "ellipsis", rect(cw - 44.0, y + 6.0, cw - 24.0, y + 26.0), 15.0, &white);
+                        hits.push((r, Act::PaneRow(k)));
+                        hits.push((open_r, Act::DiffOpen(k)));
+                    }
+                    y += 32.0;
+                    if let Some((_, lines)) = open.as_ref().filter(|o| o.0 == k) {
+                        for line in lines {
+                            if y + 18.0 > top && y < bot {
+                                txt(line, &g.mono, rect(x + 30.0, y, cw + 2000.0, y + 18.0), &b(diff_colour(line))?);
+                            }
+                            y += 18.0;
+                        }
+                        y += 8.0;
+                    }
                 }
             }
             Pane::Diff => {
@@ -3539,9 +3646,10 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     let effort = cap(&set.effort);
     let mode = match set.mode.as_str() {
         "acceptEdits" => "Accept edits",
-        "plan" => "Plan mode",
+        "plan" => "Plan",
         "bypassPermissions" => "Bypass permissions",
-        _ => "Ask permissions",
+        "auto" => "Auto",
+        _ => "Manual",
     };
     let row_y = ch - BOTTOM + COMPOSER_H + 8.0;
     let (mw, ew, pw) = (measure(g, &model) + 6.0, measure(g, &effort) + 6.0, measure(g, mode) + 6.0);
@@ -4311,6 +4419,22 @@ unsafe fn session_menu(hwnd: HWND, i: usize, title: bool, x: i32, y: i32) {
     let _ = InvalidateRect(Some(hwnd), None, false);
 }
 
+/// The model menu's named models, as the app lists them (label, id passed to --model).
+pub fn model_choices() -> [(&'static str, &'static str); 4] {
+    [("Opus 5.5", "claude-opus-5-5"), ("Fable 5.2", "claude-fable-5-2"), ("Sonnet 5.5", "claude-sonnet-5-5"), ("Haiku 5.5", "claude-haiku-5-5")]
+}
+
+/// The Mode menu as the app has it (label, its line of help, the CLI's --permission-mode value).
+pub fn mode_choices() -> [(&'static str, &'static str, &'static str); 5] {
+    [
+        ("Auto", "Claude handles permission decisions", "auto"),
+        ("Manual", "Always ask before making changes", "default"),
+        ("Accept edits", "Automatically accept all file edits", "acceptEdits"),
+        ("Plan", "Create a plan before making changes", "plan"),
+        ("Bypass permissions", "Accepts all permissions", "bypassPermissions"),
+    ]
+}
+
 /// The signed-in account's email, as the app shows at the top of its account menu (~/.claude.json).
 fn account_email() -> String {
     let f = std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join(".claude.json");
@@ -4587,30 +4711,81 @@ unsafe fn click(hwnd: HWND, act: Act) {
             }
         }
         Act::Attach => {
-            if let Some(f) = pick(hwnd, false) {
-                let e = HWND(EDIT.load(Relaxed) as *mut c_void);
+            // the app's + menu (captured 2026-11-18): Add files or photos, Add folder, Slash commands, Plugins
+            use crate::menu::Item;
+            let items = vec![
+                Item::new(1, 0xE723, "Add files or photos\tCtrl+U"),
+                Item::new(2, 0xE8B7, "Add folder"),
+                Item::new(3, 0xE943, "Slash commands"),
+                Item::new(4, 0xEA86, "Plugins"),
+            ];
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let e = HWND(EDIT.load(Relaxed) as *mut c_void);
+            let insert = |f: &str| {
                 // quoted when the path has spaces, so the whole of it is taken as one mention
                 let t = utf16(&if f.contains(' ') { format!("@\"{f}\" \0") } else { format!("@{f} \0") });
                 SendMessageW(e, EM_REPLACESEL, Some(WPARAM(1)), Some(LPARAM(t.as_ptr() as isize)));
+            };
+            match crate::menu::pick_up(hwnd, items, pt.x - 12, pt.y - 14) {
+                Some(1) => if let Some(f) = pick(hwnd, false) { insert(&f) },
+                Some(2) => if let Some(f) = pick(hwnd, true) { insert(&f) },
+                Some(3) => {
+                    // an empty box starting with "/" opens the command list
+                    let _ = SetWindowTextW(e, w!(""));
+                    let _ = SetFocus(Some(e));
+                    SendMessageW(e, WM_CHAR, Some(WPARAM('/' as usize)), Some(LPARAM(0)));
+                }
+                Some(4) => {
+                    windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), w!("https://claude.ai/settings"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+                }
+                _ => {}
             }
         }
-        Act::Model => {
-            let cur = settings().model;
-            if let Some(v) = menu(hwnd, &[("Default\tYour Claude Code setting", ""), ("Opus\tMost capable, for complex work", "opus"), ("Sonnet\tFast and capable, for everyday tasks", "sonnet"), ("Haiku\tFastest, for quick answers", "haiku")], &cur) {
-                set_settings(|s| s.model = v);
-                stop_proc(); // the next message resumes this session with the new model
-            }
-        }
-        Act::Effort => {
-            let cur = settings().effort;
-            if let Some(v) = menu(hwnd, &[("Low\tQuickest replies", "low"), ("Medium\tBalanced", "medium"), ("High\tThinks longer", "high"), ("Max\tThinks the longest", "max")], &cur) {
-                set_settings(|s| s.effort = v);
-                stop_proc();
+        Act::Model | Act::Effort => {
+            // the app's model menu: its models with 1-4, Effort >, More models >
+            use crate::menu::Item;
+            let set = settings();
+            let models = model_choices();
+            let mut items: Vec<Item> = models.iter().enumerate().map(|(k, (label, id))| Item::new(k as u32 + 1, 0, &format!("{label}\t{}", k + 1)).checked(set.model == *id)).collect();
+            items.push(Item::sep());
+            let efforts = [("Low", "low"), ("Medium", "medium"), ("High", "high"), ("Max", "max")];
+            let cur_effort = efforts.iter().find(|e| e.1 == set.effort).map_or("Medium", |e| e.0);
+            items.push(Item { sub: efforts.iter().enumerate().map(|(k, (l, v))| Item::new(20 + k as u32, 0, l).checked(set.effort == *v)).collect(), ..Item::new(10, 0, &format!("Effort\t{cur_effort}")) });
+            let more = [("Default\tYour Claude Code setting", ""), ("Opus (newest)", "opus"), ("Sonnet (newest)", "sonnet"), ("Haiku (newest)", "haiku")];
+            items.push(Item { sub: more.iter().enumerate().map(|(k, (l, v))| Item::new(30 + k as u32, 0, l).checked(set.model == *v)).collect(), ..Item::new(11, 0, "More models") });
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            match crate::menu::pick_up(hwnd, items, pt.x - 12, pt.y - 14) {
+                Some(k @ 1..=9) => {
+                    let id = models[k as usize - 1].1.to_string();
+                    set_settings(|s| s.model = id);
+                    stop_proc(); // the next message resumes this session with the new model
+                }
+                Some(k @ 20..=23) => {
+                    let v = efforts[k as usize - 20].1.to_string();
+                    set_settings(|s| s.effort = v);
+                    stop_proc();
+                }
+                Some(k @ 30..=33) => {
+                    let v = more[k as usize - 30].1.to_string();
+                    set_settings(|s| s.model = v);
+                    stop_proc();
+                }
+                _ => {}
             }
         }
         Act::Mode => {
+            // the app's Mode menu: Auto (recommended), Manual, Accept edits, Plan, Bypass permissions, keys 1-5
+            use crate::menu::Item;
             let cur = settings().mode;
-            if let Some(v) = menu(hwnd, &[("Ask permissions\tAsks before edits and commands", "default"), ("Accept edits\tEdits files without asking", "acceptEdits"), ("Plan mode\tPlans first, changes nothing", "plan"), ("Bypass permissions\tNever asks - use with care", "bypassPermissions")], &cur) {
+            let modes = mode_choices();
+            let mut items = vec![Item { enabled: false, ..Item::new(99, 0, "Mode") }];
+            items.extend(modes.iter().enumerate().map(|(k, (l, help, v))| Item::new(k as u32 + 1, 0, &format!("{l}\t{help}   {}", k + 1)).checked(cur == *v || (cur.is_empty() && *v == "default"))));
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            if let Some(k) = crate::menu::pick_up(hwnd, items, pt.x - 12, pt.y - 14).filter(|k| (1..=5).contains(k)) {
+                let v = modes[k as usize - 1].2.to_string();
                 set_settings(|s| s.mode = v);
                 stop_proc();
             }
@@ -4650,25 +4825,50 @@ unsafe fn click(hwnd: HWND, act: Act) {
                 windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &windows::core::HSTRING::from(format!("http://localhost:{port}")), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
             }
         }
-        Act::PaneRow(i) => {
-            // a folder opens in the pane; a file opens with whatever Windows opens it with
+        Act::PaneRow(i) if UI.with(|u| u.borrow().pane == Some(Pane::Files)) => {
+            // a folder opens or closes in place (its entries under it, indented); a file opens with its app
             let file = UI.with(|u| {
                 let u = &mut *u.borrow_mut();
-                let (name, is_dir) = u.pane_files.get(i)?.clone();
-                let full = std::path::Path::new(&u.pane_dir).join(name).to_string_lossy().into_owned();
-                if is_dir {
-                    u.pane_files = list_dir(&full);
-                    u.pane_dir = full;
-                    u.pane_scroll = 0.0;
-                    return None;
+                let (rel, is_dir) = u.pane_files.get(i)?.clone();
+                let full = std::path::Path::new(&u.pane_dir).join(&rel).to_string_lossy().into_owned();
+                if !is_dir {
+                    return Some(full);
                 }
-                Some(full)
+                u.pane_files = tree_toggle(std::mem::take(&mut u.pane_files), i, list_dir(&full));
+                None
             });
             if let Some(f) = file {
                 windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &windows::core::HSTRING::from(f), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
             }
         }
-        Act::ChangesRow => UI.with(|u| u.borrow_mut().pane = Some(Pane::Diff)),
+        Act::ChangesRow => {
+            UI.with(|u| u.borrow_mut().pane = Some(Pane::Diff));
+            load_diff(settings().folder);
+        }
+        Act::DiffOpen(k) => {
+            let (repo, _) = DIFF_REPO.lock().unwrap().clone();
+            if let Some(f) = DIFF_FILES.lock().unwrap().get(k).map(|f| std::path::Path::new(&repo).join(&f.0)).filter(|f| f.is_file()) {
+                windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &windows::core::HSTRING::from(f.as_os_str()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+            }
+        }
+        Act::PaneRow(k) => {
+            // open the file's diff under its row, or close it again
+            let shut = DIFF_OPEN.lock().unwrap().as_ref().is_some_and(|o| o.0 == k);
+            if shut {
+                *DIFF_OPEN.lock().unwrap() = None;
+            } else if let Some((path, _, _, new)) = DIFF_FILES.lock().unwrap().get(k).cloned() {
+                use std::os::windows::process::CommandExt;
+                let (repo, _) = DIFF_REPO.lock().unwrap().clone();
+                let lines: Vec<String> = if new {
+                    std::fs::read_to_string(std::path::Path::new(&repo).join(&path)).unwrap_or_default().lines().take(1500).map(|l| format!("+{}", l.replace('\t', "    "))).collect()
+                } else {
+                    let o = std::process::Command::new("git").arg("-C").arg(&repo).args(["diff", DIFF_BASE.lock().unwrap().as_str(), "--", &path]).creation_flags(0x0800_0000).output();
+                    // the hunks only: the file headers repeat what the row says
+                    o.map(|o| String::from_utf8_lossy(&o.stdout).lines().skip_while(|l| !l.starts_with("@@")).take(1500).map(|l| l.replace('\t', "    ")).collect()).unwrap_or_default()
+                };
+                *DIFF_OPEN.lock().unwrap() = Some((k, lines));
+            }
+        }
         Act::FindPrev | Act::FindNext => {
             if let Some(f) = FIND.lock().unwrap().as_mut() {
                 f.1 = if act == Act::FindPrev { f.1.wrapping_sub(1) } else { f.1 + 1 };
@@ -5256,6 +5456,21 @@ pub unsafe fn snapshot(path: &str) -> windows::core::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn files_tree_opens_and_closes_in_place() {
+        let rows = vec![("a".to_string(), true), ("b.txt".to_string(), false)];
+        let open = tree_toggle(rows.clone(), 0, vec![("c".into(), true), ("d.rs".into(), false)]);
+        assert_eq!(open.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["a", "a\\c", "a\\d.rs", "b.txt"]);
+        let deeper = tree_toggle(open.clone(), 1, vec![("e".into(), false)]);
+        assert_eq!(deeper[2].0, "a\\c\\e");
+        assert_eq!(tree_toggle(deeper, 0, vec![]), rows);
+    }
+
+    #[test]
+    fn numstat_reads_git_lines() {
+        assert_eq!(numstat("17\t0\tCargo.toml\n-\t-\tpic.png\n5\t3\tsrc/a b.rs"), vec![("Cargo.toml".into(), 17, 0), ("pic.png".into(), 0, 0), ("src/a b.rs".into(), 5, 3)]);
+    }
+
     #[test]
     fn fork_rewrites_only_the_session_id() {
         let log = "{\"sessionId\":\"a\",\"text\":\"sessionId a\"}";
