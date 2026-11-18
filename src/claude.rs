@@ -472,7 +472,12 @@ pub enum Pane {
     Preview,
     Settings,
 }
-const PANE_W: f32 = 520.0;
+/// A docked pane takes half the window, as in the app; its expand button gives it everything right of
+/// the sidebar.
+static PANE_FULL: AtomicBool = AtomicBool::new(false);
+fn pane_w(cw: f32) -> f32 {
+    if PANE_FULL.load(Relaxed) { (cw - side() - 1.0).max(300.0) } else { (cw * 0.5).round().max(300.0) }
+}
 const T_GLIDE: usize = 0x6C3;
 
 /// Terminal pane: a real cmd.exe on a pseudo console (crate::term), started in the session folder
@@ -774,7 +779,7 @@ fn git_changes(id: &str) -> Option<(usize, usize)> {
             use std::os::windows::process::CommandExt;
             let base = diff_base(&repo, since);
             let out = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&repo).args(args).creation_flags(0x0800_0000).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-            let Some(ns) = out(&["diff", "--no-renames", &base, "--numstat"]) else { return };
+            let Some(ns) = out(&["diff", "-M", &base, "--numstat"]) else { return };
             let (mut a, mut d) = numstat(&ns).iter().fold((0, 0), |s, f| (s.0 + f.1, s.1 + f.2));
             for f in out(&["ls-files", "--others", "--exclude-standard"]).unwrap_or_default().lines().take(500) {
                 a += std::fs::read_to_string(std::path::Path::new(&repo).join(f)).map_or(0, |s| s.lines().count());
@@ -798,8 +803,20 @@ pub fn numstat(text: &str) -> Vec<(String, usize, usize)> {
         let mut p = l.splitn(3, '\t');
         let a = p.next()?.parse().unwrap_or(0);
         let d = p.next()?.parse().unwrap_or(0);
-        Some((p.next()?.to_string(), a, d))
+        Some((renamed_to(p.next()?), a, d))
     }).collect()
+}
+
+/// A numstat path after a rename, as the app lists it: "res/{a.rc => b.rc}" or "a => b" -> the new path.
+pub fn renamed_to(path: &str) -> String {
+    match (path.find('{'), path.find('}')) {
+        (Some(o), Some(c)) if o < c && path[o..c].contains(" => ") => {
+            let inner = &path[o + 1..c];
+            let new = inner.split(" => ").nth(1).unwrap_or("");
+            format!("{}{}{}", &path[..o], new, &path[c + 1..]).replace("//", "/")
+        }
+        _ => path.split(" => ").last().unwrap_or(path).to_string(),
+    }
 }
 
 /// Colour of one line of a diff: additions green, removals red, hunk and file headers dimmed.
@@ -853,14 +870,14 @@ fn load_diff(folder: String) {
         use std::os::windows::process::CommandExt;
         let out = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&folder).args(args).creation_flags(0x0800_0000).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
         let base = diff_base(&folder, since);
-        if let Some(ns) = out(&["diff", "--no-renames", &base, "--numstat"]) {
+        if let Some(ns) = out(&["diff", "-M", &base, "--numstat"]) {
             let mut files: Vec<(String, usize, usize, bool)> = numstat(&ns).into_iter().map(|(p, a, d)| (p, a, d, false)).collect();
             // files git does not track yet count as new, every line added
             for p in out(&["ls-files", "--others", "--exclude-standard"]).unwrap_or_default().lines().take(500) {
                 let n = std::fs::read_to_string(std::path::Path::new(&folder).join(p)).map_or(0, |s| s.lines().count());
                 files.push((p.to_string(), n, 0, true));
             }
-            files.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+            files.sort_by(|a, b| a.0.cmp(&b.0)); // git's order (byte order), as the app lists them
             *DIFF_REPO.lock().unwrap() = (folder.clone(), git_branch(&folder).unwrap_or_else(|| "HEAD".into()));
             *DIFF_BASE.lock().unwrap() = base.clone();
             *DIFF_FILES.lock().unwrap() = files;
@@ -2094,6 +2111,7 @@ enum Act {
     Fold(usize), // a sidebar group heading (index into Ui::group_names): fold or unfold it
     Output(usize), // a file in the Outputs list (index into Ui::outputs): open it
     PaneClose,     // the x of a docked pane
+    PaneFull,      // its expand button
     PaneUp,        // Files pane: the parent folder
     PaneRow(usize), // Files pane: an entry (index into Ui::pane_files)
     MoreOutputs,   // "Show more" / "Show less" under the Outputs list
@@ -2980,7 +2998,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
 
     // ---- right panel ----
     let right = match ui.pane {
-        Some(_) => PANE_W.min(cw * 0.45),
+        Some(_) => pane_w(cw),
         None if ui.panel => RIGHT,
         None => 0.0,
     };
@@ -3011,6 +3029,12 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         }
         lucide(rt, "x", close, 16.0, &soft);
         hits.push((close, Act::PaneClose));
+        let full = rect(cw - 72.0, TOP + 8.0, cw - 44.0, TOP + 36.0);
+        if hov(Act::PaneFull) {
+            rt.FillRoundedRectangle(&rrect(full, 5.0), &b(C_HOVER)?);
+        }
+        lucide(rt, if PANE_FULL.load(Relaxed) { "minimize-2" } else { "maximize-2" }, full, 15.0, &soft);
+        hits.push((full, Act::PaneFull));
         rt.FillRectangle(&rect(x + 1.0, TOP + 44.0, cw, TOP + 45.0), &b(C_LINE)?);
         let (top, bot) = (TOP + 52.0, ch - 8.0);
         rt.PushAxisAlignedClip(&rect(x + 1.0, top, cw, bot), D2D1_ANTIALIAS_MODE_ALIASED);
@@ -4093,7 +4117,7 @@ unsafe fn place_edit(hwnd: HWND) {
     let (cw, ch) = (rc.right as f32 / s, rc.bottom as f32 / s);
     let (right, term) = UI.with(|u| {
         let u = u.borrow();
-        (match u.pane { Some(_) => PANE_W.min(cw * 0.45), None if u.panel => RIGHT, None => 0.0 }, u.pane == Some(Pane::Terminal))
+        (match u.pane { Some(_) => pane_w(cw), None if u.panel => RIGHT, None => 0.0 }, u.pane == Some(Pane::Terminal))
     });
     let files = UI.with(|u| u.borrow().pane == Some(Pane::Files));
     let pe = HWND(PEDIT.load(Relaxed) as *mut c_void);
@@ -5035,7 +5059,12 @@ unsafe fn click(hwnd: HWND, act: Act) {
                 windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &windows::core::HSTRING::from(f), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
             }
         }
+        Act::PaneFull => {
+            PANE_FULL.fetch_xor(true, Relaxed);
+            UI.with(|u| u.borrow_mut().items_key = None);
+        }
         Act::PaneClose => {
+            PANE_FULL.store(false, Relaxed);
             UI.with(|u| u.borrow_mut().pane = None);
             place_edit(hwnd);
         }
@@ -5436,7 +5465,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let over_list = (pt.x as f32) < side() * scale;
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
-            let over_pane = UI.with(|u| u.borrow().pane.is_some()) && pt.x as f32 >= rc.right as f32 - PANE_W.min(rc.right as f32 / scale * 0.45) * scale;
+            let over_pane = UI.with(|u| u.borrow().pane.is_some()) && pt.x as f32 >= rc.right as f32 - pane_w(rc.right as f32 / scale) * scale;
             UI.with(|u| {
                 let mut u = u.borrow_mut();
                 if over_pane {
@@ -5706,6 +5735,14 @@ pub unsafe fn snapshot(path: &str) -> windows::core::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn numstat_follows_renames() {
+        assert_eq!(renamed_to("{ => res}/app.manifest"), "res/app.manifest");
+        assert_eq!(renamed_to("src/{a.rs => b.rs}"), "src/b.rs");
+        assert_eq!(renamed_to("old.txt => new.txt"), "new.txt");
+        assert_eq!(renamed_to("plain.rs"), "plain.rs");
+    }
+
     #[test]
     fn files_filter_searches_below() {
         let d = std::env::temp_dir().join(format!("sb-filter-{}", std::process::id()));
