@@ -29,6 +29,13 @@ use crate::flyout::{glyph, rect, rrect, utf16};
 
 pub static TASKBAR: AtomicIsize = AtomicIsize::new(0);
 const T_TICK: usize = 20;
+const T_AUTOHIDE: usize = 21; // auto-hide: watch the pointer (100 ms)
+const T_SLIDE: usize = 22;    // auto-hide: the bar sliding in or out
+/// Auto-hide: how much of the bar stays on screen when it is down (the edge the pointer touches).
+const PEEK: i32 = 2;
+static HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SLIDE: std::sync::Mutex<Option<(std::time::Instant, bool)>> = std::sync::Mutex::new(None); // (started, showing)
+static AWAY_SINCE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 
 const H: f32 = 48.0;
 const START_W: f32 = 45.0;
@@ -99,6 +106,7 @@ struct State {
     pressed: Option<Hit>, // the mouse is down on it: its icon shrinks, as Windows' does
     pins: Option<Vec<(String, String)>>, // (key, launch target), read once from the pins file
     flashing: Vec<isize>,                // windows asking for attention (FlashWindow): their button turns orange
+    drag: Option<(f32, String, bool)>,   // a button held down: where (x), its app, and whether it has moved (reorder)
     gfx: Option<(ID2D1DCRenderTarget, IDWriteTextFormat, IDWriteTextFormat, IDWriteTextFormat, IDWriteTextFormat)>,
 }
 
@@ -223,6 +231,19 @@ pub(crate) unsafe fn refresh_soon() {
     }
 }
 
+/// Dragging a button along the bar: `key` takes the place of `to` in the list.
+pub fn move_key(list: &mut Vec<String>, key: &str, to: &str) {
+    let (Some(a), Some(b)) = (list.iter().position(|k| k == key), list.iter().position(|k| k == to)) else { return };
+    let k = list.remove(a);
+    list.insert(b, k);
+}
+
+fn save_pins(pins: &[(String, String)]) {
+    let text: String = pins.iter().map(|(k, t)| format!("{k}\t{t}\r\n")).collect();
+    let _ = std::fs::create_dir_all(pins_path().parent().unwrap());
+    let _ = std::fs::write(pins_path(), text);
+}
+
 /// Pinned apps come first, in pin order, whether they are running or not (like Windows).
 fn merge_pins(mut apps: Vec<App>, pins: &[(String, String)]) -> Vec<App> {
     let mut out = Vec::new();
@@ -277,6 +298,76 @@ fn refresh(st: &mut State) {
 }
 
 // ======================= layout =======================
+
+const STUCK: windows::core::PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3");
+
+/// Settings > Taskbar > "Automatically hide the taskbar": Windows keeps it in StuckRects3's Settings
+/// blob, byte 8 (0x03 hides, 0x02 does not).
+pub fn auto_hide() -> bool {
+    if std::env::var_os("SHELLBITS_AUTOHIDE").is_some() {
+        return true; // tests: on without touching the user's real setting
+    }
+    stuck_blob().is_some_and(|b| b.len() > 8 && b[8] & 1 != 0)
+}
+
+fn stuck_blob() -> Option<Vec<u8>> {
+    use windows::Win32::System::Registry::*;
+    let mut buf = vec![0u8; 256];
+    let mut n = buf.len() as u32;
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, STUCK, w!("Settings"), RRF_RT_REG_BINARY, None, Some(buf.as_mut_ptr() as *mut c_void), Some(&mut n)).ok().ok()?; }
+    buf.truncate(n as usize);
+    Some(buf)
+}
+
+pub fn set_auto_hide(on: bool) {
+    use windows::Win32::System::Registry::*;
+    let Some(mut b) = stuck_blob().filter(|b| b.len() > 8) else { return };
+    b[8] = if on { b[8] | 1 } else { b[8] & !1 };
+    unsafe {
+        let mut k = HKEY::default();
+        if RegCreateKeyW(HKEY_CURRENT_USER, STUCK, &mut k).is_ok() {
+            let _ = RegSetValueExW(k, w!("Settings"), None, REG_BINARY, Some(&b));
+            let _ = RegCloseKey(k);
+        }
+        // our taskbar follows at once (Settings runs in the apps process: find the bar by its class)
+        if let Ok(h) = FindWindowW(w!("shellbits_taskbar"), None) {
+            let _ = PostMessageW(Some(h), WM_APP + 92, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Where the bar's top is while it slides: `t` ms into a slide of `total`, from shown (top `up`) to
+/// hidden (top `down`) or back; ease-out like Windows' own (~200 ms).
+pub fn slide_top(up: i32, down: i32, t: f32, total: f32, showing: bool) -> i32 {
+    let p = (t / total).clamp(0.0, 1.0);
+    let e = 1.0 - (1.0 - p).powi(3);
+    let (from, to) = if showing { (down, up) } else { (up, down) };
+    (from as f32 + (to - from) as f32 * e).round() as i32
+}
+
+/// Something of ours is open over the bar (Start, Search, Quick Settings, notifications, a menu): the
+/// bar stays up while it is.
+unsafe fn panel_open() -> bool {
+    [w!("shellbits_launcher"), w!("shellbits_qs"), w!("shellbits_nc"), w!("shellbits_cal"), w!("shellbits_menu"), w!("shellbits_trayflow")]
+        .iter()
+        .any(|c| FindWindowW(*c, None).is_ok_and(|h| IsWindowVisible(h).as_bool()))
+}
+
+unsafe fn bar_rect() -> (i32, i32, i32, i32) {
+    let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+    let th = (H * crate::flyout::primary_scale()).round() as i32;
+    (sw, sh, th, sh - th)
+}
+
+/// Start sliding the bar in (`show`) or out.
+unsafe fn slide_bar(hwnd: HWND, show: bool) {
+    if HIDDEN.load(Relaxed) != show {
+        return; // already there (or going there)
+    }
+    HIDDEN.store(!show, Relaxed);
+    *SLIDE.lock().unwrap() = Some((std::time::Instant::now(), show));
+    SetTimer(Some(hwnd), T_SLIDE, 10, None);
+}
 
 /// Taskbar settings Windows keeps for this user (the same ones Settings > Taskbar changes).
 fn adv(name: windows::core::PCWSTR) -> Option<u32> {
@@ -811,9 +902,99 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             return LRESULT(0);
         }
+        m if m == WM_APP + 92 => {
+            // auto-hide switched in Settings
+            reserve_space();
+            let (sw, _, th, top) = bar_rect();
+            HIDDEN.store(false, Relaxed);
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, top, sw, th, SWP_NOACTIVATE);
+            if auto_hide() {
+                SetTimer(Some(hwnd), T_AUTOHIDE, 100, None);
+            } else {
+                let _ = KillTimer(Some(hwnd), T_AUTOHIDE);
+            }
+            return LRESULT(0);
+        }
+        WM_TIMER if wp.0 == T_AUTOHIDE => {
+            // down when the pointer has been away for a moment and nothing of ours is open; up when it
+            // touches the bottom edge or Start / a panel opens
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let mut r = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut r);
+            let over = pt.y >= r.top && pt.x >= r.left && pt.x < r.right;
+            let busy = panel_open();
+            if HIDDEN.load(Relaxed) {
+                if over || busy {
+                    slide_bar(hwnd, true);
+                }
+            } else if over || busy {
+                *AWAY_SINCE.lock().unwrap() = None;
+            } else {
+                let mut away = AWAY_SINCE.lock().unwrap();
+                let since = *away.get_or_insert_with(std::time::Instant::now);
+                if since.elapsed().as_millis() > 500 {
+                    *away = None;
+                    drop(away);
+                    slide_bar(hwnd, false);
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_TIMER if wp.0 == T_SLIDE => {
+            let (sw, sh, th, top) = bar_rect();
+            let step = *SLIDE.lock().unwrap();
+            match step {
+                Some((t0, showing)) => {
+                    let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                    let y = slide_top(top, sh - PEEK, ms, 200.0, showing);
+                    let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, y, sw, th, SWP_NOACTIVATE);
+                    if ms >= 200.0 {
+                        *SLIDE.lock().unwrap() = None;
+                        let _ = KillTimer(Some(hwnd), T_SLIDE);
+                    }
+                }
+                None => { let _ = KillTimer(Some(hwnd), T_SLIDE); }
+            }
+            return LRESULT(0);
+        }
         WM_TIMER => {
             ST.with(|s| refresh(&mut s.borrow_mut()));
             let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        WM_MOUSEMOVE if wp.0 & 0x1 != 0 && ST.with(|s| s.borrow().drag.is_some()) => {
+            // a button dragged along the bar swaps places with the one under the pointer (Windows does this)
+            let (x, y) = dips(lp);
+            let w = width();
+            let moved = ST.with(|s| {
+                let mut st = s.borrow_mut();
+                let Some((x0, key, was)) = st.drag.clone() else { return false };
+                if !was && (x - x0).abs() < 8.0 {
+                    return false;
+                }
+                st.drag = Some((x0, key.clone(), true));
+                let Some(Hit::App(j)) = hit_test(&st, w, x, y) else { return true };
+                let Some(to) = st.apps.get(j).map(|a| a.key.clone()).filter(|t| *t != key) else { return true };
+                let pinned = |k: &str, st: &State| st.pins.iter().flatten().any(|p| p.0 == k);
+                match (pinned(&key, &st), pinned(&to, &st)) {
+                    (true, true) => {
+                        let mut keys: Vec<String> = st.pins.iter().flatten().map(|p| p.0.clone()).collect();
+                        move_key(&mut keys, &key, &to);
+                        let old = st.pins.clone().unwrap_or_default();
+                        let pins: Vec<(String, String)> = keys.iter().filter_map(|k| old.iter().find(|p| &p.0 == k).cloned()).collect();
+                        save_pins(&pins);
+                        st.pins = Some(pins);
+                    }
+                    (false, false) => move_key(&mut st.order, &key, &to),
+                    _ => return true, // pinned buttons stay ahead of the others
+                }
+                refresh(&mut st);
+                true
+            });
+            if moved {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            return LRESULT(0);
         }
         WM_MOUSEMOVE => {
             let (x, y) = dips(lp);
@@ -849,7 +1030,13 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_LBUTTONDOWN => {
             let (x, y) = dips(lp);
             let w = width();
-            ST.with(|s| { let mut st = s.borrow_mut(); let h = hit_test(&st, w, x, y); st.pressed = h; });
+            ST.with(|s| {
+                let mut st = s.borrow_mut();
+                let h = hit_test(&st, w, x, y);
+                st.pressed = h;
+                st.drag = match h { Some(Hit::App(i)) => st.apps.get(i).map(|a| (x, a.key.clone(), false)), _ => None };
+            });
+            let _ = SetCapture(hwnd);
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
         WM_MOUSELEAVE => {
@@ -860,7 +1047,13 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
         WM_LBUTTONUP => {
+            let _ = ReleaseCapture();
             ST.with(|s| s.borrow_mut().pressed = None);
+            // the end of a drag along the bar is not a click
+            if ST.with(|s| s.borrow_mut().drag.take().is_some_and(|d| d.2)) {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                return LRESULT(0);
+            }
             let _ = InvalidateRect(Some(hwnd), None, false);
             let (x, y) = dips(lp);
             let w = width();
@@ -1013,6 +1206,9 @@ pub unsafe fn show_preview(inst: HINSTANCE) -> windows::core::Result<HWND> {
         0, sh - th, sw, th, None, None, Some(inst), None,
     )?;
     TASKBAR.store(h.0 as isize, Relaxed);
+    if auto_hide() {
+        SetTimer(Some(h), T_AUTOHIDE, 100, None);
+    }
     let _ = crate::peek::create(inst);
     crate::tray::LISTENER.store(h.0 as isize, Relaxed); // repaint when tray icons change
     Ok(h)
@@ -1110,7 +1306,8 @@ pub unsafe fn reserve_space() {
     let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
     let h = TASKBAR.load(Relaxed);
     let s = GetDpiForWindow(HWND(h as *mut c_void)) as f32 / 96.0;
-    let mut wa = RECT { left: 0, top: 0, right: sw, bottom: sh - (H * s).round() as i32 };
+    // auto-hide: apps get the whole screen; the bar slides over them when it comes up
+    let mut wa = RECT { left: 0, top: 0, right: sw, bottom: if auto_hide() { sh } else { sh - (H * s).round() as i32 } };
     let _ = SystemParametersInfoW(SPI_SETWORKAREA, 0, Some(&mut wa as *mut _ as *mut c_void), SPIF_SENDCHANGE);
     // minimised windows belong on the taskbar, not as title strips above it (Explorer sets this too)
     let mut mm = MINIMIZEDMETRICS { cbSize: size_of::<MINIMIZEDMETRICS>() as u32, ..Default::default() };
@@ -1206,6 +1403,25 @@ pub unsafe fn jump_list(app_id: &str, max: u32) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dragged_button_takes_the_place() {
+        let mut v: Vec<String> = ["a", "b", "c", "d"].iter().map(|s| s.to_string()).collect();
+        super::move_key(&mut v, "a", "c");
+        assert_eq!(v, ["b", "c", "a", "d"]);
+        super::move_key(&mut v, "d", "b");
+        assert_eq!(v, ["d", "b", "c", "a"]);
+    }
+
+    #[test]
+    fn auto_hide_slide_eases_out() {
+        // shown top 1032, hidden top 1078 (2 px peeking on a 1080 screen)
+        assert_eq!(super::slide_top(1032, 1078, 0.0, 200.0, false), 1032);
+        assert_eq!(super::slide_top(1032, 1078, 200.0, 200.0, false), 1078);
+        assert_eq!(super::slide_top(1032, 1078, 300.0, 200.0, true), 1032);
+        // ease-out: most of the way after half the time
+        assert!(super::slide_top(1032, 1078, 100.0, 200.0, false) > 1032 + 35);
+    }
+
     use super::*;
 
     #[test]

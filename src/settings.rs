@@ -3967,8 +3967,9 @@ fn pages() -> Vec<Page> {
             r(0xE8FD, "Combine taskbar buttons and hide labels", "", Choice(tb_combine, tb_combines, set_tb_combine)),
             r(0xE823, "Show seconds in system tray clock", "Uses more power", Toggle(tb_seconds, set_tb_seconds)),
             r(0xE71A, "End task", "Enable end task in taskbar by right click", Toggle(tb_endtask, set_tb_endtask)),
+            r(0xE7C4, "Automatically hide the taskbar", "", Toggle(crate::taskbar::auto_hide, crate::taskbar::set_auto_hide)),
             r(0xE9F5, "Other system tray icons", "Show or hide additional system tray icons", Sub("Taskbar icons")),
-            r(0xE946, "These settings change Windows' own taskbar", "The Rust taskbar does not follow them yet", Link("ms-settings:taskbar")),
+            r(0xE946, "Windows' own taskbar settings", "Search, Task view, alignment, seconds and auto-hide are followed by the Rust taskbar", Link("ms-settings:taskbar")),
         ]),
         sub("Start", "Personalization", vec![
             r(0xE8FC, "Layout", "", Choice(start_layout, start_layouts, set_start_layout)),

@@ -399,26 +399,46 @@ unsafe fn load_all(notify: Option<HWND>) {
         recent.push((entries.len(), t));
         entries.push(e);
     }
-    let icon_keys: Vec<String> = entries.iter().filter(|e| !e.icon.is_empty()).map(|e| e.icon.clone()).collect();
+    // pinned tiles and recent files first: they are what Start shows on open (alphabetical order left
+    // the pinned grid blank on the first open after sign-in)
+    let pins: Vec<String> = { let p = load_pins(); if p.is_empty() { WIN_PINS.lock().unwrap().clone().unwrap_or_default() } else { p } };
+    let first = |e: &Entry| pins.contains(&e.target) || recent.iter().any(|(i, _)| entries.get(*i).is_some_and(|r| r.target == e.target));
+    let mut icon_keys: Vec<String> = entries.iter().filter(|e| !e.icon.is_empty() && first(e)).map(|e| e.icon.clone()).collect();
+    icon_keys.extend(entries.iter().filter(|e| !e.icon.is_empty() && !first(e)).map(|e| e.icon.clone()));
+    icon_keys.dedup();
     INBOX.lock().unwrap().data = Some((entries, recent));
     post();
     let Ok(wic) = CoCreateInstance::<_, IWICImagingFactory>(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) else { return };
     let have = HAVE_ICON.lock().unwrap().clone().unwrap_or_default();
     let mut batch = Vec::new();
-    for k in icon_keys {
+    let mut failed = Vec::new();
+    for (n, k) in icon_keys.into_iter().enumerate() {
         if have.contains(&k) {
             continue;
         }
-        if let Ok(px) = icon_pixels(&wic, &k, icon_px_size()) {
-            batch.push((k, px));
+        match icon_pixels(&wic, &k, icon_px_size()) {
+            Ok(px) => batch.push((k, px)),
+            Err(_) => failed.push(k),
         }
-        if batch.len() >= 32 {
+        // the first screenful goes out early; the rest in batches
+        if batch.len() >= 32 || (n == 24 && !batch.is_empty()) {
             INBOX.lock().unwrap().icons.append(&mut batch);
             post();
         }
     }
     INBOX.lock().unwrap().icons.append(&mut batch);
     post();
+    // just after sign-in the shell's icon service may not answer yet: one more try a few seconds later
+    if !failed.is_empty() {
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        for k in failed {
+            if let Ok(px) = icon_pixels(&wic, &k, icon_px_size()) {
+                batch.push((k, px));
+            }
+        }
+        INBOX.lock().unwrap().icons.append(&mut batch);
+        post();
+    }
     if let Some(h) = notify {
         let _ = PostMessageW(Some(h), WM_LOADED, WPARAM(1), LPARAM(0)); // 1 = all done
     }
