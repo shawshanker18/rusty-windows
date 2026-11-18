@@ -385,6 +385,12 @@ fn places() -> Vec<(String, String, u32)> {
     for d in drives() {
         v.push((d.name.clone(), d.name[d.name.len() - 3..d.name.len() - 1].to_string() + "\\", 2));
     }
+    // Linux: shown, like Windows, only when WSL has a distribution to list
+    // ponytail: no Network row; browsing the network needs Windows' discovery (WSD/SSDP); type \\name in the address bar
+    if std::fs::read_dir(r"\\wsl.localhost\").is_ok_and(|mut d| d.next().is_some()) {
+        v.push((String::new(), String::new(), 9));
+        v.push(("Linux".into(), r"\\wsl.localhost\".into(), 0));
+    }
     v
 }
 
