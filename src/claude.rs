@@ -544,6 +544,27 @@ unsafe fn close_find(main: HWND) {
     let _ = InvalidateRect(Some(main), None, false);
 }
 
+/// Where `q` occurs in `text` (case-insensitive), as UTF-16 (start, length) ranges for DirectWrite.
+pub fn match_ranges(text: &str, q: &str) -> Vec<(u32, u32)> {
+    let ql: Vec<char> = q.to_lowercase().chars().collect();
+    if ql.is_empty() {
+        return Vec::new();
+    }
+    let chars: Vec<(char, u32)> = text.chars().scan(0u32, |at, c| { let p = *at; *at += c.len_utf16() as u32; Some((c.to_lowercase().next().unwrap_or(c), p)) }).collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + ql.len() <= chars.len() {
+        if chars[i..i + ql.len()].iter().zip(&ql).all(|(a, b)| a.0 == *b) {
+            let end = chars.get(i + ql.len()).map_or_else(|| chars[i + ql.len() - 1].1 + chars[i + ql.len() - 1].0.len_utf16() as u32, |c| c.1);
+            out.push((chars[i].1, end - chars[i].1));
+            i += ql.len();
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
 /// The text an item can be found by.
 fn item_text(it: &Item) -> String {
     match it {
@@ -2449,11 +2470,11 @@ pub fn safe_link(url: &str) -> bool {
 }
 
 unsafe fn text_layout(g: &Gfx, md: &str, width: f32) -> Option<IDWriteTextLayout> {
-    text_layout_links(g, md, width).map(|(l, _)| l)
+    text_layout_links(g, md, width).map(|(l, _, _)| l)
 }
 
 /// The layout, and its links as (start, length, address) in UTF-16 units.
-unsafe fn text_layout_links(g: &Gfx, md: &str, width: f32) -> Option<(IDWriteTextLayout, Vec<(u32, u32, String)>)> {
+unsafe fn text_layout_links(g: &Gfx, md: &str, width: f32) -> Option<(IDWriteTextLayout, Vec<(u32, u32, String)>, String)> {
     let (plain, runs, urls) = inline_links(&lines(md));
     let links: Vec<(u32, u32, String)> = runs.iter().filter(|r| r.2 == Style::Link).zip(urls).map(|(r, u)| (r.0, r.1, u)).collect();
     let l = g.dw.CreateTextLayout(&utf16(&plain), &g.body, width, 1e6).ok()?;
@@ -2480,14 +2501,14 @@ unsafe fn text_layout_links(g: &Gfx, md: &str, width: f32) -> Option<(IDWriteTex
             }
         }
     }
-    Some((l, links))
+    Some((l, links, plain))
 }
 
 // ----- conversation layout -----
 
 /// One piece of a reply.
 enum Part {
-    Text(IDWriteTextLayout, Vec<(u32, u32, String)>), // layout, its links
+    Text(IDWriteTextLayout, Vec<(u32, u32, String)>, String), // layout, its links, its plain text (for Find)
     Code(IDWriteTextLayout, String, String), // layout, the code itself (for its copy button), its language
     Table { widths: Vec<f32>, rows: Vec<(f32, Vec<(IDWriteTextLayout, Vec<(u32, u32, String)>)>)> }, // row height, its cells and their links
 }
@@ -2552,9 +2573,9 @@ unsafe fn build(g: &Gfx, log: &[Entry], width: f32, ui: &Ui) -> Vec<(Item, f32)>
                     for seg in tables(&s) {
                         match seg {
                             Seg::Text(t) => {
-                                if let Some((l, links)) = text_layout_links(g, &t, width) {
+                                if let Some((l, links, plain)) = text_layout_links(g, &t, width) {
                                     h += metrics(&l).height + 10.0;
-                                    parts.push(Part::Text(l, links));
+                                    parts.push(Part::Text(l, links, plain));
                                 }
                             }
                             Seg::Table(cells, align) => {
@@ -2566,7 +2587,7 @@ unsafe fn build(g: &Gfx, log: &[Entry], width: f32, ui: &Ui) -> Vec<(Item, f32)>
                                     let mut ls = Vec::new();
                                     for (c, cell) in row.iter().enumerate() {
                                         let src = if r == 0 { format!("**{}**", cell.replace("**", "")) } else { cell.clone() };
-                                        if let Some((l, links)) = text_layout_links(g, &src, 4000.0) {
+                                        if let Some((l, links, _)) = text_layout_links(g, &src, 4000.0) {
                                             natural[c] = natural[c].max(metrics(&l).widthIncludingTrailingWhitespace + CELL_PAD * 2.0);
                                             ls.push((l, links));
                                         }
@@ -3349,7 +3370,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     }
     let mut y = view_top + 24.0 - ui.scroll;
     for (k, (item, h)) in items.iter().enumerate() {
-        if hits_found.contains(&k) && y + h >= view_top && y <= view_bot {
+        if hits_found.contains(&k) && !matches!(item, Item::Text(..)) && y + h >= view_top && y <= view_bot {
             // a matching message: a faint accent wash, stronger on the current match
             let a = if cur_hit == Some(k) { 0.22 } else { 0.09 };
             rt.FillRoundedRectangle(&rrect(rect(x0 - 10.0, y - 6.0, x0 + width + 10.0, y + h + 6.0), 8.0), &rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.30, g: 0.76, b: 1.0, a }, None)?);
@@ -3408,7 +3429,20 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                                 hits.push((cb, Act::CopyCode(k)));
                                 yy += m.height + 38.0;
                             }
-                            Part::Text(l, part_links) => {
+                            Part::Text(l, part_links, plain) => {
+                                // Find: every match gets its own highlight, the current message's in orange
+                                if let Some(q) = find.as_ref().map(|f| f.0.as_str()).filter(|q| !q.is_empty()) {
+                                    let col = if cur_hit == Some(k) { 0xFF9632 } else { 0xC9A227 };
+                                    for (start, len) in match_ranges(plain, q) {
+                                        let mut boxes = [DWRITE_HIT_TEST_METRICS::default(); 4];
+                                        let mut n = 0u32;
+                                        if l.HitTestTextRange(start, len, x0, yy, Some(&mut boxes), &mut n).is_ok() {
+                                            for m in &boxes[..(n as usize).min(4)] {
+                                                rt.FillRoundedRectangle(&rrect(rect(m.left - 1.0, m.top + 1.0, m.left + m.width + 1.0, m.top + m.height - 1.0), 3.0), &b(col)?);
+                                            }
+                                        }
+                                    }
+                                }
                                 // each link becomes a click zone over the boxes its text occupies
                                 for (start, len, url) in part_links {
                                     let mut boxes = [DWRITE_HIT_TEST_METRICS::default(); 8];
@@ -3545,9 +3579,9 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         rt.DrawRoundedRectangle(&rrect(rect(br.left + 0.5, br.top + 0.5, br.right - 0.5, br.bottom - 0.5), 8.0), &b(C_LINE)?, 1.0, None);
         let fe = HWND(FEDIT.load(Relaxed) as *mut c_void);
         let s = eff_dpi(GetParent(fe).unwrap_or_default()) / 96.0;
-        let _ = SetWindowPos(fe, None, ((br.left + 12.0) * s) as i32, ((br.top + 9.0) * s) as i32, (180.0 * s) as i32, (19.0 * s) as i32, SWP_NOZORDER | SWP_NOACTIVATE);
+        let _ = SetWindowPos(fe, None, ((br.left + 12.0) * s) as i32, ((br.top + 9.0) * s) as i32, (140.0 * s) as i32, (19.0 * s) as i32, SWP_NOZORDER | SWP_NOACTIVATE);
         let count = if f.0.is_empty() { String::new() } else if hits_found.is_empty() { "No results".into() } else { format!("{} of {}", f.1 % hits_found.len() + 1, hits_found.len()) };
-        txt(&count, &g.small, rect(br.left + 198.0, br.top, br.right - 80.0, br.bottom), &dim);
+        txt(&count, &g.small, rect(br.left + 160.0, br.top, br.right - 88.0, br.bottom), &dim);
         for (k, (gl, act)) in [("chevron-up", Act::FindPrev), ("chevron-down", Act::FindNext), ("x", Act::FindClose)].into_iter().enumerate() {
             let r = rect(br.right - 84.0 + k as f32 * 26.0, br.top + 6.0, br.right - 60.0 + k as f32 * 26.0, br.bottom - 6.0);
             if hov(act) { rt.FillRoundedRectangle(&rrect(r, 4.0), &b(C_HOVER)?); }
@@ -5456,6 +5490,13 @@ pub unsafe fn snapshot(path: &str) -> windows::core::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn find_ranges_are_utf16() {
+        assert_eq!(match_ranges("Hello hello", "HELLO"), vec![(0, 5), (6, 5)]);
+        assert_eq!(match_ranges("\u{1F600}ab", "ab"), vec![(2, 2)]);
+        assert!(match_ranges("abc", "").is_empty());
+    }
+
     #[test]
     fn files_tree_opens_and_closes_in_place() {
         let rows = vec![("a".to_string(), true), ("b.txt".to_string(), false)];
