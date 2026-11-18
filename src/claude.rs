@@ -2905,7 +2905,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     let (list_top, list_bot) = (y, ch - 60.0);
     // a group whose heading was clicked is folded: just its heading shows
     let open_rows = |g: &(String, Vec<usize>)| if is_folded(&ui.folded, &g.0) { 0 } else { g.1.len() };
-    let content: f32 = groups.iter().map(|g| (if open_rows(g) == 0 { 36.0 } else { 40.0 }) + open_rows(g) as f32 * 34.0).sum();
+    let content: f32 = groups.iter().map(|g| (if open_rows(g) == 0 { 36.0 } else { 52.0 }) + open_rows(g) as f32 * 34.0).sum();
     ui.side_scroll = ui.side_scroll.clamp(0.0, (content - (list_bot - list_top)).max(0.0));
     y -= ui.side_scroll;
     rt.PushAxisAlignedClip(&rect(0.0, list_top, side(), list_bot), D2D1_ANTIALIAS_MODE_ALIASED);
@@ -2919,14 +2919,14 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                 let _ = l.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_RANGE { startPosition: 0, length: n });
                 let _ = l.SetFontSize(12.0, DWRITE_TEXT_RANGE { startPosition: 0, length: n });
                 let m = metrics(&l);
-                rt.DrawTextLayout(windows_numerics::Vector2 { X: 18.0, Y: y + (28.0 - m.height) / 2.0 }, &l, &soft, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                rt.DrawTextLayout(windows_numerics::Vector2 { X: 18.0, Y: y + (28.0 - m.height) / 2.0 - 3.0 }, &l, &soft, D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 let cx = 18.0 + m.width + 3.0;
-                lucide(rt, if folded { "chevron-right" } else { "chevron-down" }, rect(cx, y + 9.0, cx + 14.0, y + 37.0), 12.0, &soft);
+                lucide(rt, if folded { "chevron-right" } else { "chevron-down" }, rect(cx, y + 6.0, cx + 14.0, y + 34.0), 12.0, &soft);
             }
             hits.push((rect(8.0, y.max(list_top), side() - 8.0, (y + 28.0).min(list_bot)), Act::Fold(group_names.len())));
         }
         group_names.push(name.clone());
-        y += 30.0;
+        y += 33.0; // measured: a heading's text sits 31 px above its first row's
         for &i in items.iter().take(if folded { 0 } else { usize::MAX }) {
             if y + 34.0 <= list_top || y >= list_bot {
                 y += 34.0;
@@ -2996,7 +2996,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             }
             y += 34.0;
         }
-        y += if folded { 6.0 } else { 10.0 }; // folded headings sit 36 apart, as in the app
+        y += if folded { 3.0 } else { 19.0 }; // measured: folded headings 36 apart, 55 px from a group's last row to the next heading
     }
     rt.PopAxisAlignedClip();
     // thin scroll bar at the sidebar's right edge when the list is longer than the space
