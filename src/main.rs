@@ -704,7 +704,7 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     }
     match msg {
         // virtual desktops by message (tests on the dev desktop, where no real key arrives):
-        // wParam 0 new, 1 left, 2 right, 3 close the current one, 4 go to desktop lParam
+        // wParam 0 new, 1 left, 2 right, 3 close the current one, 4 go to desktop lParam, 5+k move window lParam to desktop k
         m if m == WM_APP + 120 => {
             let (w, l) = (wp.0, lp.0 as usize);
             std::thread::spawn(move || unsafe {
@@ -713,7 +713,8 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     1 => vdesk::step(false),
                     2 => vdesk::step(true),
                     3 => vdesk::close(vdesk::list().1),
-                    _ => vdesk::switch(l),
+                    4 => vdesk::switch(l),
+                    k => vdesk::move_window(l as isize, Some(k - 5)), // 5 + k: move window lParam to desktop k
                 }
             });
             return LRESULT(0);

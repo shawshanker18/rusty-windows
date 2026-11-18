@@ -366,7 +366,7 @@ fn desk_close(t: &D2D_RECT_F) -> D2D_RECT_F {
 
 /// What a click in the strip means: go to desktop i, close desktop i, or add one.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum StripHit { Desk(usize), Close(usize), New }
+pub enum StripHit { Desk(usize), Close(usize), New, Rename(usize) }
 
 fn strip_hit(st: &State, x: f32, y: f32) -> Option<StripHit> {
     if !st.task {
@@ -379,7 +379,14 @@ fn strip_hit(st: &State, x: f32, y: f32) -> Option<StripHit> {
         return Some(StripHit::New);
     }
     let i = tiles.iter().position(inside)?;
-    Some(if names.len() > 1 && inside(&desk_close(&tiles[i])) { StripHit::Close(i) } else { StripHit::Desk(i) })
+    let t = tiles[i];
+    Some(if names.len() > 1 && inside(&desk_close(&t)) {
+        StripHit::Close(i)
+    } else if y < t.top + 30.0 {
+        StripHit::Rename(i) // the name: click it to rename, as in Windows
+    } else {
+        StripHit::Desk(i)
+    })
 }
 
 fn hit(st: &State, x: f32, y: f32) -> Option<(usize, bool)> {
@@ -689,6 +696,25 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             return LRESULT(0);
         }
         WM_DPICHANGED => return LRESULT(0), // place() already sized us for the target monitor
+        WM_RBUTTONUP => {
+            // Task View: right-click a window -> Move to another desktop
+            let (x, y) = dips(lp);
+            let target = ST.with(|s| { let st = s.borrow(); if !st.task { return None } hit(&st, x, y).and_then(|(i, _)| st.items.get(i).map(|it| it.hwnd.0 as isize)) });
+            if let Some(h) = target {
+                let (names, cur) = crate::vdesk::list();
+                let mut items: Vec<crate::menu::Item> = names.iter().enumerate().filter(|(k, _)| *k != cur).map(|(k, n)| crate::menu::Item::new(k as u32 + 1, 0, &format!("Move to {n}"))).collect();
+                items.push(crate::menu::Item::new(1000, 0xE710, "Move to New desktop"));
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                if let Some(id) = crate::menu::pick(hwnd, items, pt.x, pt.y) {
+                    crate::vdesk::move_window(h, if id == 1000 { None } else { Some(id as usize - 1) });
+                    // the card goes: rebuild the view without it
+                    ST.with(|s| { let st = &mut *s.borrow_mut(); build(st, 32); place(hwnd, st); });
+                    redraw();
+                }
+            }
+            return LRESULT(0);
+        }
         WM_AT_START | WM_AT_KEY | WM_AT_COMMIT | WM_AT_CANCEL | WM_TIMER | WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONUP | crate::flyout::WM_DISMISS => {}
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
@@ -769,6 +795,12 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         StripHit::Desk(i) => crate::vdesk::switch(i),
                         StripHit::Close(i) => crate::vdesk::close(i),
                         StripHit::New => crate::vdesk::add(),
+                        StripHit::Rename(i) => {
+                            let (names, _) = crate::vdesk::list();
+                            if let Some(n) = names.get(i).and_then(|old| crate::dialog::ask_text(None, "Rename desktop", "", old, "Rename")) {
+                                crate::vdesk::rename(i, &n);
+                            }
+                        }
                     }
                 });
             }

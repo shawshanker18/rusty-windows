@@ -712,6 +712,26 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_MOUSEMOVE if wp.0 & 0x1 != 0 => {
             // the button is down: dragging icons, or drawing the selection rectangle
             let (x, y) = dip(lp);
+            // dragged icons over another window: hand them to Windows' drag and drop, so any app can take
+            // them (Explorer does the same: the files travel as the shell's own data object)
+            let mut sp = POINT::default();
+            let _ = GetCursorPos(&mut sp);
+            let over = GetAncestor(WindowFromPoint(sp), GA_ROOT);
+            let leaving = !over.is_invalid() && over != hwnd && ST.with(|s| s.borrow().drag.is_some());
+            if leaving {
+                let paths: Vec<String> = ST.with(|s| {
+                    let mut st = s.borrow_mut();
+                    st.press = None;
+                    st.drag = None;
+                    st.sel.iter().filter_map(|&i| st.items.get(i)).filter(|it| !it.parse.starts_with("::")).map(|it| it.parse.clone()).collect()
+                });
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+                present(hwnd);
+                if !paths.is_empty() {
+                    crate::files::drag_out(hwnd, &paths);
+                }
+                return LRESULT(0);
+            }
             let changed = ST.with(|s| {
                 let mut st = s.borrow_mut();
                 let Some((px, py, on)) = st.press else { return false };

@@ -856,7 +856,9 @@ impl windows::Win32::System::Ole::IDropSource_Impl for DragSource_Impl {
 
 /// Drag these items out: to another folder here, to Windows' Explorer, the desktop, or any app that
 /// takes files. The shell's own data object carries them, so every target understands it.
-unsafe fn drag_out(hwnd: HWND, paths: &[String]) {
+pub(crate) unsafe fn drag_out(hwnd: HWND, paths: &[String]) {
+    // DoDragDrop needs OLE on this thread (CoInitialize is not enough); harmless if it is already up
+    let _ = windows::Win32::System::Ole::OleInitialize(None);
     let mut pidls = Vec::new();
     for t in paths {
         let mut pidl = std::ptr::null_mut();

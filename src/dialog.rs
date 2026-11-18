@@ -27,6 +27,7 @@ const TITLE_H: f32 = 28.0;
 const BTN_H: f32 = 32.0;
 const BAR_H: f32 = BTN_H + 2.0 * PAD;
 const GAP: f32 = 8.0;
+const EDIT_H: f32 = 32.0; // the text box of ask_text (WinUI TextBox: 32 tall, 4 rounded, accent underline)
 
 #[derive(Default)]
 struct St {
@@ -39,6 +40,8 @@ struct St {
     hover: Option<usize>,
     down: Option<usize>,
     done: Option<Option<usize>>,
+    edit: isize,  // ask_text's text box (a child EDIT), 0 for none
+    edit_y: f32,  // its top (DIPs)
     rt: Option<ID2D1DCRenderTarget>,
     dw: Option<IDWriteFactory>,
 }
@@ -55,8 +58,8 @@ pub fn button_rects(n: usize, h: f32) -> Vec<D2D_RECT_F> {
     }).collect()
 }
 
-fn height(body_h: f32) -> f32 {
-    PAD + TITLE_H + 12.0 + body_h + PAD + BAR_H
+fn height(body_h: f32, edit: bool) -> f32 {
+    PAD + TITLE_H + 12.0 + body_h + if edit { 12.0 + EDIT_H } else { 0.0 } + PAD + BAR_H
 }
 
 unsafe fn body_layout(dw: &IDWriteFactory, body: &str) -> windows::core::Result<IDWriteTextLayout> {
@@ -78,6 +81,13 @@ unsafe fn draw(st: &St, h: f32) -> windows::core::Result<()> {
     rt.DrawText(&utf16(&st.title), &title, &rect(PAD, PAD - 2.0, W - PAD, PAD + TITLE_H), &b(0xFFFFFF)?, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
     let body = body_layout(&dw, &st.body)?;
     rt.DrawTextLayout(windows_numerics::Vector2 { X: PAD, Y: PAD + TITLE_H + 12.0 }, &body, &b(0xFFFFFF)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
+    if st.edit != 0 {
+        // the text box frame: the EDIT itself sits inside it
+        let r = rect(PAD, st.edit_y, W - PAD, st.edit_y + EDIT_H);
+        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 4.0, radiusY: 4.0 }, &b(0x1F1F1F)?);
+        rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5), radiusX: 4.0, radiusY: 4.0 }, &b(0x3A3A3A)?, 1.0, None);
+        rt.FillRectangle(&rect(r.left + 1.0, r.bottom - 2.0, r.right - 1.0, r.bottom), &b(0x4CC2FF)?);
+    }
     let label = dw.CreateTextFormat(w!("Segoe UI Variable Text"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 14.0, w!("en-us"))?;
     label.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
     label.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
@@ -188,19 +198,42 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             LRESULT(0)
         }
         WM_CLOSE => { with(|st| st.done = Some(None)); LRESULT(0) }
+        WM_CTLCOLOREDIT => {
+            static BRUSH: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+            let dc = HDC(wp.0 as *mut _);
+            SetTextColor(dc, COLORREF(0xFFFFFF));
+            SetBkColor(dc, COLORREF(0x1F1F1F));
+            if BRUSH.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                BRUSH.store(CreateSolidBrush(COLORREF(0x1F1F1F)).0 as isize, std::sync::atomic::Ordering::Relaxed);
+            }
+            LRESULT(BRUSH.load(std::sync::atomic::Ordering::Relaxed))
+        }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
 
 /// Show the dialog and wait. `default` is the accent button that Enter presses at first.
 pub unsafe fn ask(owner: Option<HWND>, title: &str, body: &str, buttons: &[&str], default: usize) -> Option<usize> {
-    let Ok(dw) = DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) else { return None };
+    run(owner, title, body, buttons, default, None).0
+}
+
+/// The same with a text box under the text, holding `initial` (all selected): the typed text when the
+/// first button (or Enter) is pressed, None for Cancel / Esc.
+pub unsafe fn ask_text(owner: Option<HWND>, title: &str, body: &str, initial: &str, ok: &str) -> Option<String> {
+    match run(owner, title, body, &[ok, "Cancel"], 0, Some(initial)) {
+        (Some(0), Some(s)) => Some(s),
+        _ => None,
+    }
+}
+
+unsafe fn run(owner: Option<HWND>, title: &str, body: &str, buttons: &[&str], default: usize, text: Option<&str>) -> (Option<usize>, Option<String>) {
+    let Ok(dw) = DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) else { return (None, None) };
     let mut m = DWRITE_TEXT_METRICS::default();
     if let Ok(l) = body_layout(&dw, body) { let _ = l.GetMetrics(&mut m); }
     let body_h = m.height.ceil();
     let prev = ST.with(|s| s.borrow_mut().replace(St {
         title: title.into(), body: body.into(), buttons: buttons.iter().map(|b| b.to_string()).collect(),
-        default, focus: default, dw: Some(dw), ..Default::default()
+        default, focus: default, dw: Some(dw), edit_y: PAD + TITLE_H + 12.0 + body_h + 12.0, ..Default::default()
     }));
     let inst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap_or_default();
     let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst.into(), lpszClassName: w!("shellbits_dialog"), hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() };
@@ -212,13 +245,22 @@ pub unsafe fn ask(owner: Option<HWND>, title: &str, body: &str, buttons: &[&str]
         let _ = GetWindowRect(o, &mut area);
     }
     let sc = crate::flyout::primary_scale();
-    let (pw, ph) = ((W * sc).round() as i32, (height(body_h) * sc).round() as i32);
+    let (pw, ph) = ((W * sc).round() as i32, (height(body_h, text.is_some()) * sc).round() as i32);
     let (x, y) = ((area.left + area.right - pw) / 2, (area.top + area.bottom - ph) / 2);
     let ex = if owner.is_none() { WS_EX_TOPMOST | WS_EX_DLGMODALFRAME } else { WS_EX_DLGMODALFRAME };
     let Ok(hwnd) = CreateWindowExW(ex, w!("shellbits_dialog"), &windows::core::HSTRING::from(title), WS_POPUP, x, y, pw, ph, owner, None, Some(inst.into()), None) else {
         ST.with(|s| *s.borrow_mut() = prev);
-        return None;
+        return (None, None);
     };
+    if let Some(initial) = text {
+        let ey = PAD + TITLE_H + 12.0 + body_h + 12.0;
+        let e = CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), &windows::core::HSTRING::from(initial), WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            ((PAD + 11.0) * sc) as i32, ((ey + 7.0) * sc) as i32, ((W - 2.0 * PAD - 22.0) * sc) as i32, (18.0 * sc) as i32, Some(hwnd), None, Some(inst.into()), None).unwrap_or_default();
+        let font = CreateFontW(-(14.0 * sc) as i32, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI Variable Text"));
+        SendMessageW(e, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+        SendMessageW(e, 0x00B1 /* EM_SETSEL */, Some(WPARAM(0)), Some(LPARAM(-1)));
+        with(|st| st.edit = e.0 as isize);
+    }
     let dark: i32 = 1;
     let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const _, 4);
     let round = DWMWCP_ROUND;
@@ -228,7 +270,8 @@ pub unsafe fn ask(owner: Option<HWND>, title: &str, body: &str, buttons: &[&str]
     if let Some(o) = owner { let _ = EnableWindow(o, false); }
     let _ = ShowWindow(hwnd, SW_SHOW);
     crate::flyout::force_foreground(hwnd);
-    let _ = SetFocus(Some(hwnd));
+    let edit = HWND(with(|st| st.edit).unwrap_or(0) as *mut _);
+    let _ = SetFocus(Some(if edit.is_invalid() { hwnd } else { edit }));
     let mut msg = MSG::default();
     let result = loop {
         if let Some(Some(r)) = with(|st| st.done) {
@@ -238,13 +281,24 @@ pub unsafe fn ask(owner: Option<HWND>, title: &str, body: &str, buttons: &[&str]
             PostQuitMessage(msg.wParam.0 as i32); // pass the quit on to the outer loop
             break None;
         }
+        // in the text box, Enter presses the default button and Esc cancels, as in a WinUI dialog
+        if !edit.is_invalid() && msg.hwnd == edit && msg.message == WM_KEYDOWN && (msg.wParam.0 == 0x0D || msg.wParam.0 == 0x1B) {
+            let enter = msg.wParam.0 == 0x0D;
+            with(|st| st.done = Some(if enter { Some(st.default) } else { None }));
+            continue;
+        }
         let _ = TranslateMessage(&msg);
         DispatchMessageW(&msg);
     };
+    let typed = (!edit.is_invalid()).then(|| {
+        let mut buf = [0u16; 512];
+        let n = GetWindowTextW(edit, &mut buf) as usize;
+        String::from_utf16_lossy(&buf[..n])
+    });
     if let Some(o) = owner { let _ = EnableWindow(o, true); let _ = SetForegroundWindow(o); }
     let _ = DestroyWindow(hwnd);
     ST.with(|s| *s.borrow_mut() = prev);
-    result
+    (result, typed)
 }
 
 /// `--snapshot-dialog out.bmp [keys]`: the dialog drawn off-screen at 100% (keys: k = focus ring on Cancel).
@@ -255,7 +309,7 @@ pub unsafe fn snapshot(out: &str, keys: &str) -> windows::core::Result<()> {
 Visual Studio Code";
     let mut m = DWRITE_TEXT_METRICS::default();
     body_layout(&dw, body)?.GetMetrics(&mut m)?;
-    let h = height(m.height.ceil());
+    let h = height(m.height.ceil(), false);
     let (w, hh) = (W as i32, h.round() as i32);
     let f: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
     let props = D2D1_RENDER_TARGET_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE }, r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE, ..Default::default() };

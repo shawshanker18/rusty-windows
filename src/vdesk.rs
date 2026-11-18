@@ -167,6 +167,35 @@ pub unsafe fn close(k: usize) {
     crate::taskbar::refresh_soon();
 }
 
+/// Task View's "Move to": window `h` goes to desktop `k` (None = a new one), out of sight if that is not
+/// the desktop you are on.
+pub unsafe fn move_window(h: isize, k: Option<usize>) {
+    {
+        let mut d = DESKS.lock().unwrap();
+        ensure(&mut d);
+        let k = match k {
+            Some(k) if k < d.names.len() => k,
+            Some(_) => return,
+            None => {
+                let mut n = d.names.len() + 1;
+                while d.names.iter().any(|x| *x == format!("Desktop {n}")) {
+                    n += 1;
+                }
+                d.names.push(format!("Desktop {n}"));
+                d.names.len() - 1
+            }
+        };
+        if k == d.cur {
+            return;
+        }
+        d.away.retain(|w| w.0 != h);
+        d.away.push((h, k));
+        save(&d);
+    }
+    let _ = ShowWindowAsync(HWND(h as *mut _), SW_HIDE);
+    crate::taskbar::refresh_soon();
+}
+
 /// Rename desktop `k`.
 pub fn rename(k: usize, name: &str) {
     let mut d = DESKS.lock().unwrap();

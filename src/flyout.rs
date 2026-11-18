@@ -811,7 +811,11 @@ pub unsafe fn show_painted(h: windows::Win32::Foundation::HWND, cmd: windows::Wi
     if fresh {
         let _ = windows::Win32::Graphics::Gdi::RedrawWindow(Some(h), None, None, windows::Win32::Graphics::Gdi::RDW_INVALIDATE | windows::Win32::Graphics::Gdi::RDW_UPDATENOW | windows::Win32::Graphics::Gdi::RDW_ALLCHILDREN);
         let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+        // painted while cloaked; now hide, uncloak and show again so DWM plays Windows' own open animation
+        // (it skips it for a window that appears by uncloaking) - with the content already there
+        let _ = ShowWindow(h, SW_HIDE);
         cloak(h, false);
+        let _ = ShowWindow(h, cmd);
     }
 }
 
