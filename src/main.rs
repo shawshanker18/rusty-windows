@@ -531,7 +531,7 @@ fn main() -> windows::core::Result<()> {
             if let Some(i) = args.iter().position(|a| a == "--files") {
                 // `--files <folder>` opens that folder; without one, the last folder (or your user folder)
                 match args.get(i + 1) {
-                    Some(path) => files::request(path),
+                    Some(path) => files::request(path), // also brings the window up
                     None => {
                         if let Ok(f) = FindWindowW(w!("shellbits_flyout"), None) {
                             let _ = PostMessageW(Some(f), WM_HOTKEY, WPARAM(FILES_ID as usize), LPARAM(0));

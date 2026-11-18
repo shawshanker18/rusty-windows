@@ -803,6 +803,8 @@ pub unsafe fn cloak(h: windows::Win32::Foundation::HWND, on: bool) {
 /// appears (or animates in) as an empty frame before its first paint.
 pub unsafe fn show_painted(h: windows::Win32::Foundation::HWND, cmd: windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD) {
     use windows::Win32::UI::WindowsAndMessaging::*;
+    // a window minimised to the taskbar comes back up, as reopening an app does in Windows
+    let cmd = if IsIconic(h).as_bool() && cmd == SW_SHOW { SW_RESTORE } else { cmd };
     let fresh = !IsWindowVisible(h).as_bool();
     if fresh {
         cloak(h, true);
