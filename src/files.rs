@@ -1750,6 +1750,8 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let inst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).map(|m| HINSTANCE(m.0)).ok();
             let e = CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), w!(""), WS_CHILD | WINDOW_STYLE(ES_AUTOHSCROLL as u32), 0, 0, 10, 10, Some(hwnd), None, inst, None).unwrap_or_default();
             let se = CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), w!(""), WS_CHILD | WINDOW_STYLE(ES_AUTOHSCROLL as u32), 0, 0, 10, 10, Some(hwnd), None, inst, None).unwrap_or_default();
+            // the address box suggests folders and paths as you type (Windows' own autocomplete list)
+            let _ = windows::Win32::UI::Shell::SHAutoComplete(e, windows::Win32::UI::Shell::SHACF_FILESYS_DIRS | windows::Win32::UI::Shell::SHACF_FILESYSTEM | windows::Win32::UI::Shell::SHACF_AUTOSUGGEST_FORCE_ON | windows::Win32::UI::Shell::SHACF_AUTOAPPEND_FORCE_OFF);
             SEARCH.store(se.0 as isize, Relaxed);
             let font = CreateFontW(-(13.0 * s) as i32, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI Variable Text"));
             SendMessageW(e, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));

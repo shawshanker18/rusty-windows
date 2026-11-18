@@ -236,6 +236,7 @@ const OPEN: usize = 2;
 const SAVE: usize = 3;
 const SAVE_AS: usize = 4;
 const EXIT: usize = 5;
+const PRINT: usize = 6;
 const UNDO: usize = 10;
 const CUT: usize = 11;
 const COPY: usize = 12;
@@ -319,6 +320,65 @@ thread_local! {
 
 fn name(path: &Option<String>) -> String {
     path.as_ref().and_then(|p| std::path::Path::new(p).file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Untitled".into())
+}
+
+/// Lines as printed: long ones broken at `cols` characters (the printer page has no word wrap of its own).
+pub fn print_lines(text: &str, cols: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.replace("\r\n", "\n").split('\n') {
+        let chars: Vec<char> = line.chars().collect();
+        if chars.is_empty() {
+            out.push(String::new());
+        }
+        for chunk in chars.chunks(cols.max(1)) {
+            out.push(chunk.iter().collect());
+        }
+    }
+    out
+}
+
+/// File > Print (Ctrl+P): Windows' print dialog, then the text in Consolas 10 pt with 1-inch margins and
+/// the file name + page number at the foot of each page, like Notepad.
+unsafe fn print(hwnd: HWND) {
+    use windows::Win32::Storage::Xps::{EndDoc, EndPage, StartDocW, StartPage, DOCINFOW};
+    use windows::Win32::UI::Controls::Dialogs::{PrintDlgW, PD_RETURNDC, PD_NOSELECTION, PD_NOPAGENUMS, PRINTDLGW};
+    let edit = ST.with(|st| st.borrow().as_ref().map(|s| s.edit)).unwrap_or_default();
+    let title = ST.with(|st| st.borrow().as_ref().map(|s| name(&s.path))).unwrap_or_default();
+    let text = String::from_utf16_lossy(&edit_text(edit));
+    let mut pd = PRINTDLGW { lStructSize: size_of::<PRINTDLGW>() as u32, hwndOwner: hwnd, Flags: PD_RETURNDC | PD_NOSELECTION | PD_NOPAGENUMS, ..Default::default() };
+    if !PrintDlgW(&mut pd).as_bool() || pd.hDC.is_invalid() {
+        return;
+    }
+    let dc = pd.hDC;
+    let (dpx, dpy) = (GetDeviceCaps(Some(dc), LOGPIXELSX), GetDeviceCaps(Some(dc), LOGPIXELSY));
+    let (pw, ph) = (GetDeviceCaps(Some(dc), HORZRES), GetDeviceCaps(Some(dc), VERTRES));
+    let font = CreateFontW(-(10 * dpy / 72), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, 0, w!("Consolas"));
+    let old = SelectObject(dc, font.into());
+    let mut tm = TEXTMETRICW::default();
+    let _ = GetTextMetricsW(dc, &mut tm);
+    let (mx, my) = (dpx, dpy); // one inch
+    let line_h = tm.tmHeight + tm.tmExternalLeading;
+    let cols = ((pw - 2 * mx) / tm.tmAveCharWidth.max(1)).max(10) as usize;
+    let per_page = ((ph - 2 * my - 2 * line_h) / line_h.max(1)).max(1) as usize;
+    let lines = print_lines(&text, cols);
+    let doc_name = HSTRING::from(title.as_str());
+    let di = DOCINFOW { cbSize: size_of::<DOCINFOW>() as i32, lpszDocName: PCWSTR(doc_name.as_ptr()), ..Default::default() };
+    if StartDocW(dc, &di) > 0 {
+        for (page, chunk) in lines.chunks(per_page).enumerate() {
+            let _ = StartPage(dc);
+            for (i, l) in chunk.iter().enumerate() {
+                let w: Vec<u16> = l.encode_utf16().collect();
+                let _ = TextOutW(dc, mx, my + i as i32 * line_h, &w);
+            }
+            let foot: Vec<u16> = format!("{title}    Page {}", page + 1).encode_utf16().collect();
+            let _ = TextOutW(dc, mx, ph - my, &foot);
+            let _ = EndPage(dc);
+        }
+        let _ = EndDoc(dc);
+    }
+    SelectObject(dc, old);
+    let _ = DeleteObject(font.into());
+    let _ = DeleteDC(dc);
 }
 
 unsafe fn edit_text(edit: HWND) -> Vec<u16> {
@@ -841,6 +901,7 @@ unsafe fn command(hwnd: HWND, id: usize) {
         }
         SAVE => _ = save(hwnd, false),
         SAVE_AS => _ = save(hwnd, true),
+        PRINT => print(hwnd),
         EXIT => _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)),
         UNDO => to_edit(EM_UNDO, 0, 0),
         CUT => to_edit(WM_CUT, 0, 0),
@@ -938,7 +999,7 @@ unsafe fn open_menu(hwnd: HWND, which: usize) {
     let s = GetDpiForWindow(hwnd) as f32 / 96.0;
     let (status, wrap) = ST.with(|st| st.borrow().as_ref().map(|s| (s.status, s.wrap))).unwrap_or((true, true));
     let items: &[(&str, usize)] = match which {
-        0 => &[("New tab\tCtrl+N", NEW), ("Open\tCtrl+O", OPEN), ("Save\tCtrl+S", SAVE), ("Save as\tCtrl+Shift+S", SAVE_AS), ("", 0), ("Close tab\tCtrl+W", CLOSE_TAB), ("Exit", EXIT)],
+        0 => &[("New tab\tCtrl+N", NEW), ("Open\tCtrl+O", OPEN), ("Save\tCtrl+S", SAVE), ("Save as\tCtrl+Shift+S", SAVE_AS), ("", 0), ("Close tab\tCtrl+W", CLOSE_TAB), ("", 0), ("Print\tCtrl+P", PRINT), ("", 0), ("Exit", EXIT)],
         1 => &[("Undo\tCtrl+Z", UNDO), ("", 0), ("Cut\tCtrl+X", CUT), ("Copy\tCtrl+C", COPY), ("Paste\tCtrl+V", PASTE), ("Delete\tDel", DELETE), ("", 0), ("Find\tCtrl+F", FIND), ("Find next\tF3", FIND_NEXT), ("Find previous\tShift+F3", FIND_PREV), ("Replace\tCtrl+H", REPLACE), ("Go to\tCtrl+G", GOTO), ("Match case", MATCH_CASE), ("Whole word", WHOLE_WORD), ("", 0), ("Select all\tCtrl+A", SELECT_ALL), ("Time/Date\tF5", TIME_DATE)],
         _ => &[("Zoom in\tCtrl+Plus", ZOOM_IN), ("Zoom out\tCtrl+Minus", ZOOM_OUT), ("Restore default zoom\tCtrl+0", ZOOM_RESET), ("", 0), ("Word wrap", WRAP), ("Status bar", STATUS_BAR), ("Spell check", SPELL), ("", 0), ("Font...", FONT)],
     };
@@ -1307,6 +1368,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             (b'O', false) => OPEN,
             (b'S', false) => SAVE,
             (b'S', true) => SAVE_AS,
+            (b'P', false) => PRINT,
             (0xBB | 0x6B, _) => ZOOM_IN,
             (0xBD | 0x6D, _) => ZOOM_OUT,
             (b'0', false) => ZOOM_RESET,
@@ -1621,6 +1683,11 @@ pub unsafe fn show(inst: HINSTANCE, path: Option<String>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn printed_lines_break_long_ones() {
+        assert_eq!(super::print_lines("ab\r\n\r\nabcdef", 4), vec!["ab", "", "abcd", "ef"]);
+    }
+
     #[test]
     fn find_options_and_words() {
         let u = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
