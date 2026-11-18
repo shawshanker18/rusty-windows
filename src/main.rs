@@ -313,7 +313,9 @@ fn main() -> windows::core::Result<()> {
         std::panic::set_hook(Box::new(|info| {
             use std::io::Write;
             if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(std::env::temp_dir().join("shellbits-crashes.txt")) {
-                let _ = writeln!(f, "panic: {info}");
+                let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+                let args: Vec<String> = std::env::args().skip(1).collect();
+                let _ = writeln!(f, "{:04}-{:02}-{:02} {:02}:{:02}:{:02} [{}] panic: {info}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, args.join(" "));
             }
         }));
         flyout::dark_menus();
