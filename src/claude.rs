@@ -1287,7 +1287,17 @@ pub struct AppInfo {
     pub last: u64,      // last activity, seconds
     pub effort: String, // the effort the app ran it with ("" unknown)
     pub mode: String,   // its permission mode ("" unknown)
+    pub git: String,    // the first folder its shell worked in that is a git repository ("" none)
 }
+
+/// The app's Environment panel names the git repository the session's shell has worked in (its
+/// shellFolders, in order): the first one that holds a .git.
+pub fn first_git(folders: &[String]) -> String {
+    folders.iter().find(|f| std::path::Path::new(f).join(".git").exists()).cloned().unwrap_or_default()
+}
+
+/// Session id -> that git folder.
+static APP_GIT: Mutex<Option<std::collections::HashMap<String, String>>> = Mutex::new(None);
 
 /// Session id -> (effort, permission mode) the desktop app last used for it.
 static APP_MODES: Mutex<Option<std::collections::HashMap<String, (String, String)>>> = Mutex::new(None);
@@ -1308,6 +1318,7 @@ pub fn parse_app_session(json: &str) -> Option<(String, AppInfo)> {
         last: v["lastActivityAt"].as_u64().unwrap_or(0) / 1000,
         effort: text(&v["effort"]),
         mode: text(&v["permissionMode"]),
+        git: first_git(&v["shellFolders"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect::<Vec<_>>()).unwrap_or_default()),
     }))
 }
 
@@ -1384,8 +1395,13 @@ static STARRED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Make the list say what the real app's sidebar says: its titles, its project folders, its pins,
 /// newest activity first, archived ones left out. Sessions the app does not know keep their own details
 /// and come after.
-pub fn overlay(mut list: Vec<SessionInfo>, app: &std::collections::HashMap<String, AppInfo>) -> (Vec<SessionInfo>, Vec<String>) {
+pub fn overlay(mut list: Vec<SessionInfo>, app: &std::collections::HashMap<String, AppInfo>, now: u64) -> (Vec<SessionInfo>, Vec<String>) {
     list.retain(|s| !app.get(&s.id).is_some_and(|a| a.archived));
+    // the real sidebar lists the app's own sessions only; command-line sessions it does not know stay out,
+    // except ones active in the last 2 hours (a session this window just started is not lost)
+    if !app.is_empty() {
+        list.retain(|s| app.contains_key(&s.id) || now.saturating_sub(s.modified) < 7200);
+    }
     for s in &mut list {
         if let Some(a) = app.get(&s.id) {
             if !a.title.is_empty() {
@@ -1428,7 +1444,9 @@ pub fn scan_sessions() -> Vec<SessionInfo> {
     let app = app_sessions();
     *STATUS.lock().unwrap() = Some(app.iter().map(|(id, a)| (id.clone(), a.status.clone())).collect());
     *APP_MODES.lock().unwrap() = Some(app.iter().map(|(id, a)| (id.clone(), (a.effort.clone(), a.mode.clone()))).collect());
-    let (out, starred) = overlay(out, &app);
+    *APP_GIT.lock().unwrap() = Some(app.iter().filter(|(_, a)| !a.git.is_empty()).map(|(id, a)| (id.clone(), a.git.clone())).collect());
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let (out, starred) = overlay(out, &app, now);
     *STARRED.lock().unwrap() = starred;
     out
 }
@@ -2487,13 +2505,19 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     let hits_before_side = hits.len();
     rt.PushAxisAlignedClip(&rect(0.0, TOP, side(), ch), D2D1_ANTIALIAS_MODE_ALIASED);
     let mut y = TOP + 7.0;
-    for (icon_name, label, act) in [("plus", "New", Act::New), ("search", "Search", Act::Search), ("copy", "Artifacts", Act::Web(0)), ("clock", "Scheduled", Act::Web(1)), ("briefcase", "Customize", Act::Web(2))] {
+    for (icon_name, label, act) in [("plus", "New", Act::New), ("search", "Search", Act::Search), ("folder", "Projects", Act::Web(3)), ("copy", "Artifacts", Act::Web(0)), ("clock", "Scheduled", Act::Web(1)), ("briefcase", "Plugins", Act::Web(2))] {
         let r = rect(8.0, y, side() - 8.0, y + 32.0);
         if hov(act) {
             rt.FillRoundedRectangle(&rrect(r, 6.0), &b(C_HOVER)?);
         }
         lucide(rt, icon_name, rect(16.0, y, 36.0, y + 32.0), 18.0, &white);
         txt(label, &g.side, rect(44.0, y, side() - 16.0, y + 32.0), &white);
+        if label == "Projects" {
+            // the app's "Beta" badge: a small rounded grey pill after the label
+            let bx = 44.0 + 54.0;
+            rt.FillRoundedRectangle(&rrect(rect(bx, y + 8.0, bx + 34.0, y + 24.0), 4.0), &b(0x2E2E2E)?);
+            txt("Beta", &g.small, rect(bx + 6.0, y + 8.0, bx + 34.0, y + 24.0), &dim);
+        }
         hits.push((r, act));
         y += 34.0;
     }
@@ -2507,14 +2531,14 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     // every session is listed; the list scrolls with the mouse wheel when it is taller than the sidebar
     let (list_top, list_bot) = (y, ch - 60.0);
     // a group whose heading was clicked is folded: just its heading shows
-    let open_rows = |g: &(String, Vec<usize>)| if ui.folded.contains(&g.0) { 0 } else { g.1.len() };
-    let content: f32 = groups.iter().map(|g| 40.0 + open_rows(g) as f32 * 34.0).sum();
+    let open_rows = |g: &(String, Vec<usize>)| if is_folded(&ui.folded, &g.0) { 0 } else { g.1.len() };
+    let content: f32 = groups.iter().map(|g| (if open_rows(g) == 0 { 36.0 } else { 40.0 }) + open_rows(g) as f32 * 34.0).sum();
     ui.side_scroll = ui.side_scroll.clamp(0.0, (content - (list_bot - list_top)).max(0.0));
     y -= ui.side_scroll;
     rt.PushAxisAlignedClip(&rect(0.0, list_top, side(), list_bot), D2D1_ANTIALIAS_MODE_ALIASED);
     let mut group_names = Vec::new();
     for (name, items) in groups.iter() {
-        let folded = ui.folded.contains(name);
+        let folded = is_folded(&ui.folded, name);
         if y + 30.0 > list_top && y < list_bot {
             txt(&format!("{name}  {}", if folded { '\u{203a}' } else { '\u{2304}' }), &g.small, rect(18.0, y, side() - 16.0, y + 28.0), &dim);
             hits.push((rect(8.0, y.max(list_top), side() - 8.0, (y + 28.0).min(list_bot)), Act::Fold(group_names.len())));
@@ -2572,7 +2596,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             hits.push((r, Act::Session(i)));
             y += 34.0;
         }
-        y += 10.0;
+        y += if folded { 6.0 } else { 10.0 }; // folded headings sit 36 apart, as in the app
     }
     rt.PopAxisAlignedClip();
     // thin scroll bar at the sidebar's right edge when the list is longer than the space
@@ -2784,26 +2808,33 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             rt.FillRoundedRectangle(&rrect(row(1), 5.0), &b(C_HOVER)?);
         }
         lucide(rt, "folder", icon(row(1)), 18.0, &soft);
-        // a session in the app's own scratch area has no folder of its own yet
-        let folder = if set.folder.contains("scratch-workspaces") { "Choose folder\u{2026}".to_string() } else { set.folder.rsplit(['\\', '/']).find(|p| !p.is_empty()).unwrap_or(&set.folder).to_string() };
-        let folder = match git_branch(&set.folder) {
-            Some(br) => format!("{folder}  \u{2387} {br}"),
-            None => folder,
-        };
+        // the folder the app names: the git repository the session's shell worked in, else the session's
+        // own folder; a scratch session with neither has no folder yet
+        let git = set.session.as_ref().and_then(|id| APP_GIT.lock().unwrap().as_ref().and_then(|m| m.get(id).cloned()));
+        let place = git.clone().unwrap_or_else(|| set.folder.clone());
+        let folder = if git.is_none() && set.folder.contains("scratch-workspaces") { "Choose folder\u{2026}".to_string() } else { place.rsplit(['\\', '/']).find(|p| !p.is_empty()).unwrap_or(&place).to_string() };
         txt(&folder, &g.side, label(row(1)), &white);
         hits.push((row(1), Act::Folder));
-        lucide(rt, "monitor", icon(row(2)), 18.0, &soft);
-        txt("Remote Control", &g.side, label(row(2)), &white);
+        // its branch on a row of its own, as the app shows it
+        let branch = git_branch(&place);
+        let dy = if branch.is_some() { 32.0 } else { 0.0 };
+        if let Some(br) = &branch {
+            lucide(rt, "git-branch", icon(row(2)), 18.0, &soft);
+            txt(br, &g.side, label(row(2)), &white);
+        }
+        let rc_row = if branch.is_some() { 3 } else { 2 };
+        lucide(rt, "monitor", icon(row(rc_row)), 18.0, &soft);
+        txt("Remote Control", &g.side, label(row(rc_row)), &white);
         // on: the helper is restarted with --remote-control, so claude.ai/code and the app can drive it
         let on = REMOTE.load(Relaxed);
-        let sw = rect(cw - 45.0, TOP + 112.0, cw - 17.0, TOP + 128.0);
+        let sw = rect(cw - 45.0, TOP + 112.0 + dy, cw - 17.0, TOP + 128.0 + dy);
         rt.FillRoundedRectangle(&rrect(sw, 8.0), &b(if on { C_BLUE } else { 0x4A4A4A })?);
         rt.FillEllipse(&D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: if on { sw.right - 8.0 } else { sw.left + 8.0 }, Y: sw.top + 8.0 }, radiusX: 5.0, radiusY: 5.0 }, &white);
-        hits.push((row(2), Act::Remote));
+        hits.push((row(rc_row), Act::Remote));
 
-        rt.FillRectangle(&rect(x + 16.0, TOP + 144.0, cw - 16.0, TOP + 145.0), &b(C_LINE)?);
+        rt.FillRectangle(&rect(x + 16.0, TOP + 144.0 + dy, cw - 16.0, TOP + 145.0 + dy), &b(C_LINE)?);
         // Context: how full, tokens in use against the window, a bar, then what it is made of
-        txt("Context", &g.small, rect(x + 17.0, TOP + 157.0, cw - 16.0, TOP + 179.0), &white);
+        txt("Context", &g.small, rect(x + 17.0, TOP + 157.0 + dy, cw - 16.0, TOP + 179.0 + dy), &white);
         if let Some(id) = set.session.as_ref() {
             if std::env::var_os("SHELLBITS_SNAPSHOT").is_none() {
                 if REPORT_ASKED.lock().unwrap().as_str() != id.as_str() {
@@ -2821,12 +2852,12 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             (None, Some((used, window))) => { let (m, k) = context_parts(&set.folder); breakdown(used, window, m, k).into_iter().map(|(c, n, t)| (c, n.to_string(), t)).collect() }
             _ => Vec::new(),
         };
-        txt(&pct.map(|p| format!("{p:.0}% used")).unwrap_or_else(|| "\u{2013}".into()), &g.small, rect(x + 17.0, TOP + 187.0, cw - 130.0, TOP + 209.0), &white);
+        txt(&pct.map(|p| format!("{p:.0}% used")).unwrap_or_else(|| "\u{2013}".into()), &g.small, rect(x + 17.0, TOP + 187.0 + dy, cw - 130.0, TOP + 209.0 + dy), &white);
         if let Some((used, window)) = use_ {
             let t = format!("{} / {}", tokens(used), tokens(window));
-            txt(&t, &g.small, rect(cw - 16.0 - measure(g, &t) - 2.0, TOP + 187.0, cw - 8.0, TOP + 209.0), &soft);
+            txt(&t, &g.small, rect(cw - 16.0 - measure(g, &t) - 2.0, TOP + 187.0 + dy, cw - 8.0, TOP + 209.0 + dy), &soft);
         }
-        let bar = rect(x + 17.0, TOP + 212.0, cw - 16.0, TOP + 215.0);
+        let bar = rect(x + 17.0, TOP + 212.0 + dy, cw - 16.0, TOP + 215.0 + dy);
         rt.FillRoundedRectangle(&rrect(bar, 1.5), &b(0x3A3A3A)?);
         if let Some((used, window)) = use_ {
             // one segment per row, in the row's colour, like the app's bar
@@ -2843,7 +2874,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         } else if let Some(p) = pct {
             rt.FillRoundedRectangle(&rrect(rect(bar.left, bar.top, bar.left + (bar.right - bar.left) * p / 100.0, bar.bottom), 1.5), &b(C_BLUE)?);
         }
-        let mut py = TOP + 223.0;
+        let mut py = TOP + 223.0 + dy;
         if let Some((used, window)) = use_ {
             for (colour, name, n) in rows.iter().map(|r| (r.0, r.1.as_str(), r.2)) {
                 rt.FillRoundedRectangle(&rrect(rect(x + 18.0, py + 7.0, x + 27.0, py + 16.0), 2.0), &b(colour)?);
@@ -3324,8 +3355,10 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
 
 /// The app centres the column over the whole area right of the sidebar, unless that would run
 /// under the right panel.
-fn col_x(left: f32, full_right: f32, visible_right: f32, width: f32) -> f32 {
-    let x = ((left + full_right - width) / 2.0).round();
+fn col_x(left: f32, _full_right: f32, visible_right: f32, width: f32) -> f32 {
+    // centred between the sidebar and the right panel, as the real app does (measured 2026-11-18:
+    // message box 550-1318 = centre 934 = middle of 267..1600)
+    let x = ((left + visible_right - width) / 2.0).round();
     x.min(visible_right - 24.0 - width).max(left + 24.0)
 }
 
@@ -3454,6 +3487,12 @@ fn pins_file() -> std::path::PathBuf {
     std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("shellbits").join("claude-pins.txt")
 }
 fn pins() -> Vec<String> {
+    // the real app's Pinned group is its own starred sessions only; this window's own pins are used
+    // only when the app's records are not there
+    let starred = STARRED.lock().unwrap().clone();
+    if !starred.is_empty() {
+        return starred;
+    }
     let mut all = own_pins();
     all.extend(STARRED.lock().unwrap().iter().filter(|s| !all.contains(s)).cloned().collect::<Vec<_>>());
     all
@@ -3503,7 +3542,7 @@ fn archive(id: &str) {
 fn folder_label(cwd: &str) -> String {
     let home = std::env::var("USERPROFILE").unwrap_or_default();
     if cwd.contains("scratch-workspaces") {
-        return "This computer".into();
+        return "No folder".into();
     }
     if cwd.eq_ignore_ascii_case(&home) {
         return "Home".into();
@@ -4019,6 +4058,18 @@ fn new_session(folder: Option<String>) {
 fn folded_file() -> std::path::PathBuf {
     std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("shellbits").join("claude-folded.txt")
 }
+/// The app shows folder groups folded until opened; Pinned starts open. The set holds explicit choices:
+/// a name = folded by the user, "+name" = opened by the user.
+pub fn is_folded(set: &std::collections::HashSet<String>, name: &str) -> bool {
+    if set.contains(name) {
+        true
+    } else if set.contains(&format!("+{name}")) {
+        false
+    } else {
+        name != "Pinned"
+    }
+}
+
 fn saved_folded() -> std::collections::HashSet<String> {
     std::fs::read_to_string(folded_file()).unwrap_or_default().lines().filter(|l| !l.is_empty()).map(String::from).collect()
 }
@@ -4219,7 +4270,11 @@ unsafe fn click(hwnd: HWND, act: Act) {
         Act::Fold(i) => UI.with(|u| {
             let u = &mut *u.borrow_mut();
             if let Some(name) = u.group_names.get(i).cloned() {
-                if !u.folded.remove(&name) {
+                if is_folded(&u.folded, &name) {
+                    u.folded.remove(&name);
+                    u.folded.insert(format!("+{name}"));
+                } else {
+                    u.folded.remove(&format!("+{name}"));
                     u.folded.insert(name);
                 }
                 // kept for next time, one group name per line
@@ -4240,7 +4295,7 @@ unsafe fn click(hwnd: HWND, act: Act) {
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
         Act::Web(k) => {
-            let url = ["https://claude.ai/artifacts", "https://claude.ai/code/scheduled", "https://claude.ai/settings"][k as usize % 3];
+            let url = ["https://claude.ai/artifacts", "https://claude.ai/code/scheduled", "https://claude.ai/settings", "https://claude.ai/projects"][k as usize % 4];
             windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &windows::core::HSTRING::from(url), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
         }
         Act::Tool(k) => {
@@ -4662,9 +4717,14 @@ pub unsafe fn snapshot(path: &str) -> windows::core::Result<()> {
     let t1 = std::time::Instant::now();
     if let Some(first) = sessions.get(pick).cloned() {
         *LOG.lock().unwrap() = load_history(&first);
+        let modes = APP_MODES.lock().unwrap().as_ref().and_then(|m| m.get(&first.id).cloned());
         set_settings(|s| {
             s.folder = first.cwd.clone();
             s.session = Some(first.id.clone());
+            if let Some((effort, mode)) = &modes {
+                if !effort.is_empty() { s.effort = effort.clone(); }
+                if !mode.is_empty() { s.mode = mode.clone(); }
+            }
         });
         UI.with(|u| u.borrow_mut().selected = Some(pick));
         // SHELLBITS_CONTEXT_REPORT=1: wait for the CLI's own context report (a local command, no model call)
@@ -5170,8 +5230,9 @@ mod tests {
         app.insert(id, a);
         app.insert("gone".to_string(), AppInfo { archived: true, ..Default::default() });
         let si = |id: &str, m: u64| SessionInfo { id: id.into(), title: "old".into(), cwd: "C:/scratch".into(), modified: m };
-        let (list, starred) = overlay(vec![si("other", 9000), si("abc", 10), si("gone", 99)], &app);
-        // the app's session first with the app's title and folder; the archived one is gone; the unknown one after
+        let (list, starred) = overlay(vec![si("other", 9000), si("abc", 10), si("gone", 99), si("stale", 100)], &app, 9500);
+        // the app's session first with the app's title and folder; the archived one is gone; the recent unknown one
+        // after; the stale unknown one is not listed (the real sidebar does not show it)
         assert_eq!(list.iter().map(|s| (s.id.as_str(), s.title.as_str())).collect::<Vec<_>>(), [("abc", "Part 1"), ("other", "old")]);
         assert_eq!(list[0].cwd, "C:/Users/me/Desktop/proj");
         assert_eq!(starred, ["abc"]);
