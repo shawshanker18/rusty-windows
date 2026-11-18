@@ -30,7 +30,7 @@ const C_RIBBON: u32 = 0x2B2B2B;
 const ACCENT: u32 = 0x4CC2FF;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Tool { Pencil, Brush, Eraser, Fill, Line, Rect, Ellipse, Picker, Text }
+pub enum Tool { Pencil, Brush, Eraser, Fill, Line, Rect, Ellipse, Picker, Text, Select }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Hit { Tool(Tool), Color(usize), Size(u32), Undo, Redo, Open, Save, New }
@@ -128,6 +128,7 @@ struct State {
     canvas: Canvas,
     undo: Vec<Canvas>,
     redo: Vec<Canvas>,
+    sel: Option<(i32, i32, i32, i32)>, // Select tool: the chosen area, x0 y0 x1 y1 (x1 y1 not included)
     before: Option<Canvas>, // the picture when a shape drag started (shapes are redrawn while dragging)
     tool: Tool,
     color: u32,
@@ -144,7 +145,7 @@ struct State {
 
 impl Default for State {
     fn default() -> Self {
-        State { canvas: Canvas::new(1152, 648), undo: Vec::new(), redo: Vec::new(), before: None, tool: Tool::Brush, color: 0x000000, size: 3, last: None, start: None, file: None, dirty: false, hits: Vec::new(), hover: None, rt: None, dw: None }
+        State { canvas: Canvas::new(1152, 648), undo: Vec::new(), redo: Vec::new(), sel: None, before: None, tool: Tool::Brush, color: 0x000000, size: 3, last: None, start: None, file: None, dirty: false, hits: Vec::new(), hover: None, rt: None, dw: None }
     }
 }
 
@@ -305,6 +306,89 @@ unsafe fn put_text(c: &mut Canvas, p: (i32, i32), words: &str, color: u32, px: i
     let _ = DeleteDC(dc);
 }
 
+/// The area between two dragged corners, inside a w x h canvas (None when empty).
+pub fn sel_rect(a: (i32, i32), b: (i32, i32), w: i32, h: i32) -> Option<(i32, i32, i32, i32)> {
+    let (x0, x1) = (a.0.min(b.0).clamp(0, w), (a.0.max(b.0) + 1).clamp(0, w));
+    let (y0, y1) = (a.1.min(b.1).clamp(0, h), (a.1.max(b.1) + 1).clamp(0, h));
+    (x1 - x0 > 1 && y1 - y0 > 1).then_some((x0, y0, x1, y1))
+}
+
+/// Ctrl+A / Ctrl+C / Ctrl+X / Ctrl+V / Delete / Esc for the selection.
+unsafe fn selection_key(hwnd: HWND, k: u8, ctrl: bool) {
+    use windows::Win32::System::DataExchange::*;
+    use windows::Win32::System::Memory::*;
+    let push_undo = |s: &mut State| { let snap = s.canvas.clone(); s.undo.push(snap); if s.undo.len() > 40 { s.undo.remove(0); } s.redo.clear(); s.dirty = true; };
+    match (ctrl, k) {
+        (true, b'A') => ST.with(|s| { let mut s = s.borrow_mut(); let (w, h) = (s.canvas.w, s.canvas.h); s.sel = Some((0, 0, w, h)); s.tool = Tool::Select; }),
+        (false, 0x1B) => ST.with(|s| s.borrow_mut().sel = None),
+        (true, b'C') | (true, b'X') => {
+            let Some((x0, y0, x1, y1)) = ST.with(|s| s.borrow().sel) else { return };
+            let (w, h) = (x1 - x0, y1 - y0);
+            let px: Vec<u32> = ST.with(|s| { let s = s.borrow(); (0..h).rev().flat_map(|y| { let row = ((y0 + y) * s.canvas.w + x0) as usize; s.canvas.px[row..row + w as usize].to_vec() }).collect() });
+            if OpenClipboard(Some(hwnd)).is_ok() {
+                let _ = EmptyClipboard();
+                if let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, 40 + px.len() * 4) {
+                    let p = GlobalLock(g) as *mut u8;
+                    if !p.is_null() {
+                        let hdr = BITMAPINFOHEADER { biSize: 40, biWidth: w, biHeight: h, biPlanes: 1, biBitCount: 32, biSizeImage: (px.len() * 4) as u32, ..Default::default() };
+                        std::ptr::copy_nonoverlapping(&hdr as *const _ as *const u8, p, 40);
+                        std::ptr::copy_nonoverlapping(px.as_ptr() as *const u8, p.add(40), px.len() * 4);
+                        let _ = GlobalUnlock(g);
+                        let _ = SetClipboardData(8, Some(HANDLE(g.0))); // CF_DIB
+                    }
+                }
+                let _ = CloseClipboard();
+            }
+            if k == b'X' { selection_key(hwnd, 0x2E, false); }
+        }
+        (false, 0x2E) => ST.with(|s| {
+            let mut s = s.borrow_mut();
+            let Some((x0, y0, x1, y1)) = s.sel else { return };
+            push_undo(&mut s);
+            let w = s.canvas.w;
+            for y in y0..y1 { for x in x0..x1 { s.canvas.px[(y * w + x) as usize] = 0xFFFFFF; } }
+        }),
+        (true, b'V') => {
+            // a 24- or 32-bit picture on the clipboard, pasted at the top left (or the selection's corner), selected
+            if OpenClipboard(Some(hwnd)).is_err() { return; }
+            if let Ok(hd) = GetClipboardData(8) {
+                let g = HGLOBAL(hd.0);
+                let p = GlobalLock(g) as *const u8;
+                if !p.is_null() {
+                    let hdr = &*(p as *const BITMAPINFOHEADER);
+                    let (w, h, bpp) = (hdr.biWidth, hdr.biHeight, hdr.biBitCount);
+                    let data = p.add(hdr.biSize as usize + if hdr.biCompression == 3 { 12 } else { 0 });
+                    if (bpp == 24 || bpp == 32) && w > 0 && h != 0 {
+                        let (ah, stride) = (h.abs(), ((w * bpp as i32 / 8 + 3) & !3) as usize);
+                        ST.with(|s| {
+                            let mut s = s.borrow_mut();
+                            push_undo(&mut s);
+                            let (ox, oy) = s.sel.map(|r| (r.0, r.1)).unwrap_or((0, 0));
+                            let (cw, ch) = (s.canvas.w, s.canvas.h);
+                            for y in 0..ah {
+                                let src_row = if h > 0 { ah - 1 - y } else { y } as usize;
+                                for x in 0..w {
+                                    let (cx, cy) = (ox + x, oy + y);
+                                    if cx >= cw || cy >= ch { continue; }
+                                    let q = data.add(src_row * stride + (x * bpp as i32 / 8) as usize);
+                                    s.canvas.px[(cy * cw + cx) as usize] = (*q.add(2) as u32) << 16 | (*q.add(1) as u32) << 8 | *q as u32;
+                                }
+                            }
+                            s.sel = Some((ox, oy, (ox + w).min(cw), (oy + ah).min(ch)));
+                            s.tool = Tool::Select;
+                        });
+                    }
+                    let _ = GlobalUnlock(g);
+                }
+            }
+            let _ = CloseClipboard();
+        }
+        _ => {}
+    }
+    set_title(hwnd);
+    let _ = InvalidateRect(Some(hwnd), None, false);
+}
+
 /// Mix 0xRRGGBB `top` over `under` by `a`/255.
 pub fn blend(under: u32, top: u32, a: u32) -> u32 {
     let ch = |s: u32| { let (u, t) = ((under >> s) & 0xFF, (top >> s) & 0xFF); ((u * (255 - a) + t * a) / 255) << s };
@@ -314,6 +398,10 @@ pub fn blend(under: u32, top: u32, a: u32) -> u32 {
 /// Apply the tool at canvas point p (pressing, or dragging from the last point).
 fn stroke(s: &mut State, p: (i32, i32), first: bool) {
     let r = (s.size as i32 / 2).max(0);
+    if s.tool == Tool::Select {
+        if let Some(a) = s.start { s.sel = sel_rect(a, p, s.canvas.w, s.canvas.h); }
+        return;
+    }
     match s.tool {
         Tool::Pencil | Tool::Brush | Tool::Eraser => {
             let c = if s.tool == Tool::Eraser { 0xFFFFFF } else { s.color };
@@ -376,8 +464,8 @@ unsafe fn draw(st: &mut State, w: f32) -> windows::core::Result<()> {
     rt.FillRectangle(&rect(x + 4.0, 16.0, x + 5.0, 72.0), &b(0x454545)?);
     x += 16.0;
     // tools
-    for (t, g, label) in [(Tool::Pencil, "\u{ED63}", "Pencil"), (Tool::Brush, "\u{E790}", "Brush"), (Tool::Eraser, "\u{E75C}", "Eraser"), (Tool::Fill, "\u{E771}", "Fill"), (Tool::Picker, "\u{EF3C}", "Picker"), (Tool::Line, "\u{E738}", "Line"), (Tool::Rect, "\u{E003}", "Rectangle"), (Tool::Ellipse, "\u{EA3A}", "Ellipse"), (Tool::Text, "\u{E8D2}", "Text")] {
-        let r = rect(x, 10.0, x + 52.0, 78.0);
+    for (t, g, label) in [(Tool::Pencil, "\u{ED63}", "Pencil"), (Tool::Brush, "\u{E790}", "Brush"), (Tool::Eraser, "\u{E75C}", "Eraser"), (Tool::Fill, "\u{E771}", "Fill"), (Tool::Picker, "\u{EF3C}", "Picker"), (Tool::Line, "\u{E738}", "Line"), (Tool::Rect, "\u{E003}", "Rectangle"), (Tool::Ellipse, "\u{EA3A}", "Ellipse"), (Tool::Text, "\u{E8D2}", "Text"), (Tool::Select, "\u{EF20}", "Select")] {
+        let r = rect(x, 10.0, x + 48.0, 78.0);
         if st.tool == t {
             rt.FillRoundedRectangle(&rr(r, 6.0), &b(0x45474A)?);
             rt.FillRoundedRectangle(&rr(rect(r.left + 18.0, r.bottom - 3.0, r.right - 18.0, r.bottom), 1.5), &b(ACCENT)?);
@@ -387,7 +475,7 @@ unsafe fn draw(st: &mut State, w: f32) -> windows::core::Result<()> {
         text(g, &icons, rect(r.left, r.top + 4.0, r.right, r.top + 36.0), 0xFFFFFF)?;
         text(label, &small, rect(r.left - 4.0, r.top + 42.0, r.right + 4.0, r.bottom), 0xC8C8C8)?;
         hits.push((r, Hit::Tool(t)));
-        x += 56.0;
+        x += 50.0;
     }
     rt.FillRectangle(&rect(x + 4.0, 16.0, x + 5.0, 72.0), &b(0x454545)?);
     x += 16.0;
@@ -427,6 +515,11 @@ unsafe fn paint_canvas(st: &State, dc: HDC, s: f32, rc: RECT) {
     let bmi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: c.w, biHeight: -c.h, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
     let z = zoom();
     StretchDIBits(dc, (ox * s) as i32, (oy * s) as i32, (c.w as f32 * s * z) as i32, (c.h as f32 * s * z) as i32, 0, 0, c.w, c.h, Some(c.px.as_ptr() as *const c_void), &bmi, DIB_RGB_COLORS, SRCCOPY);
+    if let Some((x0, y0, x1, y1)) = st.sel {
+        let k = s * z;
+        let r = RECT { left: (ox * s + x0 as f32 * k) as i32, top: (oy * s + y0 as f32 * k) as i32, right: (ox * s + x1 as f32 * k) as i32, bottom: (oy * s + y1 as f32 * k) as i32 };
+        let _ = DrawFocusRect(dc, &r); // the dotted marquee
+    }
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -478,6 +571,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return LRESULT(0);
             }
             let p = to_canvas(x, y);
+            if ST.with(|s| s.borrow().tool == Tool::Select) {
+                ST.with(|s| { let mut s = s.borrow_mut(); s.start = Some(p); s.sel = None; });
+                SetCapture(hwnd);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                return LRESULT(0);
+            }
             if ST.with(|s| s.borrow().tool == Tool::Text) {
                 // Text: ask for the words, then write them at the click in the current colour and size
                 if let Some(words) = crate::dialog::ask_text(Some(hwnd), "Text", "Type the text to put on the picture.", "", "Add").filter(|w| !w.is_empty()) {
@@ -562,6 +661,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 (false, b'O') => Some(Hit::Tool(Tool::Ellipse)),
                 (false, b'I') => Some(Hit::Tool(Tool::Picker)),
                 (false, b'T') => Some(Hit::Tool(Tool::Text)),
+                (false, b'S') => Some(Hit::Tool(Tool::Select)),
+                (true, b'A') | (true, b'C') | (true, b'X') | (true, b'V') | (false, 0x2E) | (false, 0x1B) => {
+                    selection_key(hwnd, wp.0 as u8, ctrl);
+                    return LRESULT(0);
+                }
                 (false, 0xDB) => Some(Hit::Size(ST.with(|st| st.borrow().size).saturating_sub(2).max(1))),
                 (false, 0xDD) => Some(Hit::Size((ST.with(|st| st.borrow().size) + 2).min(40))),
                 _ => None,
@@ -649,5 +753,15 @@ mod text_tests {
         assert_eq!(super::blend(0xFFFFFF, 0x000000, 255), 0);
         assert_eq!(super::blend(0xFFFFFF, 0xFF0000, 0), 0xFFFFFF);
         assert_eq!(super::blend(0x000000, 0xFFFFFF, 51), 0x333333);
+    }
+}
+
+#[cfg(test)]
+mod sel_tests {
+    #[test]
+    fn areas() {
+        assert_eq!(super::sel_rect((10, 20), (5, 2), 100, 100), Some((5, 2, 11, 21)));
+        assert_eq!(super::sel_rect((-5, -5), (200, 50), 100, 100), Some((0, 0, 100, 51)));
+        assert_eq!(super::sel_rect((3, 3), (3, 3), 100, 100), None);
     }
 }
