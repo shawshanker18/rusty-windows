@@ -1079,6 +1079,11 @@ pub(crate) unsafe fn open_rust(target: &str) -> bool {
             return std::process::Command::new(exe).arg("--snip-edit").spawn().is_ok();
         }
     }
+    if matches!(low.as_str(), "mstsc" | "mstsc.exe") || low.ends_with(r"\system32\mstsc.exe") {
+        if let Ok(exe) = std::env::current_exe() {
+            return std::process::Command::new(exe).arg("--rdp").spawn().is_ok();
+        }
+    }
     if matches!(low.as_str(), "magnify" | "magnify.exe") || low.ends_with(r"\system32\magnify.exe") {
         if let Ok(exe) = std::env::current_exe() {
             return std::process::Command::new(exe).arg("--magnifier").spawn().is_ok();

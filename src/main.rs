@@ -343,6 +343,17 @@ fn main() -> windows::core::Result<()> {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             return notepad::snapshot(args.get(2).map(String::as_str).unwrap_or("notepad.bmp"), args.get(3).map(String::as_str).unwrap_or(""));
         }
+        if args.get(1).map(String::as_str) == Some("--rdp") {
+            // Remote Desktop Connection, Rust front: ask for the computer (remembered), then Windows' own client connects
+            let f = std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("shellbits").join("rdp.txt");
+            let last = std::fs::read_to_string(&f).unwrap_or_default();
+            if let Some(pc) = dialog::ask_text(None, "Remote Desktop Connection", "Computer name or address, e.g. office-pc or 192.168.1.20", last.trim(), "Connect").map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && !s.starts_with('/')) {
+                if let Some(d) = f.parent() { let _ = std::fs::create_dir_all(d); }
+                let _ = std::fs::write(&f, &pc);
+                let _ = std::process::Command::new("mstsc.exe").arg(format!("/v:{pc}")).spawn();
+            }
+            return Ok(());
+        }
         if args.get(1).map(String::as_str) == Some("--magnifier") {
             magnify::run();
             return Ok(());
