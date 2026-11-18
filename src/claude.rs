@@ -3203,23 +3203,26 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     // its avatar is the email's first letter on purple
     let (acct, plan) = account_footer();
     let email = account_email();
-    rt.FillEllipse(&D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: 28.0, Y: ch - 30.0 }, radiusX: 11.0, radiusY: 11.0 }, &b(if email.is_empty() { 0x3A3A3A } else { 0x785EE8 })?);
+    // measured from the app: the row's centre 22 px above the bottom, avatar r 10 at x 26, name at 44
+    let fy = ch - 22.0;
+    rt.FillEllipse(&D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: 26.0, Y: fy }, radiusX: 10.0, radiusY: 10.0 }, &b(if email.is_empty() { 0x3A3A3A } else { 0x785EE8 })?);
     let name = if acct.is_empty() { crate::launcher::display_name() } else { acct };
     let initial = email.chars().next().or(name.chars().next()).unwrap_or('?').to_lowercase().to_string();
-    txt(&initial, &g.small, rect(23.0, ch - 41.0, 40.0, ch - 19.0), &white);
+    let iw = measure(g, &initial);
+    txt(&initial, &g.small, rect(26.0 - iw / 2.0 - 1.0, fy - 11.0, 40.0, fy + 11.0), &white);
     let plan = plan.or_else(|| PLAN_LABEL.lock().unwrap().clone());
     let nw = measure_side(g, &name);
-    txt(&name, &g.side, rect(48.0, ch - 44.0, 220.0, ch - 16.0), &white);
+    txt(&name, &g.side, rect(44.0, fy - 14.0, 220.0, fy + 14.0), &white);
     if let Some(p) = plan {
         let p = format!("\u{00B7} {p}");
-        txt(&p, &g.small, rect(52.0 + nw, ch - 43.0, 220.0, ch - 16.0), &soft);
-        lucide(rt, "chevron-down", rect(58.0 + nw + measure(g, &p), ch - 38.0, 70.0 + nw + measure(g, &p), ch - 22.0), 12.0, &soft);
+        txt(&p, &g.small, rect(48.0 + nw, fy - 13.0, 220.0, fy + 14.0), &dim);
+        lucide(rt, "chevron-down", rect(54.0 + nw + measure(g, &p), fy - 8.0, 66.0 + nw + measure(g, &p), fy + 8.0), 12.0, &soft);
     }
-    let gear = rect(222.0, ch - 46.0, 258.0, ch - 14.0);
+    let gear = rect(222.0, fy - 16.0, 258.0, fy + 16.0);
     if ui.hover == Some(Act::Gear) {
         rt.FillRoundedRectangle(&rrect(gear, 4.0), &b(0x2A2A2A)?);
     }
-    lucide(rt, "settings", rect(226.0, ch - 44.0, 254.0, ch - 16.0), 18.0, &soft);
+    lucide(rt, "settings", rect(226.0, fy - 14.0, 254.0, fy + 14.0), 19.0, &white);
     hits.push((gear, Act::Gear));
 
     rt.PopAxisAlignedClip();
