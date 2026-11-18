@@ -3805,7 +3805,8 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             }
         }
         let tasks_top = py;
-        let todos = TODOS.lock().unwrap().clone();
+        // the app's panel has no task list (the plan card above the message box shows it)
+        let todos: Vec<(String, String)> = Vec::new();
         if !todos.is_empty() {
             rt.FillRectangle(&rect(x + 16.0, tasks_top, cw - 16.0, tasks_top + 1.0), &b(C_LINE)?);
             let done = todos.iter().filter(|t| t.1 == "completed").count();
@@ -4554,7 +4555,9 @@ unsafe fn place_edit(hwnd: HWND) {
     let x0 = col_x(side() + 1.0, cw, cw - right, width);
     let e = HWND(EDIT.load(Relaxed) as *mut c_void);
     let top = ch - BOTTOM + 12.0;
-    let _ = SetWindowPos(e, None, ((x0 + 26.0) * s) as i32, (top * s) as i32, ((width - 59.0) * s) as i32, ((COMPOSER_H - 22.0) * s) as i32, SWP_NOZORDER);
+    // a page (Scheduled, Plugins) has no message box, as in the app
+    let shown = if PAGE.load(Relaxed) != 0 { SWP_HIDEWINDOW } else { SWP_SHOWWINDOW };
+    let _ = SetWindowPos(e, None, ((x0 + 26.0) * s) as i32, (top * s) as i32, ((width - 59.0) * s) as i32, ((COMPOSER_H - 22.0) * s) as i32, SWP_NOZORDER | shown);
 }
 
 static EDIT_PROC: AtomicIsize = AtomicIsize::new(0);
@@ -5433,6 +5436,7 @@ unsafe fn click(hwnd: HWND, act: Act) {
 unsafe fn click_inner(hwnd: HWND, act: Act) {
     match act {
         Act::New => {
+            PAGE.store(0, Relaxed);
             if let Some(f) = pick(hwnd, true) {
                 new_session(Some(f));
                 UI.with(|u| u.borrow_mut().selected = None);
