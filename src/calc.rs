@@ -1059,6 +1059,7 @@ pub unsafe fn snapshot(path: &str, keys: &str) -> windows::core::Result<()> {
             'V' => st.second = true,
             'K' => st.calc.history.clear(),
             // snapshot-only: G Programmer, J Date calculation, W Length, Y Temperature; keys after go to that page
+            '~' => { st.tool = 16; st.tools.graph.clear(); } // snapshot-only: Graphing, keys after are the formula
             'G' | 'J' | 'W' | 'Y' => { st.tool = match k { 'G' => 1, 'J' => 2, 'W' => 3, _ => 4 }; if st.tool == 4 { st.tools.units = [0, 1]; } }
             k if st.tool > 0 => st.tools.key(st.tool, k),
             k => st.calc.key(k),
