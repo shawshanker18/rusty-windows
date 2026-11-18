@@ -4095,23 +4095,23 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         _ => "Manual",
     };
     let row_y = ch - BOTTOM + COMPOSER_H + 8.0;
-    let (mw, ew, pw) = (measure(g, &model) + 6.0, measure(g, &effort) + 6.0, measure(g, mode) + 6.0);
-    let total_w = mw + ew + pw + 24.0;
-    // right-aligned under the box, ending with the meter (measured from the app)
-    let _ = total_w;
-    let mut rx = (x0 + width + 18.0 - 23.0 - 6.0 - (mw + ew + pw + 36.0)).round();
-    for (label, w_, act, col) in [(model.as_str(), mw, Act::Model, 0xFFFFFF), (effort.as_str(), ew, Act::Effort, C_DIM), (mode, pw, Act::Mode, 0xFFFFFF)] {
+    let (mw, ew, pw) = (measure(g, &model), measure(g, &effort), measure(g, mode));
+    // right-aligned under the box, ending with the meter; gaps measured from the app: 9 px after the
+    // model, 16 after the effort, the meter's centre 18 after the mode
+    let ring_x = x0 + width - 5.0;
+    let mut rx = (ring_x - 23.0 - (mw + ew + pw) - 25.0).round();
+    for (label, w_, act, col, gap) in [(model.as_str(), mw, Act::Model, 0xFFFFFF, 9.0), (effort.as_str(), ew, Act::Effort, C_DIM, 16.0), (mode, pw, Act::Mode, 0xFFFFFF, 0.0)] {
         let r = rect(rx - 4.0, row_y, rx + w_ + 4.0, row_y + 24.0);
         if hov(act) {
             rt.FillRoundedRectangle(&rrect(r, 5.0), &b(C_HOVER)?);
         }
         txt(label, &g.small, rect(rx, row_y, rx + w_ + 20.0, row_y + 24.0), &b(col)?);
         hits.push((r, act));
-        rx += w_ + 12.0;
+        rx += w_ + gap;
     }
-    // the round context meter after the row
+    // the round context meter after the row: blue progress on a grey ring, as the app
     if let Some(p) = *CONTEXT.lock().unwrap() {
-        let c = windows_numerics::Vector2 { X: rx + 6.0, Y: row_y + 12.0 };
+        let c = windows_numerics::Vector2 { X: ring_x, Y: row_y + 12.0 };
         rt.DrawEllipse(&D2D1_ELLIPSE { point: c, radiusX: 6.0, radiusY: 6.0 }, &b(0x3A3A3A)?, 2.0, None);
         let f: ID2D1Factory = rt.GetFactory()?;
         let geo = f.CreatePathGeometry()?;
@@ -4121,7 +4121,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         sink.AddArc(&D2D1_ARC_SEGMENT { point: windows_numerics::Vector2 { X: c.X + 6.0 * a.sin(), Y: c.Y - 6.0 * a.cos() }, size: D2D_SIZE_F { width: 6.0, height: 6.0 }, rotationAngle: 0.0, sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE, arcSize: if a > std::f32::consts::PI { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL } });
         sink.EndFigure(D2D1_FIGURE_END_OPEN);
         sink.Close()?;
-        rt.DrawGeometry(&geo, &b(if p > 90.0 { 0xF2B04D } else { C_ACCENT })?, 2.0, None);
+        rt.DrawGeometry(&geo, &b(if p > 90.0 { 0xF2B04D } else { 0x338CED })?, 2.0, None);
     }
     ui.hits = hits;
     ui.links = links;
