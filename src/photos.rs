@@ -118,6 +118,7 @@ struct State {
     zoom: Option<f32>, // None = fit
     pan: (f32, f32),
     rot: u8,
+    bright: i32, // -100..=100: [ and ] darken / brighten; Ctrl+S saves it
     drag: Option<(i32, i32, (f32, f32))>,
     hover: Option<Act>,
     hits: Vec<(D2D_RECT_F, Act)>,
@@ -140,20 +141,38 @@ thread_local! {
 /// Decode a picture, turned upright, no bigger than `max` on either side, as premultiplied BGRA.
 /// Ctrl+S after rotating: write the picture turned, in its own format, after asking (it replaces the file).
 unsafe fn save_rotation(hwnd: HWND) {
-    let (path, rot) = ST.with(|s| { let s = s.borrow(); (s.list.get(s.i).cloned(), s.rot) });
-    let Some(path) = path.filter(|_| rot != 0) else { return };
+    let (path, rot, bright) = ST.with(|s| { let s = s.borrow(); (s.list.get(s.i).map(|n| std::path::Path::new(&s.folder).join(n).to_string_lossy().into_owned()), s.rot, s.bright) });
+    let Some(path) = path.filter(|_| rot != 0 || bright != 0) else { return };
     let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    if crate::dialog::ask(Some(hwnd), "Save rotation?", &format!("{name} will be saved turned, replacing the file."), &["Save", "Cancel"], 0) != Some(0) {
+    if crate::dialog::ask(Some(hwnd), "Save changes?", &format!("{name} will be saved with your edits, replacing the file."), &["Save", "Cancel"], 0) != Some(0) {
         return;
     }
-    if rotate_file(&path, rot).is_ok() {
-        ST.with(|s| { let mut s = s.borrow_mut(); s.rot = 0; s.pic = None; });
+    if edit_file(&path, rot, bright).is_ok() {
+        ST.with(|s| { let mut s = s.borrow_mut(); load(&mut s); });
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
 }
 
 /// Rewrite `path` turned `rot` quarter turns clockwise, in the same container format (via a temp file).
+#[cfg(test)]
 unsafe fn rotate_file(path: &str, rot: u8) -> windows::core::Result<()> {
+    edit_file(path, rot, 0)
+}
+
+/// Brighten (+) or darken (-) premultiplied BGRA pixels by `b` percent, towards white or black.
+pub fn brighten(px: &mut [u8], b: i32) {
+    let b = b.clamp(-100, 100);
+    for c in px.chunks_exact_mut(4) {
+        let a = c[3] as i32;
+        for v in &mut c[..3] {
+            let x = *v as i32;
+            *v = if b >= 0 { x + (a - x) * b / 100 } else { x * (100 + b) / 100 } as u8;
+        }
+    }
+}
+
+/// Rewrite `path` turned `rot` quarter turns clockwise and brightened `bright` percent, in its own format.
+unsafe fn edit_file(path: &str, rot: u8, bright: i32) -> windows::core::Result<()> {
     let tmp = format!("{path}.rotating");
     // everything that holds the file is released before it is replaced
     {
@@ -161,9 +180,21 @@ unsafe fn rotate_file(path: &str, rot: u8) -> windows::core::Result<()> {
     let dec = wic.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnLoad)?;
     let format = dec.GetContainerFormat()?;
     let frame = dec.GetFrame(0)?;
+    let src: IWICBitmapSource = if bright != 0 {
+        let conv = wic.CreateFormatConverter()?;
+        conv.Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+        let (mut w, mut h) = (0u32, 0u32);
+        conv.GetSize(&mut w, &mut h)?;
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        conv.CopyPixels(std::ptr::null(), w * 4, &mut px)?;
+        brighten(&mut px, bright);
+        wic.CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat32bppPBGRA, w * 4, &px)?.into()
+    } else {
+        frame.into()
+    };
     let rotator = wic.CreateBitmapFlipRotator()?;
     let how = [WICBitmapTransformRotate0, WICBitmapTransformRotate90, WICBitmapTransformRotate180, WICBitmapTransformRotate270][rot as usize % 4];
-    rotator.Initialize(&frame, how)?;
+    rotator.Initialize(&src, how)?;
     {
         let stream = wic.CreateStream()?;
         stream.InitializeFromFilename(&HSTRING::from(&tmp), GENERIC_WRITE.0)?;
@@ -266,6 +297,7 @@ unsafe fn load(st: &mut State) {
     st.zoom = None;
     st.pan = (0.0, 0.0);
     st.rot = 0;
+    st.bright = 0;
     let Some(name) = st.list.get(st.i) else { return };
     let path = std::path::Path::new(&st.folder).join(name);
     let p = path.to_string_lossy().to_string();
@@ -351,6 +383,11 @@ unsafe fn draw(st: &mut State, w: f32, h: f32) -> windows::core::Result<()> {
         rt.SetTransform(&windows_numerics::Matrix3x2 { M11: s * c, M12: s * sn, M21: -s * sn, M22: s * c, M31: cx, M32: cy });
         let mode = if s > 2.0 { D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR } else { D2D1_BITMAP_INTERPOLATION_MODE_LINEAR };
         rt.DrawBitmap(&p.bmp, Some(&rect(-p.w / 2.0, -p.h / 2.0, p.w / 2.0, p.h / 2.0)), 1.0, mode, None);
+        if st.bright != 0 {
+            // preview of the brightness edit: a veil of white or black over the picture
+            let veil = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: if st.bright > 0 { 1.0 } else { 0.0 }, g: if st.bright > 0 { 1.0 } else { 0.0 }, b: if st.bright > 0 { 1.0 } else { 0.0 }, a: st.bright.abs() as f32 / 100.0 }, None)?;
+            rt.FillRectangle(&rect(-p.w / 2.0, -p.h / 2.0, p.w / 2.0, p.h / 2.0), &veil);
+        }
         rt.SetTransform(&windows_numerics::Matrix3x2::identity());
     } else if st.error {
         let msg = "This file can't be shown. It may be damaged, or in a format Windows has no decoder for.";
@@ -749,6 +786,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     save_rotation(hwnd);
                     return LRESULT(0);
                 }
+                VK_OEM_4 | VK_OEM_6 => {
+                    ST.with(|s| { let mut s = s.borrow_mut(); s.bright = (s.bright + if k == VK_OEM_6 { 10 } else { -10 }).clamp(-100, 100); });
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    return LRESULT(0);
+                }
                 VK_DELETE => CMD_DELETE,
                 VK_ESCAPE if ST.with(|s| s.borrow().slideshow) => CMD_SLIDES,
                 _ => 0,
@@ -924,5 +966,17 @@ mod tests {
         assert_eq!(super::exif_date("garbage"), None);
         assert_eq!(super::parse_place("10 20 800 600 1"), Some((10, 20, 800, 600, true)));
         assert_eq!(super::parse_place("1 2 3"), None);
+    }
+}
+
+#[cfg(test)]
+mod bright_tests {
+    #[test]
+    fn brighten_moves_towards_white_or_black() {
+        let mut px = vec![100, 100, 100, 255];
+        super::brighten(&mut px, 50);
+        assert_eq!(px, vec![177, 177, 177, 255]);
+        super::brighten(&mut px, -100);
+        assert_eq!(px, vec![0, 0, 0, 255]);
     }
 }
