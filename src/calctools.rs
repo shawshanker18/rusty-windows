@@ -252,6 +252,7 @@ pub struct Tools {
     pub input: String,
     pub units: [usize; 2],
     pub graph: String, // Graphing: y = this, in x
+    pub graph_range: f32, // Graphing: x and y run from -this to +this across the shorter side (wheel zooms)
 }
 
 // ======================= Graphing =======================
@@ -325,7 +326,7 @@ impl Default for Tools {
     fn default() -> Self {
         let today = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
         let t = format!("{:04}-{:02}-{:02}", today.wYear, today.wMonth, today.wDay);
-        Tools { prog: Prog::default(), date: [t.clone(), t], field: 1, input: "0".into(), units: [5, 2], graph: "sin(x)".into() }
+        Tools { prog: Prog::default(), date: [t.clone(), t], field: 1, input: "0".into(), units: [5, 2], graph: "sin(x)".into(), graph_range: 10.0 }
     }
 }
 
@@ -494,13 +495,15 @@ pub unsafe fn draw(t: &Tools, tool: u8, hover: Option<usize>, accent: D2D1_COLOR
             let area = rect(12.0, 148.0, w - 12.0, h - 12.0);
             rt.FillRoundedRectangle(&rrect(area, 6.0), &b(0x202020)?);
             let (cx, cy) = ((area.left + area.right) / 2.0, (area.top + area.bottom) / 2.0);
-            let unit = ((area.right - area.left).min(area.bottom - area.top) / 20.0).max(1.0);
+            let unit = ((area.right - area.left).min(area.bottom - area.top) / (2.0 * t.graph_range)).max(0.001);
+            let step = 10f32.powf((t.graph_range / 2.0).log10().floor()); // grid every 0.1, 1, 10 ... as you zoom
+            let unit_g = unit * step;
             rt.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED);
             let grid = b(0x2E2E2E)?;
-            let n_x = ((area.right - area.left) / unit / 2.0) as i32 + 1;
-            let n_y = ((area.bottom - area.top) / unit / 2.0) as i32 + 1;
-            for k in -n_x..=n_x { let x = cx + k as f32 * unit; rt.DrawLine(windows_numerics::Vector2 { X: x, Y: area.top }, windows_numerics::Vector2 { X: x, Y: area.bottom }, &grid, 1.0, None); }
-            for k in -n_y..=n_y { let y = cy + k as f32 * unit; rt.DrawLine(windows_numerics::Vector2 { X: area.left, Y: y }, windows_numerics::Vector2 { X: area.right, Y: y }, &grid, 1.0, None); }
+            let n_x = ((area.right - area.left) / unit_g / 2.0) as i32 + 1;
+            let n_y = ((area.bottom - area.top) / unit_g / 2.0) as i32 + 1;
+            for k in -n_x..=n_x { let x = cx + k as f32 * unit_g; rt.DrawLine(windows_numerics::Vector2 { X: x, Y: area.top }, windows_numerics::Vector2 { X: x, Y: area.bottom }, &grid, 1.0, None); }
+            for k in -n_y..=n_y { let y = cy + k as f32 * unit_g; rt.DrawLine(windows_numerics::Vector2 { X: area.left, Y: y }, windows_numerics::Vector2 { X: area.right, Y: y }, &grid, 1.0, None); }
             let axis = b(0x8A8A8A)?;
             rt.DrawLine(windows_numerics::Vector2 { X: area.left, Y: cy }, windows_numerics::Vector2 { X: area.right, Y: cy }, &axis, 1.0, None);
             rt.DrawLine(windows_numerics::Vector2 { X: cx, Y: area.top }, windows_numerics::Vector2 { X: cx, Y: area.bottom }, &axis, 1.0, None);

@@ -950,6 +950,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 press(hwnd, h);
             }
         }
+        WM_MOUSEWHEEL if ST.with(|st| st.borrow().tool) == 16 => {
+            // Graphing: the wheel zooms the plot (1.25x a notch), from -0.1..0.1 out to -10000..10000
+            let d = ((wp.0 >> 16) & 0xFFFF) as i16;
+            ST.with(|st| { let t = &mut st.borrow_mut().tools; t.graph_range = (t.graph_range * if d > 0 { 0.8 } else { 1.25 }).clamp(0.1, 10000.0); });
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
         WM_CHAR if ST.with(|st| st.borrow().tool) > 0 => {
             let tool = ST.with(|st| st.borrow().tool);
             let c = char::from_u32(wp.0 as u32).unwrap_or(' ');
