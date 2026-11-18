@@ -869,6 +869,9 @@ unsafe fn track(hwnd: HWND) {
     let _ = TrackMouseEvent(&mut tme);
 }
 
+const NC_GLIDE: usize = 41;
+thread_local!(static NC_GOAL: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) });
+
 pub unsafe extern "system" fn nc_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let redraw = || {
         let _ = InvalidateRect(Some(hwnd), None, false);
@@ -909,10 +912,24 @@ pub unsafe extern "system" fn nc_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_MOUSEWHEEL => {
             let notches = ((wp.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
             ST.with(|s| {
-                let mut st = s.borrow_mut();
+                let st = s.borrow();
                 let max = (nc_height(&st) - st.view_h).max(0.0);
-                st.scroll = (st.scroll - notches * 48.0).clamp(0.0, max);
+                NC_GOAL.with(|g| g.set(Some((g.get().unwrap_or(st.scroll) - notches * 48.0).clamp(0.0, max))));
             });
+            SetTimer(Some(hwnd), NC_GLIDE, 8, None);
+        }
+        WM_TIMER if wp.0 == NC_GLIDE => {
+            let goal = NC_GOAL.with(|g| g.get());
+            let done = goal.is_none_or(|goal| ST.with(|s| {
+                let mut st = s.borrow_mut();
+                let (next, done) = crate::files::glide(st.scroll, goal);
+                st.scroll = next;
+                done
+            }));
+            if done {
+                NC_GOAL.with(|g| g.set(None));
+                let _ = KillTimer(Some(hwnd), NC_GLIDE);
+            }
             redraw();
         }
         WM_LBUTTONUP => {

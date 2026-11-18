@@ -458,7 +458,7 @@ unsafe fn draw(st: &State, g: &Gfx) {
             rt.FillRoundedRectangle(&rrect(t, 4.0), b);
             if let Some(bmp) = icon {
                 let (cx, cy) = ((t.left + t.right) / 2.0, (t.top + t.bottom) / 2.0);
-                rt.DrawBitmap(bmp, Some(&rect(cx - 24.0, cy - 24.0, cx + 24.0, cy + 24.0)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                crate::flyout::draw_icon(&rt, bmp, cx - 24.0, cy - 24.0, 48.0);
             }
         }
         if i == st.sel {

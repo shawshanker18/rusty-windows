@@ -569,7 +569,7 @@ unsafe fn draw(st: &State, g: &Gfx, w: f32, h: f32, maximized: bool) -> windows:
 
     // title bar: icon, name, then minimise / maximise / close
     if let Some(i) = &g.icon {
-        rt.DrawBitmap(i, Some(&rect(19.0, 9.0, 34.0, 24.0)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+        crate::flyout::draw_icon(&rt, i, 19.0, 9.0, 15.0);
     }
     text("Calculator", &font(w!("Segoe UI Variable Small"), 12.0, n, up, lead)?, rect(49.0, 0.0, 300.0, 35.0), &white);
     let icon10 = font(icons, 10.0, n, up, mid)?;

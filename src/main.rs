@@ -11,6 +11,7 @@ mod claude;
 mod term;
 mod tex;
 mod desktop;
+mod dialog;
 mod files;
 mod flyout;
 mod launcher;
@@ -258,6 +259,9 @@ fn main() -> windows::core::Result<()> {
         if args.get(1).map(String::as_str) == Some("--snapshot-notepad") {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             return notepad::snapshot(args.get(2).map(String::as_str).unwrap_or("notepad.bmp"), args.get(3).map(String::as_str).unwrap_or(""));
+        }
+        if args.get(1).map(String::as_str) == Some("--snapshot-dialog") {
+            return dialog::snapshot(args.get(2).map(String::as_str).unwrap_or("dialog.bmp"), args.get(3).map(String::as_str).unwrap_or(""));
         }
         if args.get(1).map(String::as_str) == Some("--snapshot-photos") {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);

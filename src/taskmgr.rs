@@ -602,6 +602,10 @@ const METRIC: [(&str, u32); 5] = [("CPU", 0x1E90D6), ("Memory", 0xA349C9), ("Dis
 
 // ======================= drawing =======================
 
+/// Wheel scrolling glides to this offset (files::glide, 8 ms steps).
+const T_GLIDE: usize = 7;
+thread_local!(static GOAL: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) });
+
 unsafe fn draw(st: &mut State, w: f32, h: f32) -> windows::core::Result<()> {
     let rt = st.rt.clone().unwrap();
     let dw = st.dw.clone().unwrap();
@@ -850,7 +854,7 @@ unsafe fn draw(st: &mut State, w: f32, h: f32) -> windows::core::Result<()> {
                 }
                 let ikey = if st.page == 2 { path.to_lowercase() } else { key.clone() };
                 if let Some(bmp) = icon(st, &ikey, &path) {
-                    rt.DrawBitmap(&bmp, Some(&rect(x0 + indent, y + 6.0, x0 + indent + 16.0, y + 22.0)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                    crate::flyout::draw_icon(&rt, &bmp, x0 + indent, y + 6.0, 16.0);
                 }
                 txt(&label, &left, rect(x0 + indent + 22.0, y, name_end, y + ROW), &white);
                 hits.push((r, Act::Row(n)));
@@ -992,7 +996,7 @@ unsafe fn efficiency(pid: u32) {
 /// Ask, then end the processes. Called with no state borrowed.
 unsafe fn confirm_and_end(hwnd: HWND, what: String, pids: Vec<u32>) {
     let text = format!("End {what}?\n\nAny unsaved work in it will be lost.");
-    if MessageBoxW(Some(hwnd), &HSTRING::from(text), w!("Task Manager"), MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK {
+    if crate::dialog::ask(Some(hwnd), "Task Manager", &text, &["End task", "Cancel"], 1) != Some(0) {
         return;
     }
     let own = GetCurrentProcessId();
@@ -1134,7 +1138,7 @@ unsafe fn row_menu(hwnd: HWND, x: i32, y: i32) {
         }
         4 => {
             // Windows' efficiency mode: lowest priority and power throttling (EcoQoS) for these processes
-            if MessageBoxW(Some(hwnd), &HSTRING::from(format!("Turn on efficiency mode for {what}?\n\nIt may run slower; it saves power and keeps other apps responsive.")), w!("Task Manager"), MB_OKCANCEL | MB_ICONQUESTION) == IDOK {
+            if crate::dialog::ask(Some(hwnd), "Efficiency mode", &format!("Turn on efficiency mode for {what}?\n\nIt may run slower; it saves power and keeps other apps responsive."), &["Turn on", "Cancel"], 0) == Some(0) {
                 for p in &pids {
                     efficiency(*p);
                 }
@@ -1228,6 +1232,23 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             LRESULT(0)
         }
         WM_TM_PERF => LRESULT(0), // the sampler has new figures; the 1 s timer repaints
+        WM_TIMER if wp.0 == T_GLIDE => {
+            let before = ST.with(|s| s.borrow().scroll);
+            let stop = match GOAL.with(|g| g.get()) {
+                Some(goal) => {
+                    let (next, done) = crate::files::glide(before, goal);
+                    ST.with(|s| s.borrow_mut().scroll = next);
+                    repaint(); // draw clamps at the list ends
+                    done || ST.with(|s| s.borrow().scroll) == before
+                }
+                None => true,
+            };
+            if stop {
+                GOAL.with(|g| g.set(None));
+                let _ = KillTimer(Some(hwnd), T_GLIDE);
+            }
+            LRESULT(0)
+        }
         WM_TIMER => {
             ST.with(|s| refresh(&mut s.borrow_mut()));
             repaint();
@@ -1253,8 +1274,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_MOUSEWHEEL => {
             let d = ((wp.0 >> 16) & 0xFFFF) as i16 as f32;
-            ST.with(|s| s.borrow_mut().scroll -= d / 120.0 * ROW * 3.0);
-            repaint();
+            let now = ST.with(|s| s.borrow().scroll);
+            GOAL.with(|g| g.set(Some(g.get().unwrap_or(now) - d / 120.0 * ROW * 3.0)));
+            SetTimer(Some(hwnd), T_GLIDE, 8, None);
             LRESULT(0)
         }
         WM_MOUSEMOVE => {

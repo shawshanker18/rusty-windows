@@ -595,7 +595,7 @@ unsafe fn open_file(hwnd: HWND, path: &str) {
 /// Load `path` into the window. An unreadable file leaves everything as it was.
 unsafe fn load(hwnd: HWND, path: &str) {
     let Ok(bytes) = std::fs::read(path) else {
-        MessageBoxW(Some(hwnd), &HSTRING::from(format!("Cannot open {path}")), w!("Notepad"), MB_OK | MB_ICONWARNING);
+        crate::dialog::ask(Some(hwnd), "Notepad", &format!("Cannot open {path}"), &["OK"], 0);
         return;
     };
     let (text, enc) = decode(&bytes);
@@ -617,7 +617,7 @@ unsafe fn write(hwnd: HWND, path: &str) -> bool {
         ok
     });
     if !ok {
-        MessageBoxW(Some(hwnd), &HSTRING::from(format!("Cannot save {path}")), w!("Notepad"), MB_OK | MB_ICONWARNING);
+        crate::dialog::ask(Some(hwnd), "Notepad", &format!("Cannot save {path}"), &["OK"], 0);
     }
     retitle(hwnd);
     ok
@@ -653,9 +653,9 @@ unsafe fn may_discard(hwnd: HWND) -> bool {
     if !dirty {
         return true;
     }
-    match MessageBoxW(Some(hwnd), &HSTRING::from(format!("Do you want to save changes to {title}?")), w!("Notepad"), MB_YESNOCANCEL | MB_ICONQUESTION) {
-        IDYES => save(hwnd, false),
-        IDNO => true,
+    match crate::dialog::ask(Some(hwnd), "Notepad", &format!("Do you want to save changes to {title}?"), &["Save", "Don't save", "Cancel"], 0) {
+        Some(0) => save(hwnd, false),
+        Some(1) => true,
         _ => false,
     }
 }
@@ -1015,7 +1015,7 @@ unsafe fn draw(st: &State, w: f32, h: f32, maximized: bool) -> windows::core::Re
 
     // title bar: app icon, the document's tab, new-tab plus, caption buttons
     if let Some(i) = icon {
-        rt.DrawBitmap(i, Some(&rect(16.0, 16.0, 32.0, 32.0)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+        crate::flyout::draw_icon(&rt, i, 16.0, 16.0, 16.0);
     }
     // one tab per document: the live one raised, the others flat (lighter under the mouse)
     let n = st.tabs.len();

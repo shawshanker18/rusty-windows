@@ -539,7 +539,7 @@ unsafe fn command(hwnd: HWND, id: usize) {
         }
         CMD_DELETE => {
             let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            if MessageBoxW(Some(hwnd), &HSTRING::from(format!("Move \"{name}\" to the Recycle Bin?")), w!("Delete"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES {
+            if crate::dialog::ask(Some(hwnd), "Delete", &format!("Move \"{name}\" to the Recycle Bin?"), &["Delete", "Cancel"], 1) != Some(0) {
                 return;
             }
             use windows::Win32::UI::Shell::*;

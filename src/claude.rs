@@ -3917,7 +3917,7 @@ unsafe fn gear_menu(hwnd: HWND) {
         windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &windows::core::HSTRING::from(what), &windows::core::HSTRING::from(args), PCWSTR::null(), SW_SHOWNORMAL);
     };
     let say = |title: &str, text: &str| {
-        MessageBoxW(Some(hwnd), &windows::core::HSTRING::from(text), &windows::core::HSTRING::from(title), MB_OK | MB_ICONINFORMATION);
+        crate::dialog::ask(Some(hwnd), &title, &text, &["OK"], 0);
     };
     match pick.as_str() {
         "new" => new_window(),

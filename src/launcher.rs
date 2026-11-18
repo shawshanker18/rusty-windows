@@ -1112,9 +1112,23 @@ unsafe fn entry_menu(hwnd: HWND, i: usize) {
     });
     let Ok(m) = CreatePopupMenu() else { return };
     let _ = AppendMenuW(m, MF_STRING, 1, w!("Open"));
+    let on_bar = cat == Cat::App && crate::taskbar::pinned_keys().contains(&crate::taskbar::key_for(&target).0);
+    let store = target.contains('!') && !target.contains('\\');
     if cat == Cat::App {
-        let _ = AppendMenuW(m, MF_STRING, 2, w!("Run as administrator"));
         let _ = AppendMenuW(m, MF_STRING, 3, if pinned { w!("Unpin from Start") } else { w!("Pin to Start") });
+        let first = ST.with(|s| s.borrow().pins.first() == Some(&target));
+        if pinned && !first {
+            let _ = AppendMenuW(m, MF_STRING, 5, w!("Move to front"));
+        }
+        let _ = AppendMenuW(m, MF_STRING, 6, if on_bar { w!("Unpin from taskbar") } else { w!("Pin to taskbar") });
+        let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+        if !store {
+            let _ = AppendMenuW(m, MF_STRING, 2, w!("Run as administrator"));
+            let _ = AppendMenuW(m, MF_STRING, 4, w!("Open file location"));
+        } else {
+            let _ = AppendMenuW(m, MF_STRING, 7, w!("App settings"));
+        }
+        let _ = AppendMenuW(m, MF_STRING, 8, w!("Uninstall"));
     }
     if cat == Cat::File || cat == Cat::Folder {
         let _ = AppendMenuW(m, MF_STRING, 4, w!("Open file location"));
@@ -1136,6 +1150,17 @@ unsafe fn entry_menu(hwnd: HWND, i: usize) {
             save_pins(&st.pins);
             layout(&mut st);
         }),
+        5 => ST.with(|s| {
+            let mut st = s.borrow_mut();
+            st.pins.retain(|p| p != &target);
+            st.pins.insert(0, target);
+            save_pins(&st.pins);
+            layout(&mut st);
+        }),
+        6 => crate::taskbar::toggle_from_start(&target),
+        // both pages are Rust Settings pages (ms-settings: routing)
+        7 => { hide(hwnd); open_rust("ms-settings:appsfeatures"); }
+        8 => { hide(hwnd); open_rust("ms-settings:appsfeatures"); }
         4 => {
             hide(hwnd);
             // the folder it lives in, in the Rust File Explorer (no Explorer in shell mode)
@@ -1173,7 +1198,7 @@ unsafe fn user_menu(hwnd: HWND) {
         2 => { let _ = windows::Win32::System::Shutdown::LockWorkStation(); }
         _ => {
             // signing out closes every app: ask first, as there may be unsaved work
-            if MessageBoxW(None, w!("Sign out now? Programs that are still open will be closed."), w!("Sign out"), MB_OKCANCEL | MB_ICONQUESTION | MB_TOPMOST) == IDOK {
+            if crate::dialog::ask(None, "Sign out", "Sign out now? Programs that are still open will be closed.", &["Sign out", "Cancel"], 0) == Some(0) {
                 let _ = windows::Win32::System::Shutdown::ExitWindowsEx(windows::Win32::System::Shutdown::EWX_LOGOFF, windows::Win32::System::Shutdown::SHTDN_REASON_FLAG_PLANNED);
             }
         }

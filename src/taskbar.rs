@@ -171,6 +171,50 @@ fn toggle_pin(mut pins: Vec<(String, String)>, key: &str, target: &str) -> Vec<(
     pins
 }
 
+/// The taskbar key and launch target for a Start entry: an AppUserModelID ('...!App'), a shortcut
+/// (resolved to its program, which is what running windows are grouped by) or a program path.
+pub(crate) unsafe fn key_for(target: &str) -> (String, String) {
+    if target.contains('!') && !target.contains('\\') {
+        return (target.to_string(), format!("shell:AppsFolder\\{target}"));
+    }
+    if target.to_lowercase().ends_with(".lnk") {
+        use windows::Win32::System::Com::*;
+        use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+        if let Ok(link) = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) {
+            if let Ok(file) = windows::core::Interface::cast::<IPersistFile>(&link) {
+                let mut buf = [0u16; 520];
+                if file.Load(&windows::core::HSTRING::from(target), STGM_READ).is_ok() && link.GetPath(&mut buf, std::ptr::null_mut(), 0).is_ok() {
+                    let exe = String::from_utf16_lossy(&buf[..buf.iter().position(|c| *c == 0).unwrap_or(0)]);
+                    if !exe.is_empty() {
+                        return (exe.to_lowercase(), target.to_string());
+                    }
+                }
+            }
+        }
+    }
+    (target.to_lowercase(), target.to_string())
+}
+
+pub(crate) fn pinned_keys() -> Vec<String> {
+    parse_pins(&std::fs::read_to_string(pins_path()).unwrap_or_default()).into_iter().map(|p| p.0).collect()
+}
+
+/// Pin / unpin from outside the taskbar (Start's menu); our taskbar, if it is up, reloads.
+pub(crate) unsafe fn toggle_from_start(target: &str) {
+    let (key, launch) = key_for(target);
+    let pins = toggle_pin(parse_pins(&std::fs::read_to_string(pins_path()).unwrap_or_default()), &key, &launch);
+    let text: String = pins.iter().map(|(k, t)| format!("{k}\t{t}\r\n")).collect();
+    let _ = std::fs::create_dir_all(pins_path().parent().unwrap());
+    let _ = std::fs::write(pins_path(), text);
+    let mut pid = 0;
+    if let Ok(bar) = FindWindowW(w!("Shell_TrayWnd"), None) {
+        GetWindowThreadProcessId(bar, Some(&mut pid));
+        if pid == std::process::id() {
+            let _ = PostMessageW(Some(bar), WM_APP + 91, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
 /// Pinned apps come first, in pin order, whether they are running or not (like Windows).
 fn merge_pins(mut apps: Vec<App>, pins: &[(String, String)]) -> Vec<App> {
     let mut out = Vec::new();
@@ -728,6 +772,12 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     }
                 }
             });
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            return LRESULT(0);
+        }
+        m if m == WM_APP + 91 => {
+            // pins changed elsewhere (Start's menu): read the file again
+            ST.with(|s| if let Ok(mut st) = s.try_borrow_mut() { st.pins = None; refresh(&mut st); });
             let _ = InvalidateRect(Some(hwnd), None, false);
             return LRESULT(0);
         }

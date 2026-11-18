@@ -667,7 +667,7 @@ pub(crate) unsafe fn icon_bitmap(rt: &windows::Win32::Graphics::Direct2D::ID2D1D
     rt.CreateBitmap(D2D_SIZE_U { width: side, height: side }, Some(px.as_ptr() as *const std::ffi::c_void), side * 4, &bp).ok()
 }
 
-pub(crate) unsafe fn draw_icon(rt: &windows::Win32::Graphics::Direct2D::ID2D1DCRenderTarget, b: &windows::Win32::Graphics::Direct2D::ID2D1Bitmap, x: f32, y: f32, size: f32) {
+pub(crate) unsafe fn draw_icon(rt: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget, b: &windows::Win32::Graphics::Direct2D::ID2D1Bitmap, x: f32, y: f32, size: f32) {
     use windows::Win32::Graphics::Direct2D::*;
     let (mut dx, mut dy) = (96.0, 96.0);
     rt.GetDpi(&mut dx, &mut dy);

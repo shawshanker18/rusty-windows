@@ -655,7 +655,7 @@ unsafe fn draw_run(g: &Gfx, hover: Option<RHit>, typed: Option<&str>) -> windows
     let sc = crate::flyout::primary_scale();
     let small = run_icon((16.0 * sc).round() as u32).and_then(|px| crate::flyout::icon_bitmap(rt, &px));
     match small {
-        Some(bm) => rt.DrawBitmap(&bm, Some(&rect(10.0, (TITLE_H - 16.0) / 2.0, 26.0, (TITLE_H + 16.0) / 2.0)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None),
+        Some(bm) => crate::flyout::draw_icon(&rt, &bm, 10.0, (TITLE_H - 16.0) / 2.0, 16.0),
         None => text(&glyph(0xE8A7), &g.icon16, rect(10.0, 0.0, 26.0, TITLE_H), &b(rgb(0x0078D4))?),
     }
     text(&utf16("Run"), &g.small, rect(32.0, 0.0, 200.0, TITLE_H), &black);
@@ -665,7 +665,7 @@ unsafe fn draw_run(g: &Gfx, hover: Option<RHit>, typed: Option<&str>) -> windows
     text(&glyph(0xE8BB), &g.icon10, rect(RW - 46.0, 0.0, RW, TITLE_H), &b(rgb(if hover == Some(RHit::Close) { 0xFFFFFF } else { 0x000000 }))?);
     // the Run icon and the explanation
     match run_icon((32.0 * sc).round() as u32).and_then(|px| crate::flyout::icon_bitmap(rt, &px)) {
-        Some(bm) => rt.DrawBitmap(&bm, Some(&rect(14.0, 47.0, 46.0, 79.0)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None),
+        Some(bm) => crate::flyout::draw_icon(&rt, &bm, 14.0, 47.0, 32.0),
         None => text(&glyph(0xE8A7), &g.icon32, rect(12.0, 44.0, 48.0, 82.0), &b(rgb(0x0078D4))?),
     }
     text(&utf16("Type the name of a program, folder, document, or Internet resource, and Windows will open it for you."), &g.desc, rect(63.0, 48.0, RW - 14.0, 86.0), &black);

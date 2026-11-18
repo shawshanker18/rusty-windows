@@ -462,8 +462,8 @@ fn uninstall_app(id: &str, name: &str) {
     use windows::Win32::System::Threading::{CreateProcessW, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW};
     let Some(command) = id.split('\t').nth(2).filter(|c| !c.is_empty()) else { return };
     unsafe {
-        let ask = HSTRING::from(format!("This app and its related info will be uninstalled.\n\n{name}"));
-        if MessageBoxW(None, &ask, w!("Uninstall"), MB_OKCANCEL | MB_ICONQUESTION | MB_SETFOREGROUND) != IDOK {
+        let ask = format!("This app and its related info will be uninstalled.\n\n{name}");
+        if crate::dialog::ask(None, "Uninstall", &ask, &["Uninstall", "Cancel"], 1) != Some(0) {
             return;
         }
         // a Store app: Windows' package manager removes it (as Settings does)
@@ -1755,7 +1755,7 @@ fn temp_item() -> Vec<crate::qsx::Item> {
 }
 fn clean_temp(_: &str, _: &str) {
     unsafe {
-        if MessageBoxW(None, w!("Remove temporary files that have not been used for 7 days?\n\nFiles in use are skipped."), w!("Temporary files"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES {
+        if crate::dialog::ask(None, "Temporary files", "Remove temporary files that have not been used for 7 days?\n\nFiles in use are skipped.", &["Remove", "Cancel"], 1) != Some(0) {
             return;
         }
     }
@@ -1788,7 +1788,7 @@ fn recovery_items() -> Vec<crate::qsx::Item> {
 }
 fn advanced_startup(_: &str, _: &str) {
     unsafe {
-        if MessageBoxW(None, w!("Restart now into the recovery menu?\n\nSave your work first: every app closes."), w!("Advanced startup"), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES {
+        if crate::dialog::ask(None, "Advanced startup", "Restart now into the recovery menu?\n\nSave your work first: every app closes.", &["Restart now", "Cancel"], 1) == Some(0) {
             use std::os::windows::process::CommandExt;
             let _ = std::process::Command::new("shutdown.exe").args(["/r", "/o", "/t", "0"]).creation_flags(0x0800_0000).spawn();
         }
@@ -1803,7 +1803,7 @@ fn clip_items() -> Vec<crate::qsx::Item> {
 }
 fn clear_clip(_: &str, _: &str) {
     unsafe {
-        if MessageBoxW(None, w!("Clear your clipboard history?\n\nPinned items stay."), w!("Clipboard"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES {
+        if crate::dialog::ask(None, "Clipboard", "Clear your clipboard history?\n\nPinned items stay.", &["Clear", "Cancel"], 1) == Some(0) {
             let _ = windows::ApplicationModel::DataTransfer::Clipboard::ClearHistory();
         }
     }
@@ -1929,7 +1929,7 @@ fn known_networks() -> Vec<crate::qsx::Item> {
 }
 fn forget_network(_: &str, name: &str) {
     unsafe {
-        if MessageBoxW(None, &HSTRING::from(format!("Forget \"{name}\"?\n\nYou will need its password to connect again.")), w!("Wi-Fi"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES {
+        if crate::dialog::ask(None, "Wi-Fi", &format!("Forget \"{name}\"?\n\nYou will need its password to connect again."), &["Forget", "Cancel"], 1) != Some(0) {
             return;
         }
     }
