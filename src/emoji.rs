@@ -144,9 +144,27 @@ pub fn symbols() -> Vec<u32> {
         .iter().flat_map(|&(a, b)| a..=b).filter(|c| !name(*c).is_empty()).collect()
 }
 
+/// Skin tone for people emoji: 0 = the default yellow, 1..=5 = light .. dark (the last cell of the category row cycles it).
+static TONE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const TONE_CELL: usize = COLS - 1;
+
+/// Whether an emoji takes a skin tone (Unicode's Emoji_Modifier_Base), from the ICU that ships with Windows.
+pub fn takes_tone(cp: u32) -> bool {
+    type HasProp = unsafe extern "C" fn(i32, i32) -> i8;
+    static F: std::sync::OnceLock<Option<HasProp>> = std::sync::OnceLock::new();
+    let f = F.get_or_init(|| unsafe {
+        let m = windows::Win32::System::LibraryLoader::LoadLibraryW(w!("icu.dll")).ok()?;
+        windows::Win32::System::LibraryLoader::GetProcAddress(m, windows::core::s!("u_hasBinaryProperty")).map(|p| std::mem::transmute::<_, HasProp>(p))
+    });
+    f.is_some_and(|f| unsafe { f(cp as i32, 60) != 0 }) // 60 = UCHAR_EMOJI_MODIFIER_BASE
+}
+
 pub fn typed(cp: u32) -> Vec<u16> {
     let mut s: String = char::from_u32(cp).map(String::from).unwrap_or_default();
-    if (0x2600..=0x27BF).contains(&cp) {
+    let tone = TONE.load(std::sync::atomic::Ordering::Relaxed);
+    if tone > 0 && takes_tone(cp) {
+        s.push(char::from_u32(0x1F3FA + tone).unwrap_or('\u{FE0F}'));
+    } else if (0x2600..=0x27BF).contains(&cp) {
         s.push('\u{FE0F}');
     }
     s.encode_utf16().collect()
@@ -267,6 +285,11 @@ unsafe fn paint(hwnd: HWND) {
             // one button per block, showing its first emoji; the block you are looking at is underlined
             let starts = if st.symbols { [None; 6] } else { block_rows(&st.shown) };
             let current = starts.iter().enumerate().filter(|(_, r)| r.is_some_and(|r| r <= st.top)).map(|(k, _)| k).last();
+            // the skin-tone button: a waving hand in the chosen tone
+            {
+                let c = rect(PAD + TONE_CELL as f32 * CELL, TITLE, PAD + COLS as f32 * CELL, HEAD);
+                rt.DrawText(&typed(0x1F44B), &small_glyphs, &rect(c.left, c.top, c.right, c.bottom - 4.0), &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, DWRITE_MEASURING_MODE_NATURAL);
+            }
             for (k, start) in starts.iter().enumerate() {
                 let Some(row) = start else { continue };
                 let c = rect(PAD + k as f32 * CELL, TITLE, PAD + (k + 1) as f32 * CELL, HEAD);
@@ -433,6 +456,11 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let (x, y) = pos(lp);
             let pick = ST.with(|st| {
                 let mut st = st.borrow_mut();
+                if y >= TITLE && y < HEAD && x >= PAD + TONE_CELL as f32 * CELL && x < PAD + COLS as f32 * CELL {
+                    let t = (TONE.load(std::sync::atomic::Ordering::Relaxed) + 1) % 6;
+                    TONE.store(t, std::sync::atomic::Ordering::Relaxed);
+                    return None;
+                }
                 if let Some(row) = cat_at(x, y).and_then(|k| block_rows(&st.shown)[k]) {
                     // jump to that block
                     st.top = row.min((st.shown.len().div_ceil(COLS)).saturating_sub(ROWS));
@@ -515,6 +543,7 @@ mod tests {
         assert_eq!(got, vec![0x1F600, 0x1F601, 0x1F602, 0x1F3FA, 0x2764]); // faces first; digits and skin tones left out
         assert_eq!(typed(0x1F600), vec![0xD83D, 0xDE00]); // one emoji = two UTF-16 units
         assert_eq!(typed(0x2764), vec![0x2764, 0xFE0F]); // old symbol + "show as emoji"
+        assert!(takes_tone(0x1F44B) && !takes_tone(0x1F600)); // waving hand yes, grinning face no
         // recently used: newest first, no repeats, one row at most; the grid pads that row with blanks
         assert_eq!(used(&[1, 2, 3], 2), vec![2, 1, 3]);
         assert_eq!(used(&[1, 2, 3, 4, 5, 6, 7, 8], 9).len(), COLS - 1);
