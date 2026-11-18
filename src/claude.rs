@@ -216,7 +216,7 @@ static DRAFTS: Mutex<std::collections::BTreeMap<String, String>> = Mutex::new(st
 
 /// Height of the task card pinned above the message box: none once every task is done.
 pub fn task_card_h(todos: &[(String, String)]) -> f32 {
-    if todos.is_empty() || todos.iter().all(|t| t.1 == "completed") { 0.0 } else { 16.0 + todos.len().min(8) as f32 * 28.0 }
+    if todos.is_empty() || todos.iter().all(|t| t.1 == "completed") { 0.0 } else { 40.0 + todos.len().min(8) as f32 * 28.0 }
 }
 
 /// Tokens left before Claude Code compacts on its own (it keeps a buffer of ~3.3% of the window).
@@ -1106,6 +1106,9 @@ fn changes_for(id: &str) -> Option<(usize, usize)> {
             return Some((*a, *d));
         }
     }
+    if size > 256 << 20 {
+        return None; // too big to read whole every time; git's count covers sessions in a repository
+    }
     let (a, d) = session_changes(&std::fs::read_to_string(&path).ok()?);
     *c = Some((id.to_string(), size, a, d));
     Some((a, d))
@@ -1152,6 +1155,36 @@ pub fn verb(tool: &str) -> &'static str {
         "Thinking" => "thought",
         _ => "used a tool",
     }
+}
+
+/// The app's update_plan call on a step list: "items" replaces it, "advance" completes the running step
+/// and starts the next, "done" / "start" (1-based) mark steps.
+pub fn apply_plan(mut list: Vec<(String, String)>, input: &serde_json::Value) -> Vec<(String, String)> {
+    if let Some(items) = input["items"].as_array() {
+        list = items.iter().map(|t| (t["content"].as_str().unwrap_or("").to_string(), t["status"].as_str().unwrap_or("pending").to_string())).collect();
+    }
+    if input["advance"].as_bool() == Some(true) {
+        if let Some(k) = list.iter().position(|x| x.1 == "in_progress") {
+            list[k].1 = "completed".into();
+        }
+        if let Some(k) = list.iter().position(|x| x.1 == "pending") {
+            list[k].1 = "in_progress".into();
+        }
+    }
+    for d in input["done"].as_array().into_iter().flatten().filter_map(|d| d.as_u64()) {
+        if let Some(x) = list.get_mut((d as usize).wrapping_sub(1)) {
+            x.1 = "completed".into();
+        }
+    }
+    if let Some(s) = input["start"].as_u64() {
+        for x in list.iter_mut().filter(|x| x.1 == "in_progress") {
+            x.1 = "pending".into();
+        }
+        if let Some(x) = list.get_mut((s as usize).wrapping_sub(1)) {
+            x.1 = "in_progress".into();
+        }
+    }
+    list
 }
 
 /// "Ran a command, read 2 files, edited a file": consecutive tool calls folded like the app does.
@@ -1362,6 +1395,11 @@ fn apply_inner(v: &serde_json::Value, log: &mut Vec<Entry>, live: &mut Option<us
                     Some("tool_use") => {
                         *live = None;
                         let name = b["name"].as_str().unwrap_or("Tool");
+                        if name.ends_with("update_plan") {
+                            // the desktop app's own step list (its plan card); kept the same way as TodoWrite
+                            let mut todos = TODOS.lock().unwrap();
+                            *todos = apply_plan(std::mem::take(&mut *todos), &b["input"]);
+                        }
                         if name == "TodoWrite" {
                             // the plan Claude keeps: shown as a checklist in the right panel, like the app
                             *TODOS.lock().unwrap() = b["input"]["todos"]
@@ -1818,13 +1856,26 @@ fn session_file(id: &str) -> Option<std::path::PathBuf> {
     std::fs::read_dir(projects_dir()).into_iter().flatten().flatten().map(|d| d.path().join(format!("{id}.jsonl"))).find(|p| p.exists())
 }
 
+/// How much of a session's history file is read when it is opened.
+const HISTORY_TAIL: u64 = 12 << 20;
+
 fn load_history(info: &SessionInfo) -> Vec<Entry> {
     let p = session_file(&info.id);
     let mut log = Vec::new();
     let mut live = None;
     if let Some(p) = p {
-        if let Ok(f) = std::fs::File::open(p) {
-            for line in std::io::BufReader::new(f).lines().map_while(Result::ok) {
+        if let Ok(mut f) = std::fs::File::open(p) {
+            // a history of hundreds of MB (pictures pasted in, long sessions) is read from its last
+            // HISTORY_TAIL bytes only, starting at a whole line - opening it stays quick
+            let len = f.metadata().map_or(0, |m| m.len());
+            let mut skip_first = false;
+            if len > HISTORY_TAIL {
+                use std::io::Seek;
+                let _ = f.seek(std::io::SeekFrom::Start(len - HISTORY_TAIL));
+                skip_first = true;
+                log.push(Entry::new(Kind::Assistant, "*Earlier messages of this long session are not shown here.*".to_string()));
+            }
+            for line in std::io::BufReader::new(f).lines().skip(if skip_first { 1 } else { 0 }).map_while(Result::ok) {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
                     if v["isSidechain"] == true || v["type"] == "system" {
                         continue;
@@ -3598,7 +3649,8 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     let x0 = col_x(main_l, cw, main_r, width);
     let view_top = TOP;
     let card_h = task_card_h(&TODOS.lock().unwrap());
-    let status_h = if BUSY.load(Relaxed) || card_h > 0.0 { 30.0 } else { 0.0 };
+    // the app shows its status line only while Claude is working
+    let status_h = if BUSY.load(Relaxed) { 30.0 } else { 0.0 };
     let view_bot = ch - BOTTOM - 8.0 - card_h - status_h - if card_h > 0.0 { 8.0 } else { 0.0 };
     // Laying the whole conversation out again on every repaint made a long session crawl (85 ms a
     // frame at 4,000 entries): the laid-out items are kept and only rebuilt when something that
@@ -3870,24 +3922,40 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     let mut sy = ch - BOTTOM - 8.0 - status_h;
     if card_h > 0.0 {
         let top = sy - card_h - 8.0;
-        let card = rect(x0 - 9.0, top, x0 + width + 15.0, top + card_h);
+        let card = rect(x0 - 1.0, top, x0 + width + 2.0, top + card_h); // measured against the app
         rt.FillRoundedRectangle(&rrect(card, 10.0), &b(0x1F1F1F)?);
         rt.DrawRoundedRectangle(&rrect(rect(card.left + 0.5, card.top + 0.5, card.right - 0.5, card.bottom - 0.5), 10.0), &b(C_LINE)?, 1.0, None);
+        // the app's plan card: a dim heading, then each step with its mark
+        txt("Plan from before your last message", &g.small, rect(x0 + 14.0, top + 10.0, x0 + width, top + 30.0), &dim);
         for (k, (t, status)) in todos.iter().take(8).enumerate() {
-            let yy = top + 8.0 + k as f32 * 28.0;
-            let c = windows_numerics::Vector2 { X: x0 + 9.0, Y: yy + 14.0 };
+            let yy = top + 32.0 + k as f32 * 28.0;
+            let c = windows_numerics::Vector2 { X: x0 + 22.0, Y: yy + 14.0 };
             match status.as_str() {
                 "completed" => {
-                    rt.FillEllipse(&D2D1_ELLIPSE { point: c, radiusX: 6.0, radiusY: 6.0 }, &b(0x5A5A5A)?);
-                    txt("\u{2713}", &g.small, rect(c.X - 6.0, yy, c.X + 7.0, yy + 28.0), &white);
+                    rt.DrawEllipse(&D2D1_ELLIPSE { point: c, radiusX: 6.5, radiusY: 6.5 }, &dim, 1.2, None);
+                    lucide(rt, "check", rect(c.X - 6.0, c.Y - 6.0, c.X + 6.0, c.Y + 6.0), 9.0, &dim);
                 }
                 "in_progress" => {
-                    rt.DrawEllipse(&D2D1_ELLIPSE { point: c, radiusX: 6.0, radiusY: 6.0 }, &b(C_ACCENT)?, 1.5, None);
-                    rt.FillEllipse(&D2D1_ELLIPSE { point: c, radiusX: 3.0, radiusY: 3.0 }, &b(C_ACCENT)?);
+                    // a white ring with three dots inside
+                    rt.DrawEllipse(&D2D1_ELLIPSE { point: c, radiusX: 6.5, radiusY: 6.5 }, &white, 1.3, None);
+                    for dx in [-3.0f32, 0.0, 3.0] {
+                        rt.FillEllipse(&D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: c.X + dx, Y: c.Y }, radiusX: 0.9, radiusY: 0.9 }, &white);
+                    }
                 }
-                _ => rt.DrawEllipse(&D2D1_ELLIPSE { point: c, radiusX: 6.0, radiusY: 6.0 }, &b(0x8C8C8C)?, 1.0, None),
+                _ => {
+                    // a dashed ring: twelve short strokes round the circle
+                    for s in 0..12 {
+                        let a = s as f32 * std::f32::consts::PI / 6.0;
+                        let (p0, p1) = (a, a + 0.28);
+                        rt.DrawLine(
+                            windows_numerics::Vector2 { X: c.X + 6.5 * p0.cos(), Y: c.Y + 6.5 * p0.sin() },
+                            windows_numerics::Vector2 { X: c.X + 6.5 * p1.cos(), Y: c.Y + 6.5 * p1.sin() },
+                            &dim, 1.2, None,
+                        );
+                    }
+                }
             }
-            txt(t, &g.small, rect(x0 + 24.0, yy, x0 + width, yy + 28.0), &b(if status == "completed" { C_DIM } else { 0xE8E8E8 })?);
+            txt(t, &g.side, rect(x0 + 35.0, yy, x0 + width, yy + 28.0), &if status == "in_progress" { white.clone() } else { dim.clone() });
         }
     }
     if status_h > 0.0 {
@@ -5925,6 +5993,16 @@ pub unsafe fn snapshot(path: &str) -> windows::core::Result<()> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn app_plan_steps() {
+        let l = apply_plan(vec![], &serde_json::json!({"items": [{"content": "a", "status": "in_progress"}, {"content": "b", "status": "pending"}]}));
+        let l = apply_plan(l, &serde_json::json!({"advance": true}));
+        assert_eq!(l[0].1, "completed");
+        assert_eq!(l[1].1, "in_progress");
+        let l = apply_plan(l, &serde_json::json!({"done": [2]}));
+        assert_eq!(l[1].1, "completed");
+    }
+
+    #[test]
     fn reads_seen_times() {
         let m = parse_seen("a 10\nb x\nc 20");
         assert_eq!(m.get("a"), Some(&10));
@@ -6066,7 +6144,7 @@ mod tests {
         let t = |s: &str| (String::from("x"), s.to_string());
         assert_eq!(super::task_card_h(&[]), 0.0);
         assert_eq!(super::task_card_h(&[t("completed"), t("completed")]), 0.0);
-        assert_eq!(super::task_card_h(&[t("completed"), t("pending")]), 72.0);
+        assert_eq!(super::task_card_h(&[t("completed"), t("pending")]), 96.0); // heading row + two 28 px steps
         assert_eq!(super::until_compact(918_300.0, 1_000_000.0).round(), 48_700.0); // the app showed "48k" here
         assert_eq!(super::until_compact(990_000.0, 1_000_000.0), 0.0);
     }
