@@ -1857,7 +1857,7 @@ fn session_file(id: &str) -> Option<std::path::PathBuf> {
 }
 
 /// How much of a session's history file is read when it is opened.
-const HISTORY_TAIL: u64 = 12 << 20;
+const HISTORY_TAIL: u64 = 48 << 20;
 
 fn load_history(info: &SessionInfo) -> Vec<Entry> {
     let p = session_file(&info.id);
@@ -2027,6 +2027,63 @@ pub fn unbase64(s: &str) -> Option<Vec<u8>> {
         out.extend_from_slice(&n.to_be_bytes()[1..1 + k]);
     }
     Some(out)
+}
+
+/// Decoded picture thumbnails by a key of the base64 text (its length and ends), and the ones being decoded.
+static THUMBS: Mutex<Option<std::collections::HashMap<(usize, u64), (u32, u32, std::sync::Arc<Vec<u8>>)>>> = Mutex::new(None);
+static THUMBS_BUSY: Mutex<Option<std::collections::HashSet<(usize, u64)>>> = Mutex::new(None);
+/// Set when a thumbnail finishes, so the conversation is laid out again with it.
+static THUMBS_NEW: AtomicBool = AtomicBool::new(false);
+
+fn thumb_key(b64: &str) -> (usize, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    b64.get(..256).unwrap_or(b64).hash(&mut h);
+    b64.get(b64.len().saturating_sub(256)..).unwrap_or("").hash(&mut h);
+    (b64.len(), h.finish())
+}
+
+/// A PNG's pixel size from its header (no decoding).
+pub fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || &bytes[1..4] != b"PNG" {
+        return None;
+    }
+    Some((u32::from_be_bytes(bytes[16..20].try_into().ok()?), u32::from_be_bytes(bytes[20..24].try_into().ok()?)))
+}
+
+/// Fit w x h inside 240 x 160, as the thumbnails are drawn.
+pub fn fit_thumb(w: u32, h: u32) -> (u32, u32) {
+    let s = (240.0 / w.max(1) as f32).min(160.0 / h.max(1) as f32).min(1.0);
+    (((w as f32 * s).round() as u32).max(1), ((h as f32 * s).round() as u32).max(1))
+}
+
+/// A picture's thumbnail for the conversation: (w, h, pixels when decoded). An undecoded one starts
+/// decoding on a worker thread; the conversation is laid out again when it is ready.
+fn thumb_for(b64: &str) -> Option<(u32, u32, Option<std::sync::Arc<Vec<u8>>>)> {
+    let key = thumb_key(b64);
+    if let Some((w, h, px)) = THUMBS.lock().unwrap().as_ref().and_then(|m| m.get(&key).cloned()) {
+        return Some((w, h, Some(px)));
+    }
+    // the size from the header (pictures without one are decoded here, as before)
+    let head = unbase64(b64.get(..64).unwrap_or(b64)).unwrap_or_default();
+    let Some((w, h)) = png_size(&head).map(|(w, h)| fit_thumb(w, h)) else {
+        let (w, h, px) = picture_thumb(&unbase64(b64)?, 240, 160)?;
+        let px = std::sync::Arc::new(px);
+        THUMBS.lock().unwrap().get_or_insert_with(Default::default).insert(key, (w, h, px.clone()));
+        return Some((w, h, Some(px)));
+    };
+    if THUMBS_BUSY.lock().unwrap().get_or_insert_with(Default::default).insert(key) {
+        let data = b64.to_string();
+        std::thread::spawn(move || {
+            unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
+            if let Some((w, h, px)) = unbase64(&data).and_then(|b| picture_thumb(&b, 240, 160)) {
+                THUMBS.lock().unwrap().get_or_insert_with(Default::default).insert(key, (w, h, std::sync::Arc::new(px)));
+                THUMBS_NEW.store(true, Relaxed);
+                notify();
+            }
+        });
+    }
+    Some((w, h, None))
 }
 
 /// A picture's bytes as a thumbnail that fits max_w x max_h: (w, h, premultiplied BGRA).
@@ -2706,7 +2763,7 @@ enum Part {
 const CELL_PAD: f32 = 12.0; // around a table cell's text
 
 enum Item {
-    User(IDWriteTextLayout, String, Vec<(ID2D1Bitmap, f32, f32)>), // layout, the message as typed (for Copy), picture thumbnails
+    User(IDWriteTextLayout, String, Vec<(Option<ID2D1Bitmap>, f32, f32)>), // layout, the message as typed (for Copy), picture thumbnails (None: still decoding)
 
     Text(Vec<Part>, String),         // parts, the reply's markdown (for Copy)
     Group { start: usize, label: String, target: Option<String>, lines: Vec<IDWriteTextLayout>, open: bool }, // target: the file of a one-file step
@@ -2731,8 +2788,9 @@ unsafe fn build(g: &Gfx, log: &[Entry], width: f32, ui: &Ui) -> Vec<(Item, f32)>
                     let _ = l.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 21.0, 16.0);
                     // pictures sent with it: thumbnails under the bubble, like the app
                     let props = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0 };
-                    let thumbs: Vec<(ID2D1Bitmap, f32, f32)> = e.images.iter().filter_map(|d| unbase64(d)).filter_map(|b| picture_thumb(&b, 240, 160))
-                        .filter_map(|(w, h, px)| g.rt.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(px.as_ptr() as *const c_void), w * 4, &props).ok().map(|bm| (bm, w as f32, h as f32))).collect();
+                    // decoded on a worker thread and cached; until then a placeholder of the right size
+                    let thumbs: Vec<(Option<ID2D1Bitmap>, f32, f32)> = e.images.iter().filter_map(|d| thumb_for(d))
+                        .map(|(w, h, px)| (px.and_then(|px| g.rt.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(px.as_ptr() as *const c_void), w * 4, &props).ok()), w as f32, h as f32)).collect();
                     let empty = e.text.trim().is_empty();
                     let text_h = if empty { 0.0 } else { metrics(&l).height + 22.0 };
                     let pics_h = thumbs.iter().map(|t| t.2).fold(0.0, f32::max);
@@ -3660,6 +3718,9 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         let tail: usize = l.iter().rev().take(3).map(|e| e.text.len() + e.kind.clone() as usize).sum();
         (l.len(), tail, width.to_bits(), ui.expanded.len(), ui.expanded.iter().sum::<usize>())
     };
+    if THUMBS_NEW.swap(false, Relaxed) {
+        ui.items_key = None; // a picture finished decoding: lay out again with it
+    }
     if ui.items_key != Some(key) {
         let log = LOG.lock().unwrap().clone();
         ui.items = build(g, &log, width, ui);
@@ -3719,6 +3780,11 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                     let py = y + if text_h > 0.0 { text_h + 8.0 } else { 0.0 };
                     for (bm, tw, th) in thumbs.iter().rev() {
                         let pr = rect(px - tw, py, px, py + th);
+                        let Some(bm) = bm else {
+                            rt.FillRoundedRectangle(&rrect(pr, 8.0), &b(0x2A2A2A)?);
+                            px -= tw + 8.0;
+                            continue;
+                        };
                         let layer = rt.CreateLayer(None)?;
                         let geo: ID2D1Factory = rt.GetFactory()?;
                         let rr = geo.CreateRoundedRectangleGeometry(&rrect(pr, 8.0))?;
@@ -5992,6 +6058,17 @@ pub unsafe fn snapshot(path: &str) -> windows::core::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn png_header_size_and_fit() {
+        let mut png = vec![0x89, b'P', b'N', b'G', 13, 10, 26, 10, 0, 0, 0, 13, b'I', b'H', b'D', b'R'];
+        png.extend(1920u32.to_be_bytes());
+        png.extend(1080u32.to_be_bytes());
+        assert_eq!(png_size(&png), Some((1920, 1080)));
+        assert_eq!(fit_thumb(1920, 1080), (240, 135));
+        assert_eq!(fit_thumb(100, 50), (100, 50));
+        assert_eq!(png_size(b"GIF89a.................."), None);
+    }
+
     #[test]
     fn app_plan_steps() {
         let l = apply_plan(vec![], &serde_json::json!({"items": [{"content": "a", "status": "in_progress"}, {"content": "b", "status": "pending"}]}));
