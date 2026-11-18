@@ -72,6 +72,8 @@ struct Gfx {
     title: IDWriteTextFormat,
     title14: IDWriteTextFormat, // Task View card titles
     icon10: IDWriteTextFormat,
+    glyph: IDWriteTextFormat,   // the strip's + and X (Segoe Fluent Icons 12, centred)
+    title_c: IDWriteTextFormat, // "New desktop", centred
     brush: ID2D1SolidColorBrush,
 }
 
@@ -96,6 +98,9 @@ thread_local! {
 // ======================= window list =======================
 
 /// Alt+Tab rules (the parts that need no window handle, so they can be tested).
+/// Rust UI's app windows: listed like any other app (only the shell's own surfaces are left out).
+const APP_WINDOWS: [&str; 9] = ["shellbits_clock", "shellbits_terminal", "shellbits_taskmgr", "shellbits_photos", "shellbits_files", "shellbits_settings", "shellbits_calc", "shellbits_notepad", "shellbits_claude"];
+
 fn eligible(visible: bool, cloaked: bool, ex: u32, has_title: bool, class: &str, represents_owner_chain: bool) -> bool {
     let app = ex & WS_EX_APPWINDOW.0 != 0;
     visible
@@ -103,7 +108,8 @@ fn eligible(visible: bool, cloaked: bool, ex: u32, has_title: bool, class: &str,
         && (represents_owner_chain || app)
         && (app || ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) == 0)
         && (has_title || app)
-        && !class.starts_with("shellbits_")
+        // the shell's own surfaces are not windows to switch to; our apps (Calculator, File Explorer...) are
+        && (!class.starts_with("shellbits_") || APP_WINDOWS.contains(&class))
         && class != "Progman"
 }
 
@@ -343,6 +349,39 @@ fn task_close(c: &D2D_RECT_F) -> D2D_RECT_F {
     rect(c.right - 32.0, c.top + 6.0, c.right - 8.0, c.top + 30.0)
 }
 
+/// Task View's desktops strip: one tile per desktop, then "New desktop", centred in the strip.
+pub fn strip_tiles(n: usize, aw: f32, ah: f32) -> (Vec<D2D_RECT_F>, D2D_RECT_F) {
+    let (tw, gap) = (220.0, 12.0);
+    let total = (n + 1) as f32 * tw + n as f32 * gap;
+    let x0 = ((aw - total) / 2.0).round();
+    let (top, bottom) = (ah - STRIP + 16.0, ah - 16.0);
+    let tiles = (0..n).map(|i| rect(x0 + i as f32 * (tw + gap), top, x0 + i as f32 * (tw + gap) + tw, bottom)).collect();
+    let nx = x0 + n as f32 * (tw + gap);
+    (tiles, rect(nx, top, nx + tw, bottom))
+}
+
+fn desk_close(t: &D2D_RECT_F) -> D2D_RECT_F {
+    rect(t.right - 30.0, t.top + 4.0, t.right - 6.0, t.top + 28.0)
+}
+
+/// What a click in the strip means: go to desktop i, close desktop i, or add one.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum StripHit { Desk(usize), Close(usize), New }
+
+fn strip_hit(st: &State, x: f32, y: f32) -> Option<StripHit> {
+    if !st.task {
+        return None;
+    }
+    let (names, _) = crate::vdesk::list();
+    let (tiles, new) = strip_tiles(names.len(), st.area.0, st.area.1);
+    let inside = |r: &D2D_RECT_F| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+    if inside(&new) {
+        return Some(StripHit::New);
+    }
+    let i = tiles.iter().position(inside)?;
+    Some(if names.len() > 1 && inside(&desk_close(&tiles[i])) { StripHit::Close(i) } else { StripHit::Desk(i) })
+}
+
 fn hit(st: &State, x: f32, y: f32) -> Option<(usize, bool)> {
     if st.task {
         let i = st.cards.iter().position(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)?;
@@ -379,6 +418,8 @@ unsafe fn make_gfx() -> windows::core::Result<Gfx> {
         title: fmt(w!("Segoe UI Variable Text"), 12.0, DWRITE_TEXT_ALIGNMENT_LEADING)?,
         title14: fmt(w!("Segoe UI Variable Text"), 14.0, DWRITE_TEXT_ALIGNMENT_LEADING)?,
         icon10: fmt(w!("Segoe Fluent Icons"), 10.0, DWRITE_TEXT_ALIGNMENT_CENTER)?,
+        glyph: fmt(w!("Segoe Fluent Icons"), 12.0, DWRITE_TEXT_ALIGNMENT_CENTER)?,
+        title_c: fmt(w!("Segoe UI Variable Text"), 12.0, DWRITE_TEXT_ALIGNMENT_CENTER)?,
         brush: rt.CreateSolidColorBrush(&rgb(0xFFFFFF), None)?,
         rt,
     })
@@ -394,14 +435,31 @@ unsafe fn draw(st: &State, g: &Gfx) {
         let strip = rect(10.0, ah - STRIP + 8.0, aw - 10.0, ah - 8.0);
         b.SetColor(&rgb(0x141414));
         rt.FillRoundedRectangle(&rrect(strip, 8.0), b);
-        // ponytail: one desktop, shown as it is; more desktops need Windows' private virtual-desktop interfaces
-        let tile = rect((aw / 2.0 - 246.0).round(), strip.top + 8.0, (aw / 2.0 - 246.0).round() + 244.0, strip.bottom - 8.0);
-        b.SetColor(&rgb(0x2B2B2B));
-        rt.FillRoundedRectangle(&rrect(tile, 6.0), b);
+        // our virtual desktops (vdesk.rs): one tile each, the current one underlined, then "New desktop"
+        let (names, cur) = crate::vdesk::list();
+        let (tiles, new) = strip_tiles(names.len(), aw, ah);
+        let words = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        for (i, tile) in tiles.iter().enumerate() {
+            b.SetColor(&rgb(if i == cur { 0x2B2B2B } else { 0x1F1F1F }));
+            rt.FillRoundedRectangle(&rrect(*tile, 6.0), b);
+            b.SetColor(&white);
+            rt.DrawText(&words(&names[i]), &g.title, &rect(tile.left + 10.0, tile.top + 4.0, tile.right - 34.0, tile.top + 26.0), b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+            if names.len() > 1 {
+                let c = desk_close(tile);
+                rt.DrawText(&words("\u{E711}"), &g.glyph, &c, b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+            }
+            if i == cur {
+                b.SetColor(&rgb(0x4CC2FF));
+                let mid = (tile.left + tile.right) / 2.0;
+                rt.FillRoundedRectangle(&rrect(rect(mid - 16.0, tile.bottom - 4.0, mid + 16.0, tile.bottom - 1.0), 1.5), b);
+            }
+        }
+        b.SetColor(&rgb(0x1F1F1F));
+        rt.FillRoundedRectangle(&rrect(new, 6.0), b);
         b.SetColor(&white);
-        rt.DrawText(&"Desktop 1".encode_utf16().collect::<Vec<u16>>(), &g.title, &rect(tile.left + 10.0, tile.top + 4.0, tile.right - 8.0, tile.top + 26.0), b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
-        b.SetColor(&rgb(0x4CC2FF));
-        rt.FillRoundedRectangle(&rrect(rect(tile.left + 106.0, tile.bottom - 4.0, tile.right - 106.0, tile.bottom - 1.0), 1.5), b);
+        let mid_y = (new.top + new.bottom) / 2.0;
+        rt.DrawText(&words("\u{E710}"), &g.glyph, &rect(new.left, mid_y - 30.0, new.right, mid_y - 6.0), b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        rt.DrawText(&words("New desktop"), &g.title_c, &rect(new.left, mid_y, new.right, mid_y + 24.0), b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
         for (i, (it, c)) in st.items.iter().zip(&st.cards).enumerate() {
             b.SetColor(&rgb(0x202020));
             rt.FillRoundedRectangle(&rrect(*c, 8.0), b);
@@ -648,12 +706,10 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 if wp.0 == 2 {
                     // Task View (Win+Tab): stays open until you pick, and starts on the window you're in
                     st.sel = 0;
-                    if n > 0 {
-                        st.shown = true;
-                        place(hwnd, st);
-                    } else {
-                        STATE.store(0, Relaxed);
-                    }
+                    // also with no windows: an empty desktop still needs Task View to switch desktops
+                    let _ = n;
+                    st.shown = true;
+                    place(hwnd, st);
                 } else {
                     st.sel = if n < 2 { 0 } else if wp.0 == 1 { n - 1 } else { 1 };
                     SetTimer(Some(hwnd), T_SHOW, SHOW_DELAY_MS, None);
@@ -701,6 +757,20 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             WM_MOUSELEAVE => {
                 st.hover = None;
                 redraw();
+            }
+            WM_LBUTTONUP if strip_hit(st, dips(lp).0, dips(lp).1).is_some() => {
+                let (x, y) = dips(lp);
+                let what = strip_hit(st, x, y).unwrap();
+                // desktop changes run after Task View has let go of its state (they enumerate windows)
+                let _ = STATE.compare_exchange(3, 0, Relaxed, Relaxed);
+                hide(hwnd, st);
+                std::thread::spawn(move || unsafe {
+                    match what {
+                        StripHit::Desk(i) => crate::vdesk::switch(i),
+                        StripHit::Close(i) => crate::vdesk::close(i),
+                        StripHit::New => crate::vdesk::add(),
+                    }
+                });
             }
             WM_LBUTTONUP => {
                 let (x, y) = dips(lp);
@@ -916,6 +986,8 @@ mod tests {
         assert!(!eligible(true, false, normal, true, "Dialog", false)); // its owner stands for it
         assert!(!eligible(true, false, WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0, true, "shellbits_alttab", true));
         assert!(!eligible(true, false, normal, true, "shellbits_launcher", true));
+        assert!(eligible(true, false, normal, true, "shellbits_calc", true)); // our apps are apps
+        assert!(eligible(true, false, normal, true, "shellbits_files", true));
         assert!(!eligible(true, false, normal, true, "Progman", true));
     }
 

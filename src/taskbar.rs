@@ -215,6 +215,14 @@ pub(crate) unsafe fn toggle_from_start(target: &str) {
     }
 }
 
+/// Ask our taskbar to look at the windows again now (a desktop switch hid / showed some).
+pub(crate) unsafe fn refresh_soon() {
+    let h = HWND(TASKBAR.load(Relaxed) as *mut c_void);
+    if !h.is_invalid() {
+        let _ = PostMessageW(Some(h), WM_APP + 91, WPARAM(0), LPARAM(0));
+    }
+}
+
 /// Pinned apps come first, in pin order, whether they are running or not (like Windows).
 fn merge_pins(mut apps: Vec<App>, pins: &[(String, String)]) -> Vec<App> {
     let mut out = Vec::new();

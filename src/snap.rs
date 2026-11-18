@@ -19,6 +19,10 @@ static OPEN: AtomicBool = AtomicBool::new(false);
 const WM_SNAP_OPEN: u32 = WM_APP + 60; // lParam: the window to arrange
 const WM_SNAP_KEY: u32 = WM_APP + 61; // wParam: digit 1..9, or 0 for Esc
 const WM_SNAP_ARROW: u32 = WM_APP + 71; // wParam: the arrow's vk, lParam: the window (Win+arrow)
+/// Drag-to-top snap bar. wParam 0: a window started moving (lParam: it); 1: it stopped; 2 (tests only):
+/// pretend the pointer is at lParam = (y << 16) | x screen pixels instead of reading the real one.
+const WM_SNAP_DRAG: u32 = WM_APP + 72;
+const T_BAR: usize = 2;
 
 type Zone = (f32, f32, f32, f32); // x, y, width, height as fractions of the work area
 
@@ -41,9 +45,21 @@ const W: f32 = PAD * 2.0 + TILE_W * 3.0 + GAP * 2.0;
 const H: f32 = PAD * 2.0 + TILE_H * 2.0 + GAP;
 
 thread_local! {
+    static DRAGGED: Cell<isize> = const { Cell::new(0) }; // the window being moved by its title bar (snap bar)
+    static BAR: Cell<bool> = const { Cell::new(false) }; // the picker is showing as the snap bar
+    static FAKE_PT: Cell<Option<(i32, i32)>> = const { Cell::new(None) }; // tests: the pointer's place
     static TARGET: Cell<isize> = const { Cell::new(0) };
     static HOVER: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
     static PICKED: Cell<Option<usize>> = const { Cell::new(None) }; // layout chosen by its number, waiting for the zone's
+}
+
+/// The snap bar comes down when the pointer, dragging a window, touches the top of the screen it is on
+/// (Windows: within a few pixels of the top edge), and stays while the pointer is over it.
+pub fn bar_wanted(pt_y: i32, work_top: i32, bar_bottom: Option<i32>) -> bool {
+    match bar_bottom {
+        None => pt_y <= work_top + 6,
+        Some(b) => pt_y <= b + 24,
+    }
 }
 
 /// Where a zone lands inside a work area, in pixels (edges shared with its neighbours).
@@ -168,6 +184,66 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     choose(hwnd, 0, (z.0 > 0.0) as usize);
                 }
                 Arrow::Zone(z) => place(h, z),
+            }
+        }
+        WM_SNAP_DRAG => match wp.0 {
+            0 => {
+                let h = HWND(lp.0 as *mut c_void);
+                let style = GetWindowLongW(h, GWL_STYLE) as u32;
+                if IsWindow(Some(h)).as_bool() && style & WS_THICKFRAME.0 != 0 && !OPEN.load(Relaxed) {
+                    DRAGGED.with(|d| d.set(h.0 as isize));
+                    SetTimer(Some(hwnd), T_BAR, 30, None);
+                }
+            }
+            1 => {
+                let _ = KillTimer(Some(hwnd), T_BAR);
+                let target = HWND(DRAGGED.with(|d| d.replace(0)) as *mut c_void);
+                FAKE_PT.with(|f| f.set(None));
+                if BAR.with(|b| b.replace(false)) {
+                    // dropped on a zone of the bar: the window goes there (and Snap Assist offers the rest)
+                    match HOVER.with(|c| c.get()) {
+                        Some((l, z)) if IsWindow(Some(target)).as_bool() => {
+                            TARGET.with(|t| t.set(target.0 as isize));
+                            choose(hwnd, l, z);
+                        }
+                        _ => hide(hwnd),
+                    }
+                }
+            }
+            _ => {
+                FAKE_PT.with(|f| f.set(Some(((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32))));
+                let _ = SendMessageW(hwnd, WM_TIMER, Some(WPARAM(T_BAR)), Some(LPARAM(0)));
+            }
+        },
+        WM_TIMER if wp.0 == T_BAR => {
+            // follow the pointer while the window is dragged
+            let mut pt = POINT::default();
+            match FAKE_PT.with(|f| f.get()) {
+                Some((x, y)) => pt = POINT { x, y },
+                None => _ = GetCursorPos(&mut pt),
+            }
+            let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut mi);
+            let showing = BAR.with(|b| b.get());
+            let mut me = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut me);
+            if bar_wanted(pt.y, mi.rcWork.top, showing.then_some(me.bottom)) {
+                if !showing {
+                    // the layouts, centred at the top of that screen
+                    let (w_, h) = ((W * s) as i32, (H * s) as i32);
+                    let x = (mi.rcWork.left + mi.rcWork.right - w_) / 2;
+                    let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, mi.rcWork.top + (8.0 * s) as i32, w_, h, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+                    let _ = GetWindowRect(hwnd, &mut me);
+                    BAR.with(|b| b.set(true));
+                }
+                let over = hit((pt.x - me.left) as f32 / s, (pt.y - me.top) as f32 / s);
+                if HOVER.with(|c| c.replace(over)) != over || !showing {
+                    let _ = InvalidateRect(Some(hwnd), None, true);
+                }
+            } else if showing {
+                BAR.with(|b| b.set(false));
+                HOVER.with(|c| c.set(None));
+                let _ = ShowWindow(hwnd, SW_HIDE);
             }
         }
         WM_TIMER => {
@@ -406,7 +482,21 @@ pub unsafe fn create(inst: HINSTANCE) -> windows::core::Result<()> {
     let _ = DwmSetWindowAttribute(a, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const c_void, 4);
     let _ = crate::fluent_window(a); // Windows' blurred panel material
     ASSIST.store(a.0 as isize, Relaxed);
+    if crate::session::SHELL.load(Relaxed) {
+        use windows::Win32::UI::Accessibility::SetWinEventHook;
+        let _ = SetWinEventHook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND, None, Some(on_move), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    }
     Ok(())
+}
+
+/// A window started or stopped being moved or sized by the mouse: tell the snap bar.
+unsafe extern "system" fn on_move(_: windows::Win32::UI::Accessibility::HWINEVENTHOOK, event: u32, h: HWND, id_object: i32, _: i32, _: u32, _: u32) {
+    if id_object != OBJID_WINDOW.0 {
+        return;
+    }
+    let snap = HWND(SNAP.load(Relaxed) as *mut c_void);
+    let phase = if event == EVENT_SYSTEM_MOVESIZESTART { 0 } else { 1 };
+    let _ = PostMessageW(Some(snap), WM_SNAP_DRAG, WPARAM(phase), LPARAM(h.0 as isize));
 }
 
 // ======================= Snap Assist =======================
@@ -646,6 +736,19 @@ unsafe extern "system" fn assist_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         LRESULT(0)
     })
+}
+
+#[cfg(test)]
+mod bar_tests {
+    #[test]
+    fn bar_comes_down_at_the_top_edge_and_stays_while_over_it() {
+        assert!(super::bar_wanted(0, 0, None));
+        assert!(super::bar_wanted(5, 0, None));
+        assert!(!super::bar_wanted(40, 0, None));
+        // showing (bottom at 160): stays down while the pointer is on it or just under it
+        assert!(super::bar_wanted(150, 0, Some(160)));
+        assert!(!super::bar_wanted(300, 0, Some(160)));
+    }
 }
 
 #[cfg(test)]

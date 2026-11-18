@@ -2254,6 +2254,22 @@ pub unsafe fn on_key(k: &KBDLLHOOKSTRUCT, up: bool) -> bool {
                     let _ = writeln!(f, "shell key vk={vk:#x} win_state={} shift={shift} ctrl_alt={ctrl_alt}", WIN_STATE.load(Relaxed));
                 }
             }
+            let ctrl_only = GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000 != 0 && GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000 == 0;
+            if ctrl_only && !shift && matches!(vk, 0x44 | 0x25 | 0x27 | 0x73) {
+                // Win+Ctrl+D new desktop, Win+Ctrl+Left/Right switch, Win+Ctrl+F4 close it (vdesk.rs)
+                WIN_STATE.store(2, Relaxed);
+                SWALLOW_VK.store(vk, Relaxed);
+                inject(&[(0xE8, false), (0xE8, true)]);
+                std::thread::spawn(move || unsafe {
+                    match vk {
+                        0x44 => crate::vdesk::add(),
+                        0x25 => crate::vdesk::step(false),
+                        0x27 => crate::vdesk::step(true),
+                        _ => { let cur = crate::vdesk::list().1; crate::vdesk::close(cur); }
+                    }
+                });
+                return true;
+            }
             if !ctrl_alt && SHELL_KEYS.contains(&(vk, shift)) {
                 WIN_STATE.store(2, Relaxed);
                 SWALLOW_VK.store(vk, Relaxed);

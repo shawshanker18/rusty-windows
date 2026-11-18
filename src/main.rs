@@ -37,6 +37,7 @@ mod settings;
 mod taskbar;
 mod toast;
 mod tray;
+mod vdesk;
 mod wallpaper;
 mod winx;
 
@@ -610,6 +611,9 @@ fn main() -> windows::core::Result<()> {
             }
         }
         snap::create(inst)?;
+        if session::SHELL.load(Relaxed) {
+            vdesk::restore_after_restart(); // windows a crashed shell left on other desktops come back
+        }
         clip::create(inst)?;
         emoji::create(inst)?;
         lang::create(inst)?;
@@ -699,6 +703,21 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         return LRESULT(0);
     }
     match msg {
+        // virtual desktops by message (tests on the dev desktop, where no real key arrives):
+        // wParam 0 new, 1 left, 2 right, 3 close the current one, 4 go to desktop lParam
+        m if m == WM_APP + 120 => {
+            let (w, l) = (wp.0, lp.0 as usize);
+            std::thread::spawn(move || unsafe {
+                match w {
+                    0 => vdesk::add(),
+                    1 => vdesk::step(false),
+                    2 => vdesk::step(true),
+                    3 => vdesk::close(vdesk::list().1),
+                    _ => vdesk::switch(l),
+                }
+            });
+            return LRESULT(0);
+        }
         WM_HOTKEY => {
             let id = wp.0 as i32;
             let id = if (11..=17).contains(&id) { id - 10 } else { id }; // physical keys / Win+Ctrl+T -> same actions
