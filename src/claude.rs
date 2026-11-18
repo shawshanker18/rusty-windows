@@ -925,6 +925,29 @@ pub fn breakdown(used: f64, window: f64, memory: f64, skills: f64) -> Vec<(u32, 
 }
 
 /// (memory-file tokens, skill-listing tokens) for a session folder, cached per folder.
+/// Memory files Claude Code loads for a session: ~/.claude/CLAUDE.md, CLAUDE.md in the folder and each
+/// folder above it, and the session's auto-memory index (memory/MEMORY.md beside its history).
+fn memory_files(folder: &str, session: Option<&str>) -> Vec<String> {
+    let home = std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join(".claude");
+    let mut v: Vec<std::path::PathBuf> = vec![home.join("CLAUDE.md")];
+    let mut dir = Some(std::path::Path::new(folder));
+    while let Some(d) = dir {
+        v.push(d.join("CLAUDE.md"));
+        dir = d.parent();
+    }
+    if let Some(f) = session.and_then(session_file) {
+        if let Some(d) = f.parent() {
+            v.push(d.join("memory").join("MEMORY.md"));
+        }
+    }
+    let mut out: Vec<String> = v.into_iter().filter(|p| p.is_file()).map(|p| p.display().to_string()).collect();
+    out.dedup();
+    *MEM_LIST.lock().unwrap() = out.clone();
+    out
+}
+static MEM_LIST: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static MEM_OPEN: AtomicBool = AtomicBool::new(false);
+
 fn context_parts(folder: &str) -> (f64, f64) {
     static CACHE: Mutex<Option<(String, f64, f64)>> = Mutex::new(None);
     if let Some((f, m, k)) = CACHE.lock().unwrap().as_ref() {
@@ -2125,6 +2148,8 @@ enum Act {
     MoreOutputs,   // "Show more" / "Show less" under the Outputs list
     ChangesRow,    // the Changes line: opens the diff pane
     DiffOpen(usize), // Changes pane: open that file
+    MemFold,         // the Context panel's "Memory files" fold
+    MemFile(usize),  // ...one of them: open it
     FindPrev,
     FindNext,
     FindClose,
@@ -2885,7 +2910,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             let status = STATUS.lock().unwrap().as_ref().and_then(|m| m.get(&sessions[i].id).cloned()).unwrap_or_default();
             let dot = status_dot(&status);
             let tx = if name == "Pinned" {
-                lucide(rt, "code", rect(18.0, y, 36.0, y + 32.0), 15.0, &soft);
+                lucide(rt, "code-xml", rect(18.0, y, 36.0, y + 32.0), 15.0, &soft);
                 44.0
             } else {
                 18.0
@@ -3358,15 +3383,36 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                 txt(&share, &g.small, rect(cw - 16.0 - measure(g, &share) - 2.0, py, cw - 8.0, py + 24.0), &white);
                 py += 24.0;
             }
-            // the CLI's report already keeps its buffer apart: what is left before compacting is its free space
-            let left = if report.is_some() { rows.iter().find(|r| r.1 == "Free space").map_or(0.0, |r| r.2) } else { until_compact(used, window) };
-            txt(&format!("{} until auto-compact", tokens(left)), &g.small, rect(x + 17.0, py + 6.0, cw - 130.0, py + 30.0), &soft);
-            let br = rect(cw - 124.0, py + 4.0, cw - 16.0, py + 30.0);
-            rt.FillRoundedRectangle(&rrect(br, 6.0), &b(if hov(Act::Compact) { 0x3A3A3A } else { 0x2C2C2C })?);
-            let label = "Compact session";
-            txt(label, &g.small, rect(br.left + (br.right - br.left - measure(g, label)) / 2.0, br.top, br.right, br.bottom), &white);
-            hits.push((br, Act::Compact));
-            py += 34.0;
+            let _ = used;
+            // the app's foldable list under the rows: "> Memory files  N" (click shows them, a name opens it)
+            let mems = memory_files(&set.folder, set.session.as_deref());
+            if !mems.is_empty() {
+                py += 6.0;
+                let r = rect(x + 8.0, py, cw - 8.0, py + 24.0);
+                if hov(Act::MemFold) {
+                    rt.FillRoundedRectangle(&rrect(r, 4.0), &b(C_HOVER)?);
+                }
+                let open = MEM_OPEN.load(Relaxed);
+                lucide(rt, if open { "chevron-down" } else { "chevron-right" }, rect(x + 14.0, py, x + 30.0, py + 24.0), 12.0, &soft);
+                txt("Memory files", &g.small, rect(x + 41.0, py, cw - 60.0, py + 24.0), &soft);
+                let n = mems.len().to_string();
+                txt(&n, &g.small, rect(cw - 16.0 - measure(g, &n) - 2.0, py, cw - 8.0, py + 24.0), &soft);
+                hits.push((r, Act::MemFold));
+                py += 24.0;
+                if open {
+                    for (k, m) in mems.iter().enumerate() {
+                        let r = rect(x + 8.0, py, cw - 8.0, py + 24.0);
+                        if hov(Act::MemFile(k)) {
+                            rt.FillRoundedRectangle(&rrect(r, 4.0), &b(C_HOVER)?);
+                        }
+                        let name = std::path::Path::new(m).parent().and_then(|d| d.file_name()).map(|d| format!("{}/{}", d.to_string_lossy(), std::path::Path::new(m).file_name().unwrap_or_default().to_string_lossy())).unwrap_or_else(|| m.clone());
+                        txt(&name, &g.small, rect(x + 41.0, py, cw - 16.0, py + 24.0), &soft);
+                        hits.push((r, Act::MemFile(k)));
+                        py += 24.0;
+                    }
+                }
+            }
+            py += 10.0;
             let cost = *COST.lock().unwrap();
             if cost > 0.0 {
                 txt(&format!("This window's turns: ${cost:.2} at API rates"), &g.small, rect(x + 17.0, py, cw - 16.0, py + 22.0), &soft);
@@ -3432,7 +3478,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                 }
                 let name = f.rsplit(['\\', '/']).next().unwrap_or(f);
                 let code = ["rs", "py", "js", "ts", "tsx", "jsx", "c", "cpp", "h", "go", "java", "cs", "html", "css", "json", "toml"].contains(&name.rsplit('.').next().unwrap_or(""));
-                lucide(rt, if code { "code" } else { "file" }, icon(r), 18.0, &soft);
+                lucide(rt, if code { "code-xml" } else { "file" }, icon(r), 18.0, &soft);
                 txt(name, &g.side, label(r), &white);
                 hits.push((r, Act::Output(k)));
                 py += 32.0;
@@ -3458,7 +3504,11 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                 if hov(Act::ChangesRow) {
                     rt.FillRoundedRectangle(&rrect(r, 5.0), &b(C_HOVER)?);
                 }
-                lucide(rt, "diff", icon(r), 18.0, &soft);
+                // the app's icon: ± inside a rounded square
+                let ir = icon(r);
+                let (cx, cy) = ((ir.left + ir.right) / 2.0, (ir.top + ir.bottom) / 2.0);
+                rt.DrawRoundedRectangle(&rrect(rect(cx - 7.0, cy - 7.0, cx + 7.0, cy + 7.0), 2.5), &soft, 1.3, None);
+                lucide(rt, "diff", rect(cx - 9.0, cy - 9.0, cx + 9.0, cy + 9.0), 9.0, &soft);
                 let plus = format!("+{}", thousands(a));
                 txt(&plus, &g.small, rect(x + 47.0, py, cw - 16.0, py + 28.0), &b(0x3FB950)?);
                 txt(&format!("\u{2212}{}", thousands(d)), &g.small, rect(x + 47.0 + measure(g, &plus) + 8.0, py, cw - 16.0, py + 28.0), &b(0xF85149)?);
@@ -5138,6 +5188,12 @@ unsafe fn click(hwnd: HWND, act: Act) {
                 None
             });
             if let Some(f) = file {
+                windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &windows::core::HSTRING::from(f), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+            }
+        }
+        Act::MemFold => _ = MEM_OPEN.fetch_xor(true, Relaxed),
+        Act::MemFile(k) => {
+            if let Some(f) = MEM_LIST.lock().unwrap().get(k).cloned() {
                 windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &windows::core::HSTRING::from(f), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
             }
         }
