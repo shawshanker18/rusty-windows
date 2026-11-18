@@ -30,7 +30,7 @@ const C_RIBBON: u32 = 0x2B2B2B;
 const ACCENT: u32 = 0x4CC2FF;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Tool { Pencil, Brush, Eraser, Fill, Line, Rect, Ellipse, Picker }
+pub enum Tool { Pencil, Brush, Eraser, Fill, Line, Rect, Ellipse, Picker, Text }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Hit { Tool(Tool), Color(usize), Size(u32), Undo, Redo, Open, Save, New }
@@ -268,6 +268,49 @@ fn to_canvas(x: f32, y: f32) -> (i32, i32) {
     (((x - ox) / z).floor() as i32, ((y - oy) / z).floor() as i32)
 }
 
+/// Write `words` with GDI (Segoe UI, `px` tall) into the canvas, top-left at `p`, blended in `color` (0xRRGGBB).
+unsafe fn put_text(c: &mut Canvas, p: (i32, i32), words: &str, color: u32, px: i32) {
+    let dc = CreateCompatibleDC(None);
+    let font = CreateFontW(-px, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, 0, windows::core::w!("Segoe UI"));
+    let old_font = SelectObject(dc, font.into());
+    let mut wide: Vec<u16> = words.encode_utf16().collect();
+    let mut r = RECT::default();
+    DrawTextW(dc, &mut wide, &mut r, DT_CALCRECT | DT_NOPREFIX);
+    let (w, h) = (r.right.max(1), r.bottom.max(1));
+    let bmi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
+    let mut bits = std::ptr::null_mut();
+    if let Ok(hb) = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+        let old_bmp = SelectObject(dc, hb.into());
+        // white text on black: the red channel is then how much each pixel is covered
+        SetBkColor(dc, COLORREF(0));
+        SetTextColor(dc, COLORREF(0xFFFFFF));
+        SetBkMode(dc, OPAQUE);
+        DrawTextW(dc, &mut wide, &mut r, DT_NOPREFIX);
+        let _ = GdiFlush();
+        let mask = std::slice::from_raw_parts(bits as *const u32, (w * h) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let a = (mask[(y * w + x) as usize] >> 16) & 0xFF;
+                let (cx, cy) = (p.0 + x, p.1 + y);
+                if a == 0 || cx < 0 || cy < 0 || cx >= c.w || cy >= c.h { continue; }
+                let i = (cy * c.w + cx) as usize;
+                c.px[i] = blend(c.px[i], color, a);
+            }
+        }
+        SelectObject(dc, old_bmp);
+        let _ = DeleteObject(hb.into());
+    }
+    SelectObject(dc, old_font);
+    let _ = DeleteObject(font.into());
+    let _ = DeleteDC(dc);
+}
+
+/// Mix 0xRRGGBB `top` over `under` by `a`/255.
+pub fn blend(under: u32, top: u32, a: u32) -> u32 {
+    let ch = |s: u32| { let (u, t) = ((under >> s) & 0xFF, (top >> s) & 0xFF); ((u * (255 - a) + t * a) / 255) << s };
+    ch(16) | ch(8) | ch(0)
+}
+
 /// Apply the tool at canvas point p (pressing, or dragging from the last point).
 fn stroke(s: &mut State, p: (i32, i32), first: bool) {
     let r = (s.size as i32 / 2).max(0);
@@ -333,7 +376,7 @@ unsafe fn draw(st: &mut State, w: f32) -> windows::core::Result<()> {
     rt.FillRectangle(&rect(x + 4.0, 16.0, x + 5.0, 72.0), &b(0x454545)?);
     x += 16.0;
     // tools
-    for (t, g, label) in [(Tool::Pencil, "\u{ED63}", "Pencil"), (Tool::Brush, "\u{E790}", "Brush"), (Tool::Eraser, "\u{E75C}", "Eraser"), (Tool::Fill, "\u{E771}", "Fill"), (Tool::Picker, "\u{EF3C}", "Picker"), (Tool::Line, "\u{E738}", "Line"), (Tool::Rect, "\u{E003}", "Rectangle"), (Tool::Ellipse, "\u{EA3A}", "Ellipse")] {
+    for (t, g, label) in [(Tool::Pencil, "\u{ED63}", "Pencil"), (Tool::Brush, "\u{E790}", "Brush"), (Tool::Eraser, "\u{E75C}", "Eraser"), (Tool::Fill, "\u{E771}", "Fill"), (Tool::Picker, "\u{EF3C}", "Picker"), (Tool::Line, "\u{E738}", "Line"), (Tool::Rect, "\u{E003}", "Rectangle"), (Tool::Ellipse, "\u{EA3A}", "Ellipse"), (Tool::Text, "\u{E8D2}", "Text")] {
         let r = rect(x, 10.0, x + 52.0, 78.0);
         if st.tool == t {
             rt.FillRoundedRectangle(&rr(r, 6.0), &b(0x45474A)?);
@@ -435,6 +478,24 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return LRESULT(0);
             }
             let p = to_canvas(x, y);
+            if ST.with(|s| s.borrow().tool == Tool::Text) {
+                // Text: ask for the words, then write them at the click in the current colour and size
+                if let Some(words) = crate::dialog::ask_text(Some(hwnd), "Text", "Type the text to put on the picture.", "", "Add").filter(|w| !w.is_empty()) {
+                    ST.with(|st| {
+                        let mut st = st.borrow_mut();
+                        let snap = st.canvas.clone();
+                        st.undo.push(snap);
+                        if st.undo.len() > 40 { st.undo.remove(0); }
+                        st.redo.clear();
+                        let (c, px) = (st.color, 12 + st.size as i32 * 4);
+                        put_text(&mut st.canvas, p, &words, c, px);
+                        st.dirty = true;
+                    });
+                    set_title(hwnd);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                return LRESULT(0);
+            }
             ST.with(|st| {
                 let mut st = st.borrow_mut();
                 let snap = st.canvas.clone();
@@ -500,6 +561,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 (false, b'R') => Some(Hit::Tool(Tool::Rect)),
                 (false, b'O') => Some(Hit::Tool(Tool::Ellipse)),
                 (false, b'I') => Some(Hit::Tool(Tool::Picker)),
+                (false, b'T') => Some(Hit::Tool(Tool::Text)),
                 (false, 0xDB) => Some(Hit::Size(ST.with(|st| st.borrow().size).saturating_sub(2).max(1))),
                 (false, 0xDD) => Some(Hit::Size((ST.with(|st| st.borrow().size) + 2).min(40))),
                 _ => None,
@@ -577,5 +639,15 @@ mod zoom_tests {
         assert_eq!(super::zoom_step(100, -1), 50);
         assert_eq!(super::zoom_step(800, 1), 800);
         assert_eq!(super::zoom_step(12, -1), 12);
+    }
+}
+
+#[cfg(test)]
+mod text_tests {
+    #[test]
+    fn blending() {
+        assert_eq!(super::blend(0xFFFFFF, 0x000000, 255), 0);
+        assert_eq!(super::blend(0xFFFFFF, 0xFF0000, 0), 0xFFFFFF);
+        assert_eq!(super::blend(0x000000, 0xFFFFFF, 51), 0x333333);
     }
 }
