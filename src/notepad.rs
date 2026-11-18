@@ -1255,13 +1255,22 @@ unsafe fn squiggles(edit: HWND) {
     let start = SendMessageW(edit, EM_LINEINDEX, Some(WPARAM(first)), None).0.max(0) as usize;
     let end = match SendMessageW(edit, EM_LINEINDEX, Some(WPARAM(first + rows)), None).0 { -1 => n, e => (e as usize).min(n) };
     let seg = text[start.min(n)..end.max(start).min(n)].to_vec();
-    let errs = CHECKED.with(|c| {
-        let mut c = c.borrow_mut();
-        if c.0 != seg {
-            *c = (seg.clone(), misspelled(&seg));
+    // the spell checker is a COM call that can pump messages (and paint again): never hold the cache
+    // across it, and a paint that arrives meanwhile just skips the squiggles
+    let cached = CHECKED.with(|c| c.try_borrow().ok().map(|c| (c.0 == seg).then(|| c.1.clone())));
+    let errs = match cached {
+        None => {
+            SelectObject(hdc, old);
+            ReleaseDC(Some(edit), hdc);
+            return;
         }
-        c.1.clone()
-    });
+        Some(Some(e)) => e,
+        Some(None) => {
+            let e = misspelled(&seg);
+            CHECKED.with(|c| if let Ok(mut c) = c.try_borrow_mut() { *c = (seg.clone(), e.clone()); });
+            e
+        }
+    };
     let caret = (SendMessageW(edit, EM_GETSEL, None, None).0 >> 16) as usize & 0xFFFF_FFFF;
     let pos = |i: usize| -> Option<(i32, i32)> {
         let r = SendMessageW(edit, EM_POSFROMCHAR, Some(WPARAM(i)), None).0;
