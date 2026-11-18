@@ -50,11 +50,42 @@ pub fn scroll_to(sel: usize, top: usize, shown: usize, total: usize) -> usize {
     if sel < top { sel } else if sel >= top + shown { sel + 1 - shown } else { top }.min(max_top)
 }
 
+// Pinned items (Ctrl+P): kept by us in %LOCALAPPDATA%\shellbits\clip-pins.txt, shown first, kept by Clear all.
+fn pins_file() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("shellbits").join("clip-pins.txt")
+}
+pub fn load_pins() -> Vec<String> {
+    std::fs::read_to_string(pins_file()).unwrap_or_default().split('\u{0}').filter(|s| !s.is_empty()).map(String::from).collect()
+}
+fn save_pins(v: &[String]) {
+    let f = pins_file();
+    if let Some(d) = f.parent() { let _ = std::fs::create_dir_all(d); }
+    let _ = std::fs::write(f, v.join("\u{0}"));
+}
+/// Pinned texts first (ids "pin:n"), then the history without repeats of them.
+pub fn with_pins(pins: &[String], hist: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = pins.iter().enumerate().map(|(i, p)| (format!("pin:{i}"), p.clone())).collect();
+    v.extend(hist.into_iter().filter(|h| h.1.is_empty() || !pins.contains(&h.1)));
+    v
+}
+/// Pin or unpin a text item.
+fn toggle_pin(text: &str) {
+    if text.is_empty() { return; }
+    let mut v = load_pins();
+    if let Some(i) = v.iter().position(|p| p == text) { v.remove(i); } else { v.insert(0, text.to_string()); }
+    save_pins(&v);
+}
+
 /// Remove one item from Windows' history (or all of them), then post the fresh list.
 fn remove(id: Option<String>, hwnd: isize) {
     std::thread::spawn(move || unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
         match id {
+            Some(id) if id.starts_with("pin:") => {
+                let mut v = load_pins();
+                if let Some(i) = id[4..].parse::<usize>().ok().filter(|i| *i < v.len()) { v.remove(i); }
+                save_pins(&v);
+            }
             None => {
                 let _ = Clipboard::ClearHistory();
             }
@@ -146,7 +177,7 @@ pub fn history() -> Option<Vec<(String, String)>> {
         }
     }
     *THUMBS.lock().unwrap() = thumbs;
-    Some(out)
+    Some(with_pins(&load_pins(), out))
 }
 
 /// What a row shows: the text on one line, cut to `max` characters.
@@ -159,10 +190,17 @@ pub fn preview(text: &str, max: usize) -> String {
 fn paste(id: String, target: isize) {
     std::thread::spawn(move || unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
-        let item = Clipboard::GetHistoryItemsAsync().and_then(|a| a.get()).and_then(|r| r.Items()).ok().and_then(|items| items.into_iter().find(|i| i.Id().map(|x| x.to_string() == id).unwrap_or(false)));
-        let Some(item) = item else { return };
-        if Clipboard::SetHistoryItemAsContent(&item).is_err() {
-            return;
+        if let Some(n) = id.strip_prefix("pin:").and_then(|n| n.parse::<usize>().ok()) {
+            let Some(text) = load_pins().get(n).cloned() else { return };
+            let pkg = windows::ApplicationModel::DataTransfer::DataPackage::new();
+            let Ok(pkg) = pkg else { return };
+            if pkg.SetText(&windows::core::HSTRING::from(text)).is_err() || Clipboard::SetContent(&pkg).is_err() { return; }
+        } else {
+            let item = Clipboard::GetHistoryItemsAsync().and_then(|a| a.get()).and_then(|r| r.Items()).ok().and_then(|items| items.into_iter().find(|i| i.Id().map(|x| x.to_string() == id).unwrap_or(false)));
+            let Some(item) = item else { return };
+            if Clipboard::SetHistoryItemAsContent(&item).is_err() {
+                return;
+            }
         }
         let t = HWND(target as *mut c_void);
         if IsWindow(Some(t)).as_bool() {
@@ -304,6 +342,12 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     st.top = scroll_to(st.sel, st.top, MAX_ROWS, n);
                     let _ = InvalidateRect(Some(hwnd), None, true);
                 }
+                VIRTUAL_KEY(0x150) if n > 0 => {
+                    let text = st.items[st.sel].1.clone();
+                    drop(st);
+                    toggle_pin(&text);
+                    remove(Some(String::new()), hwnd.0 as isize); // no such item: just reloads the list
+                }
                 VK_BACK | VK_SPACE | VIRTUAL_KEY(0x30..=0x39) | VIRTUAL_KEY(0x41..=0x5A) => {
                     let k = wp.0 as u8;
                     if k == VK_BACK.0 as u8 {
@@ -426,6 +470,11 @@ pub unsafe fn on_key(k: &KBDLLHOOKSTRUCT, up: bool) -> bool {
         return false;
     }
     let mods = (GetAsyncKeyState(VK_CONTROL.0 as i32) | GetAsyncKeyState(VK_MENU.0 as i32) | GetAsyncKeyState(VK_LWIN.0 as i32)) < 0;
+    let ctrl_p = k.vkCode == 0x50 && GetAsyncKeyState(VK_CONTROL.0 as i32) < 0;
+    if ctrl_p {
+        if !up { let _ = PostMessageW(Some(HWND(CLIP.load(Relaxed) as *mut c_void)), WM_CLIP_KEY, WPARAM(0x150), LPARAM(0)); }
+        return true;
+    }
     let typed = !mods && matches!(k.vkCode, 0x08 | 0x20 | 0x30..=0x39 | 0x41..=0x5A);
     if !typed && !matches!(VIRTUAL_KEY(k.vkCode as u16), VK_ESCAPE | VK_UP | VK_DOWN | VK_RETURN | VK_DELETE) {
         return false;
@@ -505,6 +554,10 @@ unsafe fn draw(dc: HDC, rc: &RECT, s: f32, st: &State) -> windows::core::Result<
         } else {
             txt(&preview(text, 110), &body, rect(PAD + 12.0, y + 10.0, w - PAD - 40.0, y + ROW - 10.0), 0xFFFFFF)?;
         }
+        if id.starts_with("pin:") {
+            let pin = dw.CreateTextFormat(w!("Segoe Fluent Icons"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12.0, w!(""))?;
+            txt("\u{E840}", &pin, rect(w - PAD - 58.0, y + 14.0, w - PAD - 40.0, y + 32.0), 0xC5C5C5)?;
+        }
         if st.hover == Some(i) {
             let x = font(12.0, DWRITE_FONT_WEIGHT_NORMAL)?;
             x.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
@@ -524,6 +577,11 @@ mod tests {
         assert_eq!(super::filtered(&all, "").len(), 2);
     }
     use super::*;
+    #[test]
+    fn pins_come_first_once() {
+        let v = with_pins(&["b".into()], vec![("1".into(), "a".into()), ("2".into(), "b".into())]);
+        assert_eq!(v, vec![("pin:0".to_string(), "b".to_string()), ("1".to_string(), "a".to_string())]);
+    }
     #[test]
     fn picture_fit() {
         assert_eq!(fit(1920, 1080, 300, 48), (85, 48));
