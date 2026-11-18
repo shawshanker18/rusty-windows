@@ -475,6 +475,12 @@ pub fn hotkey(vk: u32, shift: bool) -> bool {
                     let _ = std::process::Command::new(exe).arg("--snip").spawn();
                 }
             }
+            (b'R', true) => {
+                // Win+Shift+R: Snipping Tool's screen recording, ours in a process of its own
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = std::process::Command::new(exe).arg("--record").spawn();
+                }
+            }
             (b'D', false) => show_desktop(true),
             (b'M', false) => show_desktop(false),
             (0x24, false) => minimise_others(),
