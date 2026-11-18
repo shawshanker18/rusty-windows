@@ -143,9 +143,61 @@ unsafe fn watchdog(args: &[String]) -> windows::core::Result<()> {
 }
 
 /// Send an "open this app" request to the apps process, starting it if it is not running.
+/// The apps process's window, if one is alive and answering. A process stuck while closing (seen: the
+/// browser engine's shutdown hanging) keeps its window, and requests posted there were lost - so every
+/// candidate is pinged first, and a mute one is skipped.
+unsafe fn live_apps_window() -> Option<HWND> {
+    let mut prev: Option<HWND> = None;
+    loop {
+        let h = FindWindowExW(None, prev, w!("shellbits_apps"), None).ok().filter(|h| !h.is_invalid())?;
+        let mut res = 0usize;
+        if SendMessageTimeoutW(h, WM_APPS_PING, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, Some(&mut res)).0 != 0 && res == APPS_ALIVE {
+            return Some(h);
+        }
+        prev = Some(h);
+    }
+}
+
+/// The window class each app id opens.
+fn app_class(id: i32) -> Option<&'static str> {
+    Some(match id {
+        FILES_ID => "shellbits_files",
+        NOTEPAD_ID => "shellbits_notepad",
+        CALC_ID => "shellbits_calc",
+        SETTINGS_ID => "shellbits_settings",
+        CLAUDE_ID => "shellbits_claude",
+        PHOTOS_ID => "shellbits_photos",
+        TASKMGR_ID => "shellbits_taskmgr",
+        TERMINAL_ID => "shellbits_terminal",
+        CLOCK_ID => "shellbits_clock",
+        BROWSER_ID => "shellbits_browser",
+        _ => return None,
+    })
+}
+
+/// Start an apps process that serves `id` itself (it does not hand the request to another host).
+fn spawn_fresh_apps(id: i32) {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Ok(child) = std::process::Command::new(exe).arg("--apps").arg(id.to_string()).arg("--fresh").spawn() {
+            unsafe { let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(child.id()); }
+        }
+    }
+}
+
 unsafe fn open_app(id: i32) {
     use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
-    if let Ok(h) = FindWindowW(w!("shellbits_apps"), None) {
+    // whatever host takes the request, check it delivers: no visible app window after 2.5 s means that
+    // host is broken (seen: one stuck after a crash kept answering), so a fresh one serves it instead
+    if let Some(class) = app_class(id) {
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(2500));
+            let shown = FindWindowW(&windows::core::HSTRING::from(class), None).is_ok_and(|h| IsWindowVisible(h).as_bool());
+            if !shown {
+                spawn_fresh_apps(id);
+            }
+        });
+    }
+    if let Some(h) = live_apps_window() {
         let mut pid = 0;
         GetWindowThreadProcessId(h, Some(&mut pid));
         let _ = AllowSetForegroundWindow(pid); // we hold the right to come to the front (the key press): pass it on
@@ -159,8 +211,13 @@ unsafe fn open_app(id: i32) {
 
 const APP_CLASSES: [windows::core::PCWSTR; 10] = [w!("shellbits_browser"), w!("shellbits_clock"), w!("shellbits_terminal"), w!("shellbits_taskmgr"), w!("shellbits_photos"), w!("shellbits_files"), w!("shellbits_settings"), w!("shellbits_calc"), w!("shellbits_notepad"), w!("shellbits_claude")];
 
+/// Asked of the apps process to prove it is working (not just a window left behind): it answers APPS_ALIVE.
+const WM_APPS_PING: u32 = WM_APP + 77;
+const APPS_ALIVE: usize = 0x5B17;
+
 unsafe extern "system" fn apps_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_APPS_PING => LRESULT(APPS_ALIVE as isize),
         WM_HOTKEY => {
             if let Ok(m) = GetModuleHandleW(None) {
                 let inst = m.into();
@@ -196,7 +253,11 @@ unsafe extern "system" fn apps_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let mut found = false;
             let _ = EnumThreadWindows(windows::Win32::System::Threading::GetCurrentThreadId(), Some(mine), LPARAM(&mut found as *mut bool as isize));
             if !found {
-                PostQuitMessage(0);
+                // nothing to keep: end at once. A normal exit runs every library's teardown, and one of
+                // them (seen with WebView2 / COM loaded) hangs - the process then lingered half-dead with
+                // its window, catching requests it could no longer serve
+                let _ = DestroyWindow(hwnd);
+                let _ = windows::Win32::System::Threading::TerminateProcess(windows::Win32::System::Threading::GetCurrentProcess(), 0);
             }
             LRESULT(0)
         }
@@ -211,7 +272,9 @@ unsafe fn apps_host(first: Option<i32>) -> windows::core::Result<()> {
     // --new: an extra window in its own process (Claude's New window); it does not take over the host role
     let new = std::env::args().any(|a| a == "--new");
     let class = if new { w!("shellbits_apps_extra") } else { w!("shellbits_apps") };
-    if let (false, Ok(h), Some(id)) = (new, FindWindowW(w!("shellbits_apps"), None), first) {
+    // hand over to a working host only (a stuck one keeps its window but does nothing with requests)
+    let fresh = std::env::args().any(|a| a == "--fresh");
+    if let (false, false, Some(h), Some(id)) = (new, fresh, live_apps_window(), first) {
         let _ = PostMessageW(Some(h), WM_HOTKEY, WPARAM(id as usize), LPARAM(0));
         return Ok(());
     }

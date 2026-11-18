@@ -9,6 +9,12 @@ foreach ($try in 1..8) {
   foreach ($i in 1..20) { if (-not (Get-Process shellbits -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 150 }
   try { Copy-Item $src $dst -Force -ErrorAction Stop; $copied = $true; break } catch { Start-Sleep -Milliseconds 400 }
 }
+if (-not $copied) {
+  # a copy that cannot be stopped (stuck while closing) still locks the file: a running program's file can
+  # be renamed though, so move it aside and put the new one in its place (the old name is removed later)
+  Get-ChildItem "$env:USERPROFILE\shellbits" -Filter "shellbits-old-*.exe" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+  try { Rename-Item $dst ("shellbits-old-" + (Get-Date -Format "HHmmss") + ".exe") -ErrorAction Stop; Copy-Item $src $dst -Force -ErrorAction Stop; $copied = $true } catch { "could not replace: $_" }
+}
 if ($shell) { Start-Process $dst -ArgumentList '--shell','--restarted' } else { Start-ScheduledTask shellbits }
 Start-Sleep 6
 $same = $copied -and ((Get-FileHash $src).Hash -eq (Get-FileHash $dst).Hash)
