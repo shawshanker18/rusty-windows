@@ -154,7 +154,7 @@ static BUSY_SINCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// The status line under a reply being written: "Working... 12s", minutes once past a minute.
 pub fn status_line(ms: u64) -> String {
     let s = ms / 1000;
-    if s < 60 { format!("Working… {s}s") } else { format!("Working… {}m {}s", s / 60, s % 60) }
+    if s < 60 { format!("WorkingÃ¢â‚¬Â¦ {s}s") } else { format!("WorkingÃ¢â‚¬Â¦ {}m {}s", s / 60, s % 60) }
 }
 /// Characters streamed in the reply being written (text and thinking), for the status line's token count.
 static STREAM_CHARS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -355,7 +355,7 @@ pub fn plan_label(json: &str) -> Option<String> {
 static MCP_LIVE: Mutex<Option<(String, Vec<(String, String)>)>> = Mutex::new(None);
 static MCP_ASKED: Mutex<String> = Mutex::new(String::new());
 
-/// Lines of `claude mcp list` ("name: target - ✓ Connected") -> (name, short status).
+/// Lines of `claude mcp list` ("name: target - Ã¢Å“â€œ Connected") -> (name, short status).
 pub fn mcp_status(text: &str) -> Vec<(String, String)> {
     text.lines().filter_map(|l| {
         let (name, rest) = l.split_once(": ")?;
@@ -1658,9 +1658,15 @@ fn app_sessions() -> std::collections::HashMap<String, AppInfo> {
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
         .and_then(|v| v["lastKnownAccountUuid"].as_str().map(String::from)).unwrap_or_default();
     let groups = user_groups(&std::fs::read_to_string(app_dir.join("claude_desktop_config.json")).unwrap_or_default(), &account);
+    let mut local_ids: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut group_of = std::collections::HashMap::new();
     let mut out = std::collections::HashMap::new();
+    // the app lists only the signed-in account's sessions (one folder per account); others stay out
+    let has_account = !account.is_empty() && root.join(&account).is_dir();
     for a in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        if has_account && a.file_name().to_string_lossy() != account.as_str() {
+            continue;
+        }
         for b in std::fs::read_dir(a.path()).into_iter().flatten().flatten() {
             for f in std::fs::read_dir(b.path()).into_iter().flatten().flatten() {
                 let name = f.file_name().to_string_lossy().to_string();
@@ -1669,6 +1675,7 @@ fn app_sessions() -> std::collections::HashMap<String, AppInfo> {
                         if let Some(g) = groups.get(name.trim_end_matches(".json")) {
                             group_of.insert(id.clone(), g.clone());
                         }
+                        local_ids.insert(id.clone(), name.trim_end_matches(".json").to_string());
                         out.insert(id, info);
                     }
                 }
@@ -1676,6 +1683,7 @@ fn app_sessions() -> std::collections::HashMap<String, AppInfo> {
         }
     }
     *GROUP_OF.lock().unwrap() = Some(group_of);
+    *APP_LOCAL_IDS.lock().unwrap() = Some(local_ids);
     out
 }
 
@@ -2850,7 +2858,16 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     for (name, items) in groups.iter() {
         let folded = is_folded(&ui.folded, name);
         if y + 30.0 > list_top && y < list_bot {
-            txt(&format!("{name}  {}", if folded { '\u{203a}' } else { '\u{2304}' }), &g.small, rect(18.0, y, side() - 16.0, y + 28.0), &dim);
+            // the app's heading: semibold small grey text, then a chevron (down open, right folded)
+            if let Ok(l) = g.dw.CreateTextLayout(&utf16(name), &g.small, side() - 60.0, 28.0) {
+                let n = name.encode_utf16().count() as u32;
+                let _ = l.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_RANGE { startPosition: 0, length: n });
+                let _ = l.SetFontSize(12.0, DWRITE_TEXT_RANGE { startPosition: 0, length: n });
+                let m = metrics(&l);
+                rt.DrawTextLayout(windows_numerics::Vector2 { X: 18.0, Y: y + (28.0 - m.height) / 2.0 }, &l, &soft, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                let cx = 18.0 + m.width + 3.0;
+                lucide(rt, if folded { "chevron-right" } else { "chevron-down" }, rect(cx, y + 9.0, cx + 14.0, y + 37.0), 12.0, &soft);
+            }
             hits.push((rect(8.0, y.max(list_top), side() - 8.0, (y + 28.0).min(list_bot)), Act::Fold(group_names.len())));
         }
         group_names.push(name.clone());
@@ -2928,7 +2945,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         let ty = list_top + (view_h - th) * ui.side_scroll / (content - view_h);
         rt.FillRoundedRectangle(&rrect(rect(side() - 6.0, ty, side() - 3.0, ty + th), 1.5), &b(0x5A5A5A)?);
     }
-    // the app's footer: your Claude account's name and plan ("chole bhature · Max"), else the Windows user;
+    // the app's footer: your Claude account's name and plan ("chole bhature Ã‚Â· Max"), else the Windows user;
     // its avatar is the email's first letter on purple
     let (acct, plan) = account_footer();
     let email = account_email();
@@ -2986,7 +3003,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             rt.FillRoundedRectangle(&rrect(r, 5.0), &b(0x2D2D2D)?);
         }
         if *name == "diff" {
-            // the app's diff button: a small ± inside a rounded square
+            // the app's diff button: a small Ã‚Â± inside a rounded square
             let (cx, cy) = ((r.left + r.right) / 2.0 + 2.0, (r.top + r.bottom) / 2.0);
             rt.DrawRoundedRectangle(&rrect(rect(cx - 7.5, cy - 7.5, cx + 7.5, cy + 7.5), 2.5), &white, 1.5, None);
             lucide(rt, name, rect(r.left + 2.0, r.top, r.right + 2.0, r.bottom), 9.0, &white);
@@ -3781,7 +3798,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             (Some(w), false) => w.clone(),
             (None, false) => String::new(),
         };
-        // like the app's "↓ 1.9k tokens" while it writes (about 4 characters a token)
+        // like the app's "Ã¢â€ â€œ 1.9k tokens" while it writes (about 4 characters a token)
         let streamed = STREAM_CHARS.load(Relaxed);
         if busy && streamed >= 4 {
             line += &format!("  \u{00B7}  \u{2193} {} tokens", tokens((streamed / 4) as f64));
@@ -3996,6 +4013,8 @@ pub fn grouped(sessions: &[SessionInfo], pins: &[String], filter: &str) -> Vec<(
         groups.sort_by_key(|g| !mine.contains(&g.0));
     }
     if !pinned.is_empty() {
+        // the order you dragged them into in the app
+        pinned.sort_by_key(|i| pins.iter().position(|p| *p == sessions[*i].id).unwrap_or(usize::MAX));
         groups.insert(0, ("Pinned".into(), pinned));
     }
     if !arch.is_empty() {
@@ -4012,14 +4031,32 @@ fn pins_file() -> std::path::PathBuf {
 fn pins() -> Vec<String> {
     // the real app's Pinned group is its own starred sessions only; this window's own pins are used
     // only when the app's records are not there
-    let starred = STARRED.lock().unwrap().clone();
+    let mut starred = STARRED.lock().unwrap().clone();
     if !starred.is_empty() {
+        // in the app's pinned order (its config's dframe-local-slice.pinnedOrder holds local_<id>s)
+        let order = app_pinned_order();
+        let lid = APP_LOCAL_IDS.lock().unwrap().clone().unwrap_or_default();
+        starred.sort_by_key(|id| lid.get(id).and_then(|l| order.iter().position(|o| o == l)).unwrap_or(usize::MAX));
         return starred;
     }
     let mut all = own_pins();
     all.extend(STARRED.lock().unwrap().iter().filter(|s| !all.contains(s)).cloned().collect::<Vec<_>>());
     all
 }
+/// CLI session id -> the app's local_<id>, filled with the app's records.
+static APP_LOCAL_IDS: Mutex<Option<std::collections::HashMap<String, String>>> = Mutex::new(None);
+
+fn app_pinned_order() -> Vec<String> {
+    let f = std::path::PathBuf::from(std::env::var("APPDATA").unwrap_or_default()).join("Claude").join("claude_desktop_config.json");
+    pinned_order(&std::fs::read_to_string(f).unwrap_or_default())
+}
+
+/// The app's pinned order from its config: ["local_<id>", ...].
+pub fn pinned_order(config: &str) -> Vec<String> {
+    serde_json::from_str::<serde_json::Value>(config).ok().and_then(|v| v["preferences"]["epitaxyPrefs"]["dframe-local-slice"]["pinnedOrder"].as_array().cloned())
+        .unwrap_or_default().iter().filter_map(|x| x.as_str().map(|s| s.trim_start_matches("code:").to_string())).collect()
+}
+
 fn own_pins() -> Vec<String> {
     PINS.lock().unwrap().get_or_insert_with(|| std::fs::read_to_string(pins_file()).unwrap_or_default().lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()).clone()
 }
@@ -4845,7 +4882,8 @@ pub fn is_folded(set: &std::collections::HashSet<String>, name: &str) -> bool {
     } else if set.contains(&format!("+{name}")) {
         false
     } else {
-        name != "Pinned"
+        // Pinned and the groups you made start open (the app's manual sections are open unless folded)
+        name != "Pinned" && !GROUP_OF.lock().unwrap().as_ref().is_some_and(|m| m.values().any(|g| g.0 == name))
     }
 }
 
@@ -5736,6 +5774,13 @@ pub unsafe fn snapshot(path: &str) -> windows::core::Result<()> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn reads_the_apps_pinned_order() {
+        let c = r#"{"preferences":{"epitaxyPrefs":{"dframe-local-slice":{"pinnedOrder":["code:local_b","code:local_a"]}}}}"#;
+        assert_eq!(pinned_order(c), vec!["local_b".to_string(), "local_a".to_string()]);
+        assert!(pinned_order("{}").is_empty());
+    }
+
+    #[test]
     fn numstat_follows_renames() {
         assert_eq!(renamed_to("{ => res}/app.manifest"), "res/app.manifest");
         assert_eq!(renamed_to("src/{a.rs => b.rs}"), "src/b.rs");
@@ -5821,8 +5866,8 @@ mod tests {
 
     #[test]
     fn status_line_counts_up() {
-        assert_eq!(super::status_line(12_400), "Working… 12s");
-        assert_eq!(super::status_line(75_000), "Working… 1m 15s");
+        assert_eq!(super::status_line(12_400), "WorkingÃ¢â‚¬Â¦ 12s");
+        assert_eq!(super::status_line(75_000), "WorkingÃ¢â‚¬Â¦ 1m 15s");
     }
 
     #[test]
