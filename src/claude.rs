@@ -2334,6 +2334,8 @@ enum Act {
     ChangesRow,    // the Changes line: opens the diff pane
     DiffOpen(usize), // Changes pane: open that file
     MemFold,         // the Context panel's "Memory files" fold
+    PageItem(usize), // a row on the Scheduled / Plugins page
+    PageBg,          // the page itself: clicks there do nothing
     CtxPart(u8),     // a Context row's name: hover lists its parts (0 skills, 1 memory, 2 MCP tools, 3 MCP servers)
     MemFile(usize),  // ...one of them: open it
     FindPrev,
@@ -4261,6 +4263,10 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         sink.Close()?;
         rt.DrawGeometry(&geo, &b(if p > 90.0 { 0xF2B04D } else { 0x338CED })?, 2.0, None);
     }
+    let page = PAGE.load(Relaxed).max(std::env::var("SHELLBITS_PAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(0)); // the env var: renders only
+    if page != 0 {
+        draw_page(rt, g, page, rect(side() + 1.0, TOP, cw - right, ch), cw, &mut hits, ui.hover)?;
+    }
     ui.hits = hits;
     ui.links = links;
     ui.group_names = group_names;
@@ -4925,6 +4931,133 @@ unsafe fn export_markdown(hwnd: HWND) {
     let _ = std::fs::write(path, text);
 }
 
+/// The page shown over the conversation (0 none, 1 Scheduled tasks, 2 Plugins) and the files its rows open.
+static PAGE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static PAGE_FILES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Scheduled tasks Claude Code keeps on this PC: (name, what it does, its instructions file), from
+/// ~/.claude/scheduled-tasks/<name>/SKILL.md (name: / description: lines).
+pub fn scheduled_tasks() -> Vec<(String, String, String)> {
+    let dir = std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join(".claude").join("scheduled-tasks");
+    let mut v: Vec<(String, String, String)> = std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| {
+        let f = e.path().join("SKILL.md");
+        let text = std::fs::read_to_string(&f).ok()?;
+        let field = |k: &str| text.lines().find_map(|l| l.strip_prefix(k)).map(|s| s.trim().to_string());
+        Some((field("name:").unwrap_or_else(|| e.file_name().to_string_lossy().into_owned()), field("description:").unwrap_or_default(), f.display().to_string()))
+    }).collect();
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    v
+}
+
+/// What the Plugins page lists: (name, line under it). Plugins installed for Claude Code, the app's
+/// desktop extensions, and the MCP servers set up (connectors).
+fn plugin_list() -> Vec<(String, String)> {
+    let home = std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
+    let mut v = Vec::new();
+    let ext = std::path::PathBuf::from(std::env::var("APPDATA").unwrap_or_default()).join("Claude").join("Claude Extensions");
+    for e in std::fs::read_dir(ext).into_iter().flatten().flatten() {
+        let m: serde_json::Value = std::fs::read_to_string(e.path().join("manifest.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let name = m["display_name"].as_str().or(m["name"].as_str()).map(str::to_string).unwrap_or_else(|| e.file_name().to_string_lossy().into_owned());
+        v.push((name, "Desktop extension".to_string()));
+    }
+    let ip: serde_json::Value = std::fs::read_to_string(home.join(".claude").join("plugins").join("installed_plugins.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    for k in ip["plugins"].as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default() {
+        let (name, market) = k.split_once('@').unwrap_or((&k, ""));
+        v.push((name.to_string(), format!("Plugin \u{00B7} {market}")));
+    }
+    for (name, _) in folder_connectors(&settings().folder) {
+        v.push((name, "Connector".to_string()));
+    }
+    v
+}
+
+/// Draw the Scheduled tasks or Plugins page over `area`, as the app lays them out (captured 2026-11-18):
+/// a serif title, the page's controls on one row, then cards / rows.
+unsafe fn draw_page(rt: &ID2D1DCRenderTarget, g: &Gfx, page: u8, area: D2D_RECT_F, cw: f32, hits: &mut Vec<(D2D_RECT_F, Act)>, hover: Option<Act>) -> windows::core::Result<()> {
+    let b = |c: u32| rt.CreateSolidColorBrush(&rgb(c), None);
+    let (white, soft, dim) = (b(0xF0F0F0)?, b(0xC8C8C8)?, b(C_DIM)?);
+    let txt = |s: &str, f: &IDWriteTextFormat, r: D2D_RECT_F, br: &ID2D1SolidColorBrush| rt.DrawText(&utf16(s), f, &r, br, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+    rt.FillRectangle(&area, &b(C_MAIN)?);
+    hits.push((area, Act::PageBg));
+    let w = (area.right - area.left - 64.0).min(961.0);
+    // measured: the column is centred between the sidebar and the window's right edge, its title 54 px down
+    let x0 = ((area.left + cw) / 2.0 - w / 2.0).min(area.right - w - 16.0);
+    let mut y = area.top + 54.0;
+    let title = g.dw.CreateTextFormat(w!("Georgia"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 25.0, w!("en-us"))?;
+    txt(if page == 1 { "Scheduled tasks" } else { "Plugins" }, &title, rect(x0, y, x0 + w, y + 36.0), &white);
+    y += 56.0;
+    let mut files = Vec::new();
+    if page == 1 {
+        // Yours / Templates, then the search, filter, sort icons and "New task"
+        rt.FillRoundedRectangle(&rrect(rect(x0, y, x0 + 56.0, y + 28.0), 6.0), &b(0x2E2E2E)?);
+        txt("Yours", &g.small, rect(x0 + 11.0, y, x0 + 56.0, y + 28.0), &white);
+        txt("Templates", &g.small, rect(x0 + 69.0, y, x0 + 160.0, y + 28.0), &soft);
+        let nb = rect(x0 + w - 92.0, y, x0 + w, y + 28.0);
+        rt.FillRoundedRectangle(&rrect(nb, 6.0), &b(0xF0F0F0)?);
+        txt("New task", &g.small, rect(nb.left + 9.0, nb.top, nb.right, nb.bottom), &b(0x1A1A1A)?);
+        lucide(rt, "chevron-down", rect(nb.right - 22.0, nb.top, nb.right - 6.0, nb.bottom), 12.0, &b(0x1A1A1A)?);
+        for (k, ic) in ["search", "filter", "arrow-up-down"].iter().enumerate() {
+            let cx = nb.left - 108.0 + k as f32 * 32.0;
+            lucide(rt, ic, rect(cx, y + 2.0, cx + 24.0, y + 26.0), 16.0, &white);
+        }
+        y += 56.0;
+        let tasks = scheduled_tasks();
+        if tasks.is_empty() {
+            txt("No scheduled tasks on this PC yet.", &g.side, rect(x0, y, x0 + w, y + 30.0), &dim);
+        }
+        for (k, (name, desc, file)) in tasks.iter().enumerate() {
+            let r = rect(x0, y, x0 + 468.0, y + 96.0);
+            rt.FillRoundedRectangle(&rrect(r, 10.0), &b(if hover == Some(Act::PageItem(k)) { 0x2A2A2A } else { 0x222222 })?);
+            txt(name, &g.side, rect(r.left + 16.0, r.top + 14.0, r.right - 30.0, r.top + 38.0), &white);
+            let first = desc.split(':').next().unwrap_or(desc);
+            txt(desc, &g.small, rect(r.left + 16.0, r.top + 38.0, r.right - 16.0, r.top + 60.0), &soft);
+            txt(&format!("Active \u{00B7} {first}"), &g.small, rect(r.left + 16.0, r.top + 62.0, r.right - 16.0, r.top + 84.0), &soft);
+            rt.FillEllipse(&D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: r.right - 26.0, Y: r.top + 25.0 }, radiusX: 3.5, radiusY: 3.5 }, &b(0x4A9CF0)?);
+            hits.push((r, Act::PageItem(k)));
+            files.push(file.clone());
+            y += 108.0;
+            if y > area.bottom - 100.0 {
+                break;
+            }
+        }
+    } else {
+        // search box, All / Connectors / Skills, filter, Add
+        let add = rect(x0 + w - 60.0, y, x0 + w, y + 28.0);
+        rt.FillRoundedRectangle(&rrect(add, 6.0), &b(0xF0F0F0)?);
+        txt("Add", &g.small, rect(add.left + 9.0, add.top, add.right, add.bottom), &b(0x1A1A1A)?);
+        lucide(rt, "chevron-down", rect(add.right - 22.0, add.top, add.right - 6.0, add.bottom), 12.0, &b(0x1A1A1A)?);
+        lucide(rt, "filter", rect(add.left - 36.0, y + 2.0, add.left - 12.0, y + 26.0), 16.0, &white);
+        let seg = rect(add.left - 236.0, y, add.left - 44.0, y + 28.0);
+        rt.FillRoundedRectangle(&rrect(seg, 7.0), &b(0x2A2A2A)?);
+        rt.FillRoundedRectangle(&rrect(rect(seg.left + 2.0, seg.top + 2.0, seg.left + 40.0, seg.bottom - 2.0), 5.0), &b(0x3E3E3E)?);
+        txt("All", &g.small, rect(seg.left + 13.0, seg.top, seg.left + 40.0, seg.bottom), &white);
+        txt("Connectors", &g.small, rect(seg.left + 52.0, seg.top, seg.right, seg.bottom), &white);
+        txt("Skills", &g.small, rect(seg.left + 146.0, seg.top, seg.right, seg.bottom), &white);
+        let sr = rect(x0, y, seg.left - 10.0, y + 28.0);
+        rt.FillRoundedRectangle(&rrect(sr, 7.0), &b(0x2A2A2A)?);
+        lucide(rt, "search", rect(sr.left + 8.0, sr.top, sr.left + 26.0, sr.bottom), 14.0, &dim);
+        txt("Search", &g.small, rect(sr.left + 35.0, sr.top, sr.right, sr.bottom), &dim);
+        y += 62.0;
+        txt("Your plugins", &g.side, rect(x0, y, x0 + w, y + 24.0), &white);
+        y += 30.0;
+        for (name, sub) in plugin_list().iter() {
+            rt.FillRoundedRectangle(&rrect(rect(x0, y + 10.0, x0 + 28.0, y + 38.0), 6.0), &b(0x2E2E2E)?);
+            txt(name, &g.side, rect(x0 + 44.0, y + 4.0, x0 + w - 60.0, y + 26.0), &white);
+            txt(sub, &g.small, rect(x0 + 44.0, y + 26.0, x0 + w - 60.0, y + 46.0), &soft);
+            lucide(rt, "ellipsis", rect(x0 + w - 24.0, y + 12.0, x0 + w, y + 36.0), 15.0, &soft);
+            y += 61.0;
+            rt.FillRectangle(&rect(x0 + 44.0, y - 1.0, x0 + w, y), &b(C_LINE)?);
+            if y > area.bottom - 60.0 {
+                break;
+            }
+        }
+        let skills = std::fs::read_dir(std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join(".claude").join("skills")).map_or(0, |d| d.count());
+        txt(&format!("{skills} skills in ~/.claude/skills"), &g.small, rect(x0 + 44.0, y + 12.0, x0 + w, y + 34.0), &dim);
+    }
+    *PAGE_FILES.lock().unwrap() = files;
+    Ok(())
+}
+
 /// Keep computer awake (the "..." menu), for as long as this window runs.
 static AWAKE: AtomicBool = AtomicBool::new(false);
 static UNREAD: Mutex<Option<Vec<String>>> = Mutex::new(None);
@@ -5315,6 +5448,7 @@ unsafe fn click_inner(hwnd: HWND, act: Act) {
         Act::Session(i) => {
             let Some(info) = SESSIONS.lock().unwrap().get(i).cloned() else { return };
             set_unread(&info.id, false);
+            PAGE.store(0, Relaxed);
             mark_seen(&info.id);
             // each session keeps its own unsent text
             let e = HWND(EDIT.load(Relaxed) as *mut c_void);
@@ -5639,10 +5773,23 @@ unsafe fn click_inner(hwnd: HWND, act: Act) {
             UI.with(|u| u.borrow_mut().items_key = None); // the conversation is laid out for the new width
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
+        // Scheduled and Plugins are pages inside the window, as in the app; the others live on claude.ai
+        Act::Web(1) => PAGE.store(1, Relaxed),
+        Act::Web(2) => PAGE.store(2, Relaxed),
         Act::Web(k) => {
             let url = ["https://claude.ai/artifacts", "https://claude.ai/code/scheduled", "https://claude.ai/settings", "https://claude.ai/projects"][k as usize % 4];
             windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &windows::core::HSTRING::from(url), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
         }
+        Act::PageItem(k) => {
+            // a scheduled task opens its instructions in the Rust Notepad
+            if let Some(f) = PAGE_FILES.lock().unwrap().get(k).cloned().filter(|f| !f.is_empty()) {
+                crate::notepad::request(&f);
+                if let Ok(fly) = FindWindowW(w!("shellbits_flyout"), None) {
+                    let _ = PostMessageW(Some(fly), WM_HOTKEY, WPARAM(crate::NOTEPAD_ID as usize), LPARAM(0));
+                }
+            }
+        }
+        Act::PageBg => {}
         Act::Tool(k) => {
             let folder = settings().folder;
             let run = |file: &str, args: &str| {
@@ -6199,6 +6346,15 @@ pub unsafe fn snapshot(path: &str) -> windows::core::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scheduled_tasks_read_their_skill_files() {
+        // reads whatever this PC has; every entry must have a name and point at a SKILL.md
+        for (name, _, file) in scheduled_tasks() {
+            assert!(!name.is_empty());
+            assert!(file.ends_with("SKILL.md"));
+        }
+    }
+
     #[test]
     fn bullets_split_out() {
         let b = bullet_blocks("Intro\n\n- one\n  - nested\n- two\n\nAfter");
