@@ -4059,7 +4059,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     if hov(Act::Attach) {
         rt.FillRoundedRectangle(&rrect(plus, 6.0), &b(0x3A3A3A)?);
     }
-    lucide(rt, "plus", plus, 18.0, &white);
+    lucide(rt, "plus", plus, 21.0, &white); // measured: the app's + is 13 px across
     hits.push((plus, Act::Attach));
     let busy = BUSY.load(Relaxed);
     // the app: mic at the far right, send / stop to its left
@@ -4068,7 +4068,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     if hov(Act::Mic) {
         rt.FillRoundedRectangle(&rrect(mr, 6.0), &b(0x3A3A3A)?);
     }
-    lucide(rt, "mic", mr, 17.0, &soft);
+    lucide(rt, "mic", mr, 19.0, &white);
     hits.push((mr, Act::Mic));
     if hov(Act::Stop) || hov(Act::Send) {
         rt.FillRoundedRectangle(&rrect(sr, 6.0), &b(0x3A3A3A)?);
@@ -4081,7 +4081,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         hits.push((sr, Act::Send));
     }
     if ui.gfx.is_some() && std::env::var_os("SHELLBITS_SNAPSHOT").is_some() {
-        txt("Enter to send, Ctrl+Enter to queue for later", &g.side, rect(cr.left + 43.0, cr.top, cr.right - 48.0, cr.bottom), &b(0x8C8C8C)?);
+        txt("Enter to send, Ctrl+Enter to queue for later", &g.body, rect(cr.left + 43.0, (cr.top + cr.bottom) / 2.0 - 11.0, cr.right - 48.0, cr.bottom), &b(0x8C8C8C)?);
     }
     // model / effort / permissions row
     let model = if set.model.is_empty() { MODEL_SHOWN.lock().unwrap().clone() } else { cap(&set.model) };
