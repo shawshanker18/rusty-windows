@@ -187,6 +187,7 @@ struct State {
     chip: usize,
     hits: Vec<usize>,
     sel: Option<usize>,
+    kb: bool, // Start (not searching): the arrow keys moved the selection, so it is shown
     hover: Option<Hit>,
     pins: Vec<String>, // targets
     counts: HashMap<String, (u32, u64)>, // target -> (launches, last unix secs)
@@ -692,6 +693,28 @@ fn refilter(st: &mut State) {
     st.scroll = 0.0;
     st.target = 0.0;
     layout(st);
+}
+
+/// Arrow-key move between items laid out on screen (Start's pinned grid and lists): the nearest item in
+/// that direction - Left/Right stay on the row, Up/Down go to the next row and the closest column.
+/// `dir`: 0 left, 1 up, 2 right, 3 down. Returns an index into `rects` (centres).
+pub fn spatial_next(rects: &[(f32, f32)], cur: usize, dir: u8) -> Option<usize> {
+    let (cx, cy) = rects[cur];
+    let row = |y: f32| (y - cy).abs() < 4.0;
+    let cand = rects.iter().enumerate().filter(|(i, _)| *i != cur);
+    match dir {
+        0 | 2 => cand
+            .filter(|(_, r)| row(r.1) && if dir == 0 { r.0 < cx } else { r.0 > cx })
+            .min_by(|a, b| (a.1 .0 - cx).abs().total_cmp(&(b.1 .0 - cx).abs()))
+            .map(|(i, _)| i),
+        _ => {
+            let below = |r: &(f32, f32)| if dir == 3 { r.1 > cy + 4.0 } else { r.1 < cy - 4.0 };
+            let next_y = cand.clone().filter(|(_, r)| below(r)).map(|(_, r)| r.1).min_by(|a, b| (a - cy).abs().total_cmp(&(b - cy).abs()))?;
+            cand.filter(|(_, r)| (r.1 - next_y).abs() < 4.0)
+                .min_by(|a, b| (a.1 .0 - cx).abs().total_cmp(&(b.1 .0 - cx).abs()))
+                .map(|(i, _)| i)
+        }
+    }
 }
 
 fn searching(st: &State) -> bool {
@@ -1367,7 +1390,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     }
                 }
                 VK_RETURN => {
-                    let (pick, web) = ST.with(|s| { let st = s.borrow(); (if searching(&st) { st.sel } else { None }, (searching(&st) && st.hits.is_empty()).then(|| st.query.trim().to_string())) });
+                    let (pick, web) = ST.with(|s| { let st = s.borrow(); (if searching(&st) || st.kb { st.sel } else { None }, (searching(&st) && st.hits.is_empty()).then(|| st.query.trim().to_string())) });
                     if let Some(i) = pick {
                         launch(hwnd, i, w!("open"));
                     } else if let Some(q) = web {
@@ -1377,6 +1400,39 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         ShellExecuteW(None, w!("open"), &HSTRING::from(url), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
                     }
                     return LRESULT(0);
+                }
+                VK_DOWN | VK_UP | VK_LEFT | VK_RIGHT if ST.with(|s| !searching(&s.borrow())) => {
+                    let moved = ST.with(|s| {
+                        let mut st = s.borrow_mut();
+                        let nav: Vec<(usize, (f32, f32))> = st.items.iter().filter_map(|it| match it.kind {
+                            Kind::Tile(i) | Kind::Recent(i) | Kind::Row(i) => Some((i, ((it.r.left + it.r.right) / 2.0, (it.r.top + it.r.bottom) / 2.0))),
+                            _ => None,
+                        }).collect();
+                        if nav.is_empty() {
+                            return false;
+                        }
+                        let cur = st.sel.filter(|_| st.kb).and_then(|i| nav.iter().position(|n| n.0 == i));
+                        let dir = match vk { VK_LEFT => 0, VK_UP => 1, VK_RIGHT => 2, _ => 3 };
+                        let next = match cur {
+                            None => Some(0),
+                            Some(c) => spatial_next(&nav.iter().map(|n| n.1).collect::<Vec<_>>(), c, dir),
+                        };
+                        if let Some(n) = next {
+                            st.sel = Some(nav[n].0);
+                            st.kb = true;
+                            // keep it in view
+                            let v = view_rect(&st);
+                            let vh = v.bottom - v.top;
+                            let y = nav[n].1 .1;
+                            if y - 60.0 < st.target { st.target = (y - 60.0).max(0.0); }
+                            if y + 60.0 > st.target + vh { st.target = y + 60.0 - vh; }
+                        }
+                        true
+                    });
+                    if moved {
+                        let t = ST.with(|s| s.borrow().target);
+                        scroll_to(hwnd, t);
+                    }
                 }
                 VK_DOWN | VK_UP => {
                     let moved = ST.with(|s| {
@@ -1423,6 +1479,9 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     return true;
                 }
                 let h = hit_test(&st, x, y);
+                if h.is_some() && h != st.hover {
+                    st.kb = false;
+                }
                 if let (Some(Hit::Entry(i)), true) = (h, searching(&st)) {
                     st.sel = Some(i); // hover previews it on the right, like Windows
                 }
@@ -1680,8 +1739,8 @@ unsafe fn draw(st: &mut State, mem: HDC, rc: &RECT, dpi: f32, is_pill: bool) -> 
             }
         }
     };
-    let is_hover = |i: usize| matches!(st.hover, Some(Hit::Entry(j)) if j == i);
     let s = searching(st);
+    let is_hover = |i: usize| matches!(st.hover, Some(Hit::Entry(j)) if j == i) || (!s && st.kb && st.sel == Some(i));
 
     // ---- fixed top area ----
     match st.mode {
@@ -2469,6 +2528,18 @@ pub unsafe fn update_search_rect() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn arrows_walk_the_pinned_grid() {
+        // two rows of three, then a list row below
+        let r = [(10.0, 10.0), (20.0, 10.0), (30.0, 10.0), (10.0, 20.0), (20.0, 20.0), (30.0, 20.0), (25.0, 40.0)];
+        assert_eq!(super::spatial_next(&r, 0, 2), Some(1));
+        assert_eq!(super::spatial_next(&r, 2, 2), None);
+        assert_eq!(super::spatial_next(&r, 1, 3), Some(4));
+        assert_eq!(super::spatial_next(&r, 4, 1), Some(1));
+        assert_eq!(super::spatial_next(&r, 5, 3), Some(6));
+        assert_eq!(super::spatial_next(&r, 0, 1), None);
+    }
+
     /// Live: cargo test zone_check -- --ignored (needs Explorer's taskbar)
     #[test]
     #[ignore]
