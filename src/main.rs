@@ -37,6 +37,7 @@ mod settings;
 mod taskbar;
 mod toast;
 mod tray;
+mod notes;
 mod tools;
 mod vdesk;
 mod wallpaper;
@@ -261,6 +262,9 @@ fn main() -> windows::core::Result<()> {
         if args.get(1).map(String::as_str) == Some("--snapshot-notepad") {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             return notepad::snapshot(args.get(2).map(String::as_str).unwrap_or("notepad.bmp"), args.get(3).map(String::as_str).unwrap_or(""));
+        }
+        if args.get(1).map(String::as_str) == Some("--notes") {
+            return notes::run();
         }
         if args.get(1).map(String::as_str) == Some("--tool") {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);

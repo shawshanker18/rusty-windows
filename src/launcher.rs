@@ -1068,6 +1068,11 @@ pub(crate) unsafe fn open_rust(target: &str) -> bool {
         "charmap" => Some("charmap"),
         _ => None,
     };
+    if low.starts_with("microsoft.microsoftstickynotes_") || low == "stikynot" {
+        if let Ok(exe) = std::env::current_exe() {
+            return std::process::Command::new(exe).arg("--notes").spawn().is_ok();
+        }
+    }
     if let (Some(tool), Ok(exe)) = (tool, std::env::current_exe()) {
         return std::process::Command::new(exe).args(["--tool", tool]).spawn().is_ok();
     }
