@@ -475,6 +475,12 @@ pub fn hotkey(vk: u32, shift: bool) -> bool {
                     let _ = std::process::Command::new(exe).arg("--snip").spawn();
                 }
             }
+            (b'W', false) => {
+                // Win+W: the widgets board, ours in a process of its own
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = std::process::Command::new(exe).arg("--widgets").spawn();
+                }
+            }
             (b'R', true) => {
                 // Win+Shift+R: Snipping Tool's screen recording, ours in a process of its own
                 if let Ok(exe) = std::env::current_exe() {
