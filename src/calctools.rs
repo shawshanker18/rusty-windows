@@ -10,7 +10,7 @@ use windows::Win32::Graphics::DirectWrite::*;
 use crate::flyout::{rect, rrect, utf16};
 use crate::quick::rgb;
 
-pub const NAMES: [&str; 14] = ["Programmer", "Date calculation", "Length", "Temperature", "Volume", "Weight and mass", "Energy", "Area", "Speed", "Time", "Power", "Data", "Pressure", "Angle"];
+pub const NAMES: [&str; 15] = ["Programmer", "Date calculation", "Length", "Temperature", "Volume", "Weight and mass", "Energy", "Area", "Speed", "Time", "Power", "Data", "Pressure", "Angle", "Currency"];
 
 // ======================= Programmer =======================
 
@@ -158,7 +158,64 @@ pub const ANGLE: [(&str, f64); 3] = [("Degrees", 1.0), ("Radians", 57.2957795130
 
 /// The unit table of a converter page (tool numbers as in NAMES, plus one).
 pub fn table(tool: u8) -> &'static [(&'static str, f64)] {
-    match tool { 3 => &LENGTH, 5 => &VOLUME, 6 => &WEIGHT, 7 => &ENERGY, 8 => &AREA, 9 => &SPEED, 10 => &TIME, 11 => &POWER, 12 => &DATA, 13 => &PRESSURE, _ => &ANGLE }
+    match tool { 15 => currency(), 3 => &LENGTH, 5 => &VOLUME, 6 => &WEIGHT, 7 => &ENERGY, 8 => &AREA, 9 => &SPEED, 10 => &TIME, 11 => &POWER, 12 => &DATA, 13 => &PRESSURE, _ => &ANGLE }
+}
+
+// ======================= Currency =======================
+// The European Central Bank's daily reference rates (a public feed), kept a day in
+// %LOCALAPPDATA%\shellbits\rates.xml and refreshed in the background with Windows' own curl.
+
+static RATES: std::sync::RwLock<&'static [(&'static str, f64)]> = std::sync::RwLock::new(&[("EUR", 1.0)]);
+static RATES_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const RATES_URL: &str = "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml";
+
+/// Units for the converter from the feed's XML: EUR first, each currency as its worth in euros.
+pub fn parse_rates(xml: &str) -> Vec<(String, f64)> {
+    let mut v = vec![("EUR".to_string(), 1.0)];
+    for part in xml.split("currency='").skip(1) {
+        let code = &part[..part.find('\'').unwrap_or(0)];
+        let rate = part.split("rate='").nth(1).and_then(|r| r.split('\'').next()).and_then(|r| r.parse::<f64>().ok());
+        if let Some(r) = rate.filter(|r| *r > 0.0 && code.len() == 3) {
+            v.push((code.to_string(), 1.0 / r));
+        }
+    }
+    v
+}
+
+fn rates_file() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("shellbits").join("rates.xml")
+}
+
+fn set_rates(xml: &str) {
+    let v = parse_rates(xml);
+    if v.len() > 1 {
+        let leaked: Vec<(&'static str, f64)> = v.into_iter().map(|(c, r)| (&*Box::leak(c.into_boxed_str()), r)).collect();
+        *RATES.write().unwrap() = Box::leak(leaked.into_boxed_slice()); // ponytail: leaks a few KB once a day the panel is used
+    }
+}
+
+fn currency() -> &'static [(&'static str, f64)] {
+    if !RATES_ASKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let f = rates_file();
+        let cached = std::fs::read_to_string(&f).unwrap_or_default();
+        set_rates(&cached);
+        let old = std::fs::metadata(&f).and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok()).is_none_or(|e| e.as_secs() > 86_400);
+        if old {
+            std::thread::spawn(move || {
+                use std::os::windows::process::CommandExt;
+                let out = std::process::Command::new("curl.exe").args(["-s", "-m", "15", RATES_URL]).creation_flags(0x0800_0000).output();
+                if let Some(o) = out.ok().filter(|o| o.status.success()) {
+                    let xml = String::from_utf8_lossy(&o.stdout).into_owned();
+                    if parse_rates(&xml).len() > 1 {
+                        if let Some(d) = f.parent() { let _ = std::fs::create_dir_all(d); }
+                        let _ = std::fs::write(&f, &xml);
+                        set_rates(&xml);
+                    }
+                }
+            });
+        }
+    }
+    *RATES.read().unwrap()
 }
 
 pub fn convert_length(v: f64, from: usize, to: usize) -> f64 {
@@ -420,6 +477,14 @@ mod tests {
         assert_eq!(parse_date("2026-02-29"), None);
         assert_eq!(parse_date("2028-02-29"), Some((2028, 2, 29)));
     }
+    #[test]
+    fn currency_feed() {
+        let xml = "<Cube time='2026-11-18'><Cube currency='USD' rate='1.25'/><Cube currency='JPY' rate='160.0'/></Cube>";
+        let v = parse_rates(xml);
+        assert_eq!(v.len(), 3);
+        assert_eq!(v[1], ("USD".to_string(), 0.8));
+    }
+
     #[test]
     fn converters() {
         assert_eq!(tidy(convert_length(1.0, 7, 3)), "1.609344"); // a mile in km
