@@ -946,6 +946,17 @@ fn memory_files(folder: &str, session: Option<&str>) -> Vec<String> {
     out
 }
 static MEM_LIST: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// What a Context row holds, one name per line, for its hover tip.
+fn ctx_tip(k: u8) -> Option<String> {
+    let home = std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join(".claude");
+    let v: Vec<String> = match k {
+        0 => std::fs::read_dir(home.join("skills")).into_iter().flatten().flatten().filter(|e| e.path().join("SKILL.md").is_file()).map(|e| e.file_name().to_string_lossy().into_owned()).collect(),
+        1 => MEM_LIST.lock().unwrap().clone(),
+        _ => folder_connectors(&settings().folder).into_iter().map(|c| c.0).collect(),
+    };
+    if v.is_empty() { None } else { Some(v.into_iter().take(25).collect::<Vec<_>>().join("\n")) }
+}
 static MEM_OPEN: AtomicBool = AtomicBool::new(false);
 
 fn context_parts(folder: &str) -> (f64, f64) {
@@ -2149,6 +2160,7 @@ enum Act {
     ChangesRow,    // the Changes line: opens the diff pane
     DiffOpen(usize), // Changes pane: open that file
     MemFold,         // the Context panel's "Memory files" fold
+    CtxPart(u8),     // a Context row's name: hover lists its parts (0 skills, 1 memory, 2 MCP tools, 3 MCP servers)
     MemFile(usize),  // ...one of them: open it
     FindPrev,
     FindNext,
@@ -3386,6 +3398,9 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                         rt.FillRectangle(&rect(x + 41.0 + dx, py + 19.0, x + 42.0 + dx, py + 20.0), &dim);
                         dx += 3.0;
                     }
+                    // hovering it lists what is in it
+                    let k = match name { "Skills" => 0, "Memory files" => 1, "MCP tools" => 2, _ => 3 };
+                    hits.push((rect(x + 41.0, py, x + 41.0 + w, py + 24.0), Act::CtxPart(k)));
                 }
                 let (t, share) = (tokens(n), if blk == 2 { "\u{2014}".to_string() } else { format!("{:.1}%", n / window * 100.0) });
                 txt(&t, &g.small, rect(cw - 72.0 - measure(g, &t) - 2.0, py, cw - 64.0, py + 24.0), &soft);
@@ -5205,6 +5220,7 @@ unsafe fn click(hwnd: HWND, act: Act) {
             }
         }
         Act::MemFold => _ = MEM_OPEN.fetch_xor(true, Relaxed),
+        Act::CtxPart(_) => {}
         Act::MemFile(k) => {
             if let Some(f) = MEM_LIST.lock().unwrap().get(k).cloned() {
                 windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &windows::core::HSTRING::from(f), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
@@ -5606,6 +5622,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 // what a button does, or where a link goes, as the app shows on hover
                 let tip = match h {
                     Some(Act::Link(i)) => UI.with(|u| u.borrow().links.get(i).cloned()),
+                    Some(Act::CtxPart(k)) => ctx_tip(k),
                     Some(a) => tip_for(a).map(String::from),
                     None => None,
                 };
