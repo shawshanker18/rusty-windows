@@ -472,6 +472,86 @@ const T_GLIDE: usize = 0x6C3;
 static CONSOLE: Mutex<Option<crate::term::Console>> = Mutex::new(None);
 static TERM_DIR: Mutex<String> = Mutex::new(String::new());
 static TEDIT: AtomicIsize = AtomicIsize::new(0);
+/// Find in page (Ctrl+F): its text box, the query, which match is current, and a jump waiting to happen.
+static FEDIT: AtomicIsize = AtomicIsize::new(0);
+static FIND_PROC: AtomicIsize = AtomicIsize::new(0);
+static FIND: Mutex<Option<(String, usize, bool)>> = Mutex::new(None); // (query, current match, jump pending)
+
+/// Which laid-out items hold `q` (case-insensitive): your messages, replies and step labels.
+pub fn find_hits(texts: &[String], q: &str) -> Vec<usize> {
+    let q = q.to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    texts.iter().enumerate().filter(|(_, t)| t.to_lowercase().contains(&q)).map(|(i, _)| i).collect()
+}
+
+unsafe extern "system" fn find_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let main = GetParent(hwnd).unwrap_or_default();
+    match msg {
+        WM_KEYDOWN if wp.0 == 0x0D => {
+            let back = GetKeyState(VK_SHIFT.0 as i32) < 0;
+            if let Some(f) = FIND.lock().unwrap().as_mut() {
+                f.1 = if back { f.1.wrapping_sub(1) } else { f.1 + 1 };
+                f.2 = true;
+            }
+            let _ = InvalidateRect(Some(main), None, false);
+            return LRESULT(0);
+        }
+        WM_KEYDOWN if wp.0 == 0x1B => {
+            close_find(main);
+            return LRESULT(0);
+        }
+        WM_CHAR if wp.0 == 13 || wp.0 == 27 => return LRESULT(0),
+        _ => {}
+    }
+    let prev: WNDPROC = std::mem::transmute(FIND_PROC.load(Relaxed));
+    let r = CallWindowProcW(prev, hwnd, msg, wp, lp);
+    if msg == WM_CHAR || (msg == WM_KEYDOWN && matches!(wp.0, 0x08 | 0x2E)) {
+        // the query changed: first match again
+        let mut buf = [0u16; 256];
+        let n = GetWindowTextW(hwnd, &mut buf) as usize;
+        let q = String::from_utf16_lossy(&buf[..n]);
+        *FIND.lock().unwrap() = Some((q, 0, true));
+        let _ = InvalidateRect(Some(main), None, false);
+    }
+    r
+}
+
+unsafe fn open_find(main: HWND) {
+    let mut f = HWND(FEDIT.load(Relaxed) as *mut c_void);
+    if f.is_invalid() {
+        let inst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).map(|m| HINSTANCE(m.0)).ok();
+        f = CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), w!(""), WS_CHILD | WINDOW_STYLE(ES_AUTOHSCROLL as u32), 0, 0, 10, 10, Some(main), None, inst, None).unwrap_or_default();
+        let s = eff_dpi(main) / 96.0;
+        let font = CreateFontW(-(14.0 * s) as i32, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI Variable Text"));
+        SendMessageW(f, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+        FIND_PROC.store(SetWindowLongPtrW(f, GWLP_WNDPROC, find_proc as *const () as usize as isize), Relaxed);
+        FEDIT.store(f.0 as isize, Relaxed);
+    }
+    let q = FIND.lock().unwrap().as_ref().map(|x| x.0.clone()).unwrap_or_default();
+    *FIND.lock().unwrap() = Some((q, 0, true));
+    let _ = ShowWindow(f, SW_SHOW);
+    let _ = SetFocus(Some(f));
+    SendMessageW(f, 0x00B1, Some(WPARAM(0)), Some(LPARAM(-1))); // select what was typed before
+    let _ = InvalidateRect(Some(main), None, false);
+}
+
+unsafe fn close_find(main: HWND) {
+    *FIND.lock().unwrap() = None;
+    let _ = ShowWindow(HWND(FEDIT.load(Relaxed) as *mut c_void), SW_HIDE);
+    let _ = SetFocus(Some(HWND(EDIT.load(Relaxed) as *mut c_void)));
+    let _ = InvalidateRect(Some(main), None, false);
+}
+
+/// The text an item can be found by.
+fn item_text(it: &Item) -> String {
+    match it {
+        Item::User(_, s, _) | Item::Text(_, s) => s.clone(),
+        Item::Group { label, .. } => label.clone(),
+        _ => String::new(),
+    }
+}
 /// The size the Terminal pane holds (columns, rows), kept up to date while it is drawn.
 static TERM_SIZE: Mutex<(usize, usize)> = Mutex::new((62, 30));
 /// Preview pane: local servers that are listening, as (port, program).
@@ -1885,6 +1965,9 @@ enum Act {
     PaneRow(usize), // Files pane: an entry (index into Ui::pane_files)
     MoreOutputs,   // "Show more" / "Show less" under the Outputs list
     ChangesRow,    // the Changes line: opens the diff pane
+    FindPrev,
+    FindNext,
+    FindClose,
     Web(u8),  // claude.ai pages the CLI doesn't cover
     Tool(u8), // top-right tools: terminal, diff, browser, folder, more
     Gear, // the settings button in the account row
@@ -3118,6 +3201,18 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             ui.scroll = max - up;
         }
     }
+    // Find in page: which items match, and jump to the current one when asked
+    let find = FIND.lock().unwrap().clone();
+    let hits_found: Vec<usize> = find.as_ref().map(|f| find_hits(&items.iter().map(|(it, _)| item_text(it)).collect::<Vec<_>>(), &f.0)).unwrap_or_default();
+    let cur_hit = find.as_ref().filter(|_| !hits_found.is_empty()).map(|f| hits_found[f.1 % hits_found.len()]);
+    if let (Some(f), Some(c)) = (find.as_ref(), cur_hit) {
+        if f.2 {
+            let top: f32 = items.iter().take(c).map(|(_, h)| h + 20.0).sum();
+            ui.scroll = (top - 60.0).clamp(0.0, max);
+            ui.stick = false;
+            if let Some(x) = FIND.lock().unwrap().as_mut() { x.2 = false; }
+        }
+    }
     ui.scroll = ui.scroll.clamp(0.0, max);
     rt.PushAxisAlignedClip(&rect(main_l, view_top, main_r, view_bot), D2D1_ANTIALIAS_MODE_ALIASED);
     if log_is_empty {
@@ -3125,7 +3220,12 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         txt("What should we work on?", &g.side, rect(x0, view_top + 192.0, x0 + width, view_top + 220.0), &white);
     }
     let mut y = view_top + 24.0 - ui.scroll;
-    for (item, h) in &items {
+    for (k, (item, h)) in items.iter().enumerate() {
+        if hits_found.contains(&k) && y + h >= view_top && y <= view_bot {
+            // a matching message: a faint accent wash, stronger on the current match
+            let a = if cur_hit == Some(k) { 0.22 } else { 0.09 };
+            rt.FillRoundedRectangle(&rrect(rect(x0 - 10.0, y - 6.0, x0 + width + 10.0, y + h + 6.0), 8.0), &rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.30, g: 0.76, b: 1.0, a }, None)?);
+        }
         if y + h >= view_top && y <= view_bot {
             match item {
                 Item::User(l, raw, thumbs) => {
@@ -3311,6 +3411,22 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     rt.PopAxisAlignedClip();
     ui.items = items;
     ui.items_key = Some(key);
+    if let Some(f) = find.as_ref() {
+        let br = rect(main_r - 336.0, view_top + 8.0, main_r - 16.0, view_top + 44.0);
+        rt.FillRoundedRectangle(&rrect(br, 8.0), &b(0x2B2B2B)?);
+        rt.DrawRoundedRectangle(&rrect(rect(br.left + 0.5, br.top + 0.5, br.right - 0.5, br.bottom - 0.5), 8.0), &b(C_LINE)?, 1.0, None);
+        let fe = HWND(FEDIT.load(Relaxed) as *mut c_void);
+        let s = eff_dpi(GetParent(fe).unwrap_or_default()) / 96.0;
+        let _ = SetWindowPos(fe, None, ((br.left + 12.0) * s) as i32, ((br.top + 9.0) * s) as i32, (180.0 * s) as i32, (19.0 * s) as i32, SWP_NOZORDER | SWP_NOACTIVATE);
+        let count = if f.0.is_empty() { String::new() } else if hits_found.is_empty() { "No results".into() } else { format!("{} of {}", f.1 % hits_found.len() + 1, hits_found.len()) };
+        txt(&count, &g.small, rect(br.left + 198.0, br.top, br.right - 80.0, br.bottom), &dim);
+        for (k, (gl, act)) in [("chevron-up", Act::FindPrev), ("chevron-down", Act::FindNext), ("x", Act::FindClose)].into_iter().enumerate() {
+            let r = rect(br.right - 84.0 + k as f32 * 26.0, br.top + 6.0, br.right - 60.0 + k as f32 * 26.0, br.bottom - 6.0);
+            if hov(act) { rt.FillRoundedRectangle(&rrect(r, 4.0), &b(C_HOVER)?); }
+            lucide(rt, gl, r, 14.0, &soft);
+            hits.push((r, act));
+        }
+    }
 
     // ---- task card + status line, pinned above the message box (as in the app) ----
     let todos = TODOS.lock().unwrap().clone();
@@ -3883,6 +3999,11 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         let _ = InvalidateRect(Some(main), None, false);
         return LRESULT(0);
     }
+    if msg == WM_KEYDOWN && ctrl_only && wp.0 == 0x46 {
+        // Ctrl+F: Find in page
+        open_find(GetParent(hwnd).unwrap_or_default());
+        return LRESULT(0);
+    }
     if msg == WM_KEYDOWN && ctrl_only && matches!(wp.0, 0x4B | 0x4E | 0xBC) {
         // Ctrl+K: search sessions for what is typed; Ctrl+N: new session; Ctrl+,: the Settings pane
         let main = GetParent(hwnd).unwrap_or_default();
@@ -4355,6 +4476,13 @@ unsafe fn click(hwnd: HWND, act: Act) {
             }
         }
         Act::ChangesRow => UI.with(|u| u.borrow_mut().pane = Some(Pane::Diff)),
+        Act::FindPrev | Act::FindNext => {
+            if let Some(f) = FIND.lock().unwrap().as_mut() {
+                f.1 = if act == Act::FindPrev { f.1.wrapping_sub(1) } else { f.1 + 1 };
+                f.2 = true;
+            }
+        }
+        Act::FindClose => close_find(hwnd),
         Act::MoreOutputs => UI.with(|u| {
             let u = &mut *u.borrow_mut();
             u.more_outputs = !u.more_outputs;
@@ -4819,6 +4947,10 @@ pub unsafe fn snapshot(path: &str) -> windows::core::Result<()> {
             }
         });
         UI.with(|u| u.borrow_mut().selected = Some(pick));
+        // SHELLBITS_FIND="text": show Find in page with that query (renders only)
+        if let Ok(q) = std::env::var("SHELLBITS_FIND") {
+            *FIND.lock().unwrap() = Some((q, 0, true));
+        }
         // SHELLBITS_CONTEXT_REPORT=1: wait for the CLI's own context report (a local command, no model call)
         if std::env::var_os("SHELLBITS_CONTEXT_REPORT").is_some() {
             fetch_report(&first.id, &first.cwd);
@@ -4922,6 +5054,13 @@ pub unsafe fn snapshot(path: &str) -> windows::core::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn find_matches_items_case_insensitively() {
+        let t: Vec<String> = ["Hello there", "nothing", "say HELLO"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(find_hits(&t, "hello"), vec![0, 2]);
+        assert!(find_hits(&t, "").is_empty());
+    }
+
     #[test]
     fn changes_count_lines_like_a_diff() {
         assert_eq!(line_delta("a\nb\nc", "a\nB\nc\nd"), (2, 1));
