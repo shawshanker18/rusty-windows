@@ -357,6 +357,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     }
                     st.items = filtered(&st.all, &st.filter);
                     (st.sel, st.top, st.hover) = (0, 0, None);
+                    place(hwnd, &st); // the panel grows or shrinks with the list, like Windows'
                     let _ = InvalidateRect(Some(hwnd), None, true);
                 }
                 VK_RETURN => {
