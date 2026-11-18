@@ -45,6 +45,8 @@ struct State {
     top: usize,    // first row shown
     sel: usize,
     hover: Option<usize>,
+    symbols: bool,       // Tab: the Symbols page (punctuation, currency, arrows, maths, shapes) instead of emoji
+    saved: Vec<u32>,     // the emoji list while Symbols is shown
     query: String, // typed while the panel is open: only emoji whose name holds it are shown
     gfx: Option<(ID2D1DCRenderTarget, IDWriteTextFormat, IDWriteTextFormat)>,
 }
@@ -136,9 +138,15 @@ pub fn search(all: &[u32], query: &str) -> Vec<u32> {
 }
 
 /// What gets typed for a code point, as UTF-16: older symbols need the "show as emoji" mark after them.
+/// The Symbols page, like Windows' Ω tab: general punctuation, Latin-1, currency, letterlike, arrows, maths, shapes.
+pub fn symbols() -> Vec<u32> {
+    [(0x2010, 0x2027), (0x00A1, 0x00BF), (0x20A0, 0x20C0), (0x2100, 0x214F), (0x2190, 0x21FF), (0x2200, 0x22FF), (0x25A0, 0x25FF)]
+        .iter().flat_map(|&(a, b)| a..=b).filter(|c| !name(*c).is_empty()).collect()
+}
+
 pub fn typed(cp: u32) -> Vec<u16> {
     let mut s: String = char::from_u32(cp).map(String::from).unwrap_or_default();
-    if cp < 0x1F000 {
+    if (0x2600..=0x27BF).contains(&cp) {
         s.push('\u{FE0F}');
     }
     s.encode_utf16().collect()
@@ -253,10 +261,11 @@ unsafe fn paint(hwnd: HWND) {
             rt.BeginDraw();
             rt.Clear(Some(&crate::flyout::base(rgb(0x2C2C2C))));
             let b = rt.CreateSolidColorBrush(&rgb(0xFFFFFF), None)?;
-            let head = if st.query.is_empty() { "Emoji".to_string() } else { format!("Emoji \u{2022} {}", st.query.to_lowercase()) };
+            let page = if st.symbols { "Symbols" } else { "Emoji" };
+            let head = if st.query.is_empty() { format!("{page}   \u{2022} Tab for {}", if st.symbols { "emoji" } else { "symbols" }) } else { format!("{page} \u{2022} {}", st.query.to_lowercase()) };
             rt.DrawText(&utf16(&head), &title, &rect(PAD + 4.0, 0.0, W, TITLE), &b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
             // one button per block, showing its first emoji; the block you are looking at is underlined
-            let starts = block_rows(&st.shown);
+            let starts = if st.symbols { [None; 6] } else { block_rows(&st.shown) };
             let current = starts.iter().enumerate().filter(|(_, r)| r.is_some_and(|r| r <= st.top)).map(|(k, _)| k).last();
             for (k, start) in starts.iter().enumerate() {
                 let Some(row) = start else { continue };
@@ -313,6 +322,10 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 st.hover = None;
                 st.hover_cat = None;
                 st.query.clear();
+                if st.symbols {
+                    st.symbols = false;
+                    st.all = std::mem::take(&mut st.saved);
+                }
                 st.shown = grid(&load_recent(), &st.all);
                 st.top = 0;
                 st.sel = st.shown.iter().position(|c| *c != 0).unwrap_or(0);
@@ -332,9 +345,24 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let pick = ST.with(|st| {
                 let mut st = st.borrow_mut();
                 let k = wp.0 as u32;
+                if k == 0x09 {
+                    st.symbols = !st.symbols;
+                    st.query.clear();
+                    if st.symbols {
+                        st.saved = std::mem::take(&mut st.all);
+                        st.all = symbols();
+                        st.shown = st.all.clone();
+                    } else {
+                        st.all = std::mem::take(&mut st.saved);
+                        st.shown = grid(&load_recent(), &st.all);
+                    }
+                    st.top = 0;
+                    st.sel = st.shown.iter().position(|c| *c != 0).unwrap_or(0);
+                    return None;
+                }
                 if k == 0x08 || k == 0x20 || (0x30..=0x39).contains(&k) || (0x41..=0x5A).contains(&k) {
                     if k == 0x08 { st.query.pop(); } else { st.query.push(k as u8 as char); }
-                    st.shown = if st.query.trim().is_empty() { grid(&load_recent(), &st.all) } else { search(&st.all, &st.query) };
+                    st.shown = if st.query.trim().is_empty() { if st.symbols { st.all.clone() } else { grid(&load_recent(), &st.all) } } else { search(&st.all, &st.query) };
                     st.top = 0;
                     st.sel = st.shown.iter().position(|c| *c != 0).unwrap_or(0);
                     return None;
@@ -448,7 +476,7 @@ pub unsafe fn on_key(k: &KBDLLHOOKSTRUCT, up: bool) -> bool {
         return false;
     }
     let mods = (GetAsyncKeyState(VK_CONTROL.0 as i32) | GetAsyncKeyState(VK_MENU.0 as i32) | GetAsyncKeyState(VK_LWIN.0 as i32)) < 0;
-    let typed = !mods && matches!(k.vkCode, 0x08 | 0x20 | 0x30..=0x39 | 0x41..=0x5A);
+    let typed = !mods && matches!(k.vkCode, 0x08 | 0x09 | 0x20 | 0x30..=0x39 | 0x41..=0x5A);
     if !typed && !matches!(VIRTUAL_KEY(k.vkCode as u16), VK_ESCAPE | VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_RETURN) {
         return false;
     }
