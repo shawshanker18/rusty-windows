@@ -53,6 +53,19 @@ const C_PILL_EDGE: D2D1_COLOR_F = rgb(0x4A4A4A);
 const C_ACTIVE: D2D1_COLOR_F = rgb(0x2D2D2D);
 const C_ACTIVE_EDGE: D2D1_COLOR_F = rgb(0x363636);
 const C_HOVER: D2D1_COLOR_F = rgb(0x2A2A2A);
+/// When the hover last moved to another button: the highlight fades in over 100 ms, as Windows' does.
+static HOVER_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+const T_FADE: usize = 23;
+
+pub fn fade_at(ms: f32) -> f32 {
+    (ms / 100.0).clamp(0.0, 1.0)
+}
+
+/// The hover colour this frame: from the bar's colour to C_HOVER as the fade runs.
+fn hover_c() -> D2D1_COLOR_F {
+    let f = HOVER_AT.lock().unwrap().map_or(1.0, |t| fade_at(t.elapsed().as_secs_f32() * 1000.0));
+    D2D1_COLOR_F { r: C_BAR.r + (C_HOVER.r - C_BAR.r) * f, g: C_BAR.g + (C_HOVER.g - C_BAR.g) * f, b: C_BAR.b + (C_HOVER.b - C_BAR.b) * f, a: 1.0 }
+}
 const C_RUN: D2D1_COLOR_F = rgb(0x8D8D8D);
 const C_ACCENT: D2D1_COLOR_F = rgb(0x4CC2FF);
 const C_SEARCH_TEXT: D2D1_COLOR_F = rgb(0xCFCFCF);
@@ -622,7 +635,7 @@ unsafe fn draw(st: &mut State, mem: HDC, rc: &RECT, dpi: f32) -> windows::core::
     // ---- Start: the Windows 11 logo (4 tiles, light-to-deep blue gradient) ----
     let x0 = center_x(st, w);
     if st.hover == Some(Hit::Start) {
-        rt.FillRoundedRectangle(&rrect(rect(x0 + 2.0, 4.0, x0 + START_W - 2.0, 44.0), 4.0), &brush(C_HOVER)?);
+        rt.FillRoundedRectangle(&rrect(rect(x0 + 2.0, 4.0, x0 + START_W - 2.0, 44.0), 4.0), &brush(hover_c())?);
     }
     let stops = [
         // measured on the real logo: #69E8FF a fifth of the way in, #22B0FF four fifths in
@@ -655,7 +668,7 @@ unsafe fn draw(st: &mut State, mem: HDC, rc: &RECT, dpi: f32) -> windows::core::
     } else if sw > 0.0 {
         let r = rect(sx, 4.0, sx + sw, 44.0);
         if st.hover == Some(Hit::Search) {
-            rt.FillRoundedRectangle(&rrect(r, 4.0), &brush(C_HOVER)?);
+            rt.FillRoundedRectangle(&rrect(r, 4.0), &brush(hover_c())?);
         }
         icon(0xE721, r, &brush(rgb(0xFFFFFF))?);
     }
@@ -663,7 +676,7 @@ unsafe fn draw(st: &mut State, mem: HDC, rc: &RECT, dpi: f32) -> windows::core::
         // Task View: two overlapping windows
         let r = rect(t + 2.0, 4.0, t + APP_W - 2.0, 44.0);
         if st.hover == Some(Hit::TaskView) {
-            rt.FillRoundedRectangle(&rrect(r, 4.0), &brush(C_HOVER)?);
+            rt.FillRoundedRectangle(&rrect(r, 4.0), &brush(hover_c())?);
         }
         icon(0xE7C4, r, &brush(rgb(0xFFFFFF))?);
     }
@@ -718,10 +731,10 @@ unsafe fn draw(st: &mut State, mem: HDC, rc: &RECT, dpi: f32) -> windows::core::
         let in_grp = matches!(t, Tray::Network | Tray::Volume | Tray::Battery);
         let grp_hov = matches!(st.hover, Some(Hit::Tray(Tray::Network | Tray::Volume | Tray::Battery)));
         if hov && !in_grp && *t != Tray::Desktop {
-            rt.FillRoundedRectangle(&rrect(rect(r.left, 4.0, r.right, 44.0), 4.0), &brush(C_HOVER)?);
+            rt.FillRoundedRectangle(&rrect(rect(r.left, 4.0, r.right, 44.0), 4.0), &brush(hover_c())?);
         }
         if in_grp && grp_hov && *t == Tray::Network {
-            rt.FillRoundedRectangle(&rrect(grp, 4.0), &brush(C_HOVER)?);
+            rt.FillRoundedRectangle(&rrect(grp, 4.0), &brush(hover_c())?);
         }
     }
     icon(0xE971, get(Tray::Chevron), &white); // the heavier chevron, as on the real taskbar
@@ -915,6 +928,13 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             return LRESULT(0);
         }
+        WM_TIMER if wp.0 == T_FADE => {
+            if HOVER_AT.lock().unwrap().is_none_or(|t| t.elapsed().as_millis() > 110) {
+                let _ = KillTimer(Some(hwnd), T_FADE);
+            }
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            return LRESULT(0);
+        }
         WM_TIMER if wp.0 == T_AUTOHIDE => {
             // down when the pointer has been away for a moment and nothing of ours is open; up when it
             // touches the bottom edge or Start / a panel opens
@@ -1002,6 +1022,8 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
             let _ = TrackMouseEvent(&mut tme);
             if ST.with(|s| { let mut st = s.borrow_mut(); let h = hit_test(&st, w, x, y); std::mem::replace(&mut st.hover, h) != h }) {
+                *HOVER_AT.lock().unwrap() = Some(std::time::Instant::now());
+                SetTimer(Some(hwnd), T_FADE, 16, None);
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 // hover preview for the app under the mouse
                 let target = ST.with(|s| {

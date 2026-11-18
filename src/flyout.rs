@@ -35,13 +35,13 @@ pub const T_HIDE: usize = 2;
 pub const T_ANIM: usize = 4;
 
 // ---- timing (FluentFlyout defaults) ----
-const ANIM_MS: f32 = 300.0; // slide + quadratic ease-out
-const ANIM_DIST: f32 = 20.0;
+const ANIM_MS: f32 = 200.0; // measured on Windows' volume flyout (study film): ~31 px up in ~200 ms, ease-out
+const ANIM_DIST: f32 = 31.0;
 
 // ---- Windows 11 volume pill ----
 const VOL_W: f32 = 192.0;
 const VOL_H: f32 = 48.0;
-const VOL_GAP: f32 = 13.0; // above the taskbar
+const VOL_GAP: f32 = 15.0; // above the taskbar (Windows' pill: bottom 15 px above the work area, reference 08)
 const VOL_ICON_X: f32 = 12.0;
 const TRACK_X: f32 = 41.0;
 const TRACK_W: f32 = 111.0;
@@ -297,7 +297,7 @@ pub unsafe fn animate(hwnd: HWND) {
     };
     let s = GetDpiForWindow(hwnd) as f32 / 96.0;
     let p = (t0.elapsed().as_secs_f32() * 1000.0 / ANIM_MS).min(1.0);
-    let eased = 1.0 - (1.0 - p) * (1.0 - p);
+    let eased = 1.0 - (1.0 - p).powi(3);
     let y = rest + ((1.0 - eased) * ANIM_DIST * s).round() as i32;
     let mut r = RECT::default();
     let _ = GetWindowRect(hwnd, &mut r);

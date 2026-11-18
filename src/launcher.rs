@@ -77,6 +77,8 @@ const C_BAND: D2D1_COLOR_F = rgb(0x202020);
 const C_BOX: D2D1_COLOR_F = rgb(0x1F1F1F);
 const C_FOOT: D2D1_COLOR_F = rgb(0x232323);
 const C_HOVER: D2D1_COLOR_F = rgb(0x353535);
+static HOVER_AT: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+const T_FADE: usize = 0x5F;
 const C_SEL: D2D1_COLOR_F = rgb(0x3B3B3B);
 const C_TILE: D2D1_COLOR_F = rgb(0x393939);
 const C_PANE: D2D1_COLOR_F = rgb(0x363636);
@@ -1348,6 +1350,12 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             crate::flyout::force_foreground(hwnd);
             let _ = SetFocus(Some(hwnd));
         }
+        WM_TIMER if wp.0 == T_FADE => {
+            if HOVER_AT.lock().unwrap().is_none_or(|t| t.elapsed().as_millis() > 110) {
+                let _ = KillTimer(Some(hwnd), T_FADE);
+            }
+            redraw();
+        }
         WM_TIMER => match wp.0 {
             T_SCROLL => {
                 let done = ST.with(|s| {
@@ -1508,6 +1516,8 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 std::mem::replace(&mut st.hover, h) != h
             });
             if changed {
+                *HOVER_AT.lock().unwrap() = Some(Instant::now());
+                SetTimer(Some(hwnd), T_FADE, 16, None);
                 redraw();
             }
         }
@@ -1746,7 +1756,9 @@ unsafe fn draw(st: &mut State, mem: HDC, rc: &RECT, dpi: f32, is_pill: bool) -> 
     let primary = white(1.0)?;
     let secondary = brush(C_TEXT2)?;
     let accent = brush(rgb(0x4CC2FF))?;
-    let hover_b = brush(C_HOVER)?;
+    // the hover highlight fades in over 100 ms, as in Windows
+    let f = HOVER_AT.lock().unwrap().map_or(1.0, |t| crate::taskbar::fade_at(t.elapsed().as_secs_f32() * 1000.0));
+    let hover_b = brush(D2D1_COLOR_F { a: f, ..C_HOVER })?;
     let sel_b = brush(C_SEL)?;
     let tile_b = brush(C_TILE)?;
     let entry_icon = |e: &Entry, x: f32, y: f32, size: f32| {
