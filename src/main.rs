@@ -43,6 +43,7 @@ mod tray;
 mod notes;
 mod osk;
 mod magnify;
+mod recorder;
 mod tools;
 mod vdesk;
 mod wallpaper;
@@ -342,6 +343,10 @@ fn main() -> windows::core::Result<()> {
         if args.get(1).map(String::as_str) == Some("--snapshot-notepad") {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             return notepad::snapshot(args.get(2).map(String::as_str).unwrap_or("notepad.bmp"), args.get(3).map(String::as_str).unwrap_or(""));
+        }
+        if args.get(1).map(String::as_str) == Some("--record") {
+            recorder::run();
+            return Ok(());
         }
         if args.get(1).map(String::as_str) == Some("--rdp") {
             // Remote Desktop Connection, Rust front: ask for the computer (remembered), then Windows' own client connects
