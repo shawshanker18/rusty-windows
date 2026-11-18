@@ -2937,7 +2937,9 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             let status = STATUS.lock().unwrap().as_ref().and_then(|m| m.get(&sessions[i].id).cloned()).unwrap_or_default();
             // the app marks nothing for a session that stopped waiting on you (seen 2026-11-18: Part 2 / 3)
             let status = if status == "blocked" { String::new() } else { status };
-            let dot = status_dot(&status);
+            // a session written to in the last 90 s is running somewhere (the app's grey dot)
+            let now_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let dot = status_dot(&status).or(if now_s.saturating_sub(sessions[i].modified) < 90 { Some(0x8A8A8A) } else { None });
             let tx = if name == "Pinned" {
                 lucide(rt, "code-xml", rect(18.0, y, 36.0, y + 32.0), 15.0, &soft);
                 44.0
