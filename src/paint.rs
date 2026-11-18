@@ -2,7 +2,7 @@
 //! ellipse, colour picker - a palette, sizes, undo / redo, open and save PNG. `shellbits --paint [file]`.
 //! Keys: Ctrl+Z / Ctrl+Y, Ctrl+S, Ctrl+Shift+S, Ctrl+O, Ctrl+N, [ ] size, P pencil, B brush, E eraser,
 //! K fill, L line, R rectangle, O ellipse, I picker.
-//! ponytail: no text tool, selection, layers, resize/crop or zoom yet.
+//! ponytail: no text tool, selection, layers or resize/crop yet; a zoomed canvas bigger than the window is cut off (no scrollbars).
 
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -246,10 +246,26 @@ unsafe fn open_path(p: &str) {
     }
 }
 
+/// Canvas zoom in percent (Ctrl + / Ctrl - / Ctrl 0, Ctrl+wheel), like Paint's 12.5%..800% steps.
+static ZOOM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
+const ZOOMS: [u32; 10] = [12, 25, 50, 100, 200, 300, 400, 500, 600, 800];
+fn zoom() -> f32 { ZOOM.load(std::sync::atomic::Ordering::Relaxed) as f32 / 100.0 }
+/// The next zoom step up (+1) or down (-1) from `z`.
+pub fn zoom_step(z: u32, d: i32) -> u32 {
+    let i = ZOOMS.iter().position(|v| *v >= z).unwrap_or(ZOOMS.len() - 1) as i32;
+    let i = if d > 0 && ZOOMS[i as usize] == z { i + 1 } else if d > 0 { i } else { i - 1 };
+    ZOOMS[i.clamp(0, ZOOMS.len() as i32 - 1) as usize]
+}
+fn set_zoom(hwnd: HWND, z: u32) {
+    ZOOM.store(z, std::sync::atomic::Ordering::Relaxed);
+    let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+}
+
 /// Window point (dips) -> canvas pixel.
 fn to_canvas(x: f32, y: f32) -> (i32, i32) {
     let (ox, oy) = canvas_origin();
-    ((x - ox).floor() as i32, (y - oy).floor() as i32)
+    let z = zoom();
+    (((x - ox) / z).floor() as i32, ((y - oy) / z).floor() as i32)
 }
 
 /// Apply the tool at canvas point p (pressing, or dragging from the last point).
@@ -366,7 +382,8 @@ unsafe fn paint_canvas(st: &State, dc: HDC, s: f32, rc: RECT) {
     let _ = DeleteObject(br.into());
     let c = &st.canvas;
     let bmi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: c.w, biHeight: -c.h, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
-    StretchDIBits(dc, (ox * s) as i32, (oy * s) as i32, (c.w as f32 * s) as i32, (c.h as f32 * s) as i32, 0, 0, c.w, c.h, Some(c.px.as_ptr() as *const c_void), &bmi, DIB_RGB_COLORS, SRCCOPY);
+    let z = zoom();
+    StretchDIBits(dc, (ox * s) as i32, (oy * s) as i32, (c.w as f32 * s * z) as i32, (c.h as f32 * s * z) as i32, 0, 0, c.w, c.h, Some(c.px.as_ptr() as *const c_void), &bmi, DIB_RGB_COLORS, SRCCOPY);
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -456,6 +473,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             LRESULT(0)
         }
         WM_SETCURSOR if (lp.0 & 0xFFFF) as u32 == HTCLIENT => LRESULT(1),
+        WM_MOUSEWHEEL if GetKeyState(VK_CONTROL.0 as i32) < 0 => {
+            let d = ((wp.0 >> 16) & 0xFFFF) as i16;
+            set_zoom(hwnd, zoom_step(ZOOM.load(std::sync::atomic::Ordering::Relaxed), if d > 0 { 1 } else { -1 }));
+            LRESULT(0)
+        }
         WM_KEYDOWN => {
             let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
             let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
@@ -465,6 +487,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 (true, b'S') => Some(Hit::Save),
                 (true, b'O') => Some(Hit::Open),
                 (true, b'N') => Some(Hit::New),
+                (true, 0xBB | 0x6B) | (true, 0xBD | 0x6D) | (true, b'0') => {
+                    let z = ZOOM.load(std::sync::atomic::Ordering::Relaxed);
+                    set_zoom(hwnd, match wp.0 as u8 { b'0' => 100, 0xBB | 0x6B => zoom_step(z, 1), _ => zoom_step(z, -1) });
+                    return LRESULT(0);
+                }
                 (false, b'P') => Some(Hit::Tool(Tool::Pencil)),
                 (false, b'B') => Some(Hit::Tool(Tool::Brush)),
                 (false, b'E') => Some(Hit::Tool(Tool::Eraser)),
@@ -539,5 +566,16 @@ mod tests {
         assert_eq!(c.get(1, 5), Some(0xFFFFFF));
         assert_eq!(c.get(2, 5), Some(0x111111));
         assert_eq!(c.get(25, 5), None);
+    }
+}
+
+#[cfg(test)]
+mod zoom_tests {
+    #[test]
+    fn steps() {
+        assert_eq!(super::zoom_step(100, 1), 200);
+        assert_eq!(super::zoom_step(100, -1), 50);
+        assert_eq!(super::zoom_step(800, 1), 800);
+        assert_eq!(super::zoom_step(12, -1), 12);
     }
 }
