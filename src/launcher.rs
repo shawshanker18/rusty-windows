@@ -1064,6 +1064,8 @@ pub(crate) unsafe fn open_rust(target: &str) -> bool {
         "devmgmt" => Some("devices"),
         "diskmgmt" => Some("disks"),
         "regedit" => Some("registry"),
+        "control" => Some("control"),
+        "charmap" => Some("charmap"),
         _ => None,
     };
     if let (Some(tool), Ok(exe)) = (tool, std::env::current_exe()) {

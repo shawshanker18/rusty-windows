@@ -112,7 +112,7 @@ pub fn parse_devices(text: &str) -> Vec<Vec<String>> {
 }
 
 fn devices() -> Vec<Vec<String>> {
-    parse_devices(&run("pnputil", &["/enum-devices", "/connected"]))
+    parse_devices(&run("pnputil", &["/enum-devices"]))
 }
 
 fn disks() -> Vec<Vec<String>> {
@@ -188,10 +188,43 @@ fn registry(path: &[String]) -> Vec<Vec<String>> {
     out
 }
 
+/// Control Panel home: the classic applets, opened by Windows' own control.exe (canonical names).
+const APPLETS: [(&str, &str, &str); 16] = [
+    ("System and Security", "Security and Maintenance", "Microsoft.ActionCenter"),
+    ("System and Security", "Windows Defender Firewall", "Microsoft.WindowsFirewall"),
+    ("System and Security", "Power Options", "Microsoft.PowerOptions"),
+    ("System and Security", "Backup and Restore (Windows 7)", "Microsoft.BackupAndRestore"),
+    ("System and Security", "Administrative Tools", "Microsoft.AdministrativeTools"),
+    ("Network and Internet", "Network and Sharing Center", "Microsoft.NetworkAndSharingCenter"),
+    ("Network and Internet", "Internet Options", "Microsoft.InternetOptions"),
+    ("Hardware and Sound", "Devices and Printers", "Microsoft.DevicesAndPrinters"),
+    ("Hardware and Sound", "Sound", "Microsoft.Sound"),
+    ("Hardware and Sound", "Mouse", "Microsoft.Mouse"),
+    ("Programs", "Programs and Features", "Microsoft.ProgramsAndFeatures"),
+    ("Programs", "Default Programs", "Microsoft.DefaultPrograms"),
+    ("User Accounts", "User Accounts", "Microsoft.UserAccounts"),
+    ("User Accounts", "Credential Manager", "Microsoft.CredentialManager"),
+    ("Clock and Region", "Region", "Microsoft.RegionAndLanguage"),
+    ("Ease of Access", "Ease of Access Center", "Microsoft.EaseOfAccessCenter"),
+];
+
+/// Character Map: the characters of the common symbol blocks; Enter / double-click copies one.
+const BLOCKS: [(&str, u32, u32); 9] = [
+    ("Latin-1 Supplement", 0xA1, 0xFF), ("General Punctuation", 0x2010, 0x205E), ("Currency Symbols", 0x20A0, 0x20C0),
+    ("Letterlike Symbols", 0x2100, 0x214F), ("Arrows", 0x2190, 0x21FF), ("Mathematical Operators", 0x2200, 0x22FF),
+    ("Box Drawing", 0x2500, 0x257F), ("Geometric Shapes", 0x25A0, 0x25FF), ("Dingbats", 0x2700, 0x27BF),
+];
+
+fn charmap() -> Vec<Vec<String>> {
+    BLOCKS.iter().flat_map(|(name, a, b)| (*a..=*b).filter_map(move |c| char::from_u32(c).map(|ch| vec![ch.to_string(), format!("U+{c:04X}"), name.to_string()]))).collect()
+}
+
 fn load(st: &mut St) {
     let (title, cols, rows): (&str, Vec<(&str, f32)>, Vec<Vec<String>>) = match st.tool.as_str() {
         "events" => ("Event Viewer", vec![("Level", 110.0), ("Date and time", 180.0), ("Source", 300.0), ("Event ID", 90.0), ("Log", 120.0)], events()),
         "devices" => ("Device Manager", vec![("Class", 170.0), ("Device", 420.0), ("Status", 120.0), ("Instance ID", 600.0)], devices()),
+        "control" => ("Control Panel", vec![("Category", 220.0), ("Item", 360.0), ("Opens", 400.0)], APPLETS.iter().map(|(c, n, k)| vec![c.to_string(), n.to_string(), format!("control /name {k}")]).collect()),
+        "charmap" => ("Character Map", vec![("Character", 120.0), ("Code", 120.0), ("Block", 300.0)], charmap()),
         "disks" => ("Disk Management", vec![("Volume", 80.0), ("Label", 200.0), ("Type", 110.0), ("File system", 110.0), ("Capacity", 120.0), ("Free", 120.0), ("% Free", 80.0)], disks()),
         _ => ("Registry Editor", vec![("Name", 360.0), ("Type", 130.0), ("Data", 700.0)], registry(&st.path)),
     };
@@ -253,6 +286,15 @@ unsafe fn open_row(hwnd: HWND) {
         match st.tool.as_str() {
             "registry" if row[0].ends_with('\\') => { st.path.push(row[0].trim_end_matches('\\').to_string()); load(&mut st); None }
             "registry" => Some((row[0].clone(), format!("{}\n\n{}", row[1], row[2]))),
+            "control" => {
+                let name = APPLETS.iter().find(|a| a.1 == row[1]).map(|a| a.2).unwrap_or("");
+                let _ = std::process::Command::new("control.exe").args(["/name", name]).spawn();
+                None
+            }
+            "charmap" => {
+                crate::settings::copy_text(&row[0]);
+                Some((format!("{} copied", row[1]), format!("{} is on the clipboard.", row[0])))
+            }
             "events" => Some((format!("{} event {}", row[2], row[3]), format!("{}  ·  {}  ·  {} log", row[0], row[1], row[4]))),
             "devices" => Some((row[1].clone(), format!("Class: {}\nStatus: {}\nInstance ID: {}", row[0], row[2], row[3]))),
             _ => Some((row[0].clone(), row[1..].join("\n"))),
