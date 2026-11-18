@@ -3016,6 +3016,15 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         rt.PushAxisAlignedClip(&rect(x + 1.0, top, cw, bot), D2D1_ANTIALIAS_MODE_ALIASED);
         match pane {
             Pane::Files => {
+                // the app's filter box above the tree
+                let fb = rect(x + 12.0, top + 2.0, cw - 12.0, top + 32.0);
+                rt.FillRoundedRectangle(&rrect(fb, 6.0), &b(0x232323)?);
+                rt.DrawRoundedRectangle(&rrect(rect(fb.left + 0.5, fb.top + 0.5, fb.right - 0.5, fb.bottom - 0.5), 6.0), &b(0x3F7FD9)?, 1.0, None);
+                lucide(rt, "search", rect(fb.left + 8.0, fb.top, fb.left + 26.0, fb.bottom), 14.0, &soft);
+                if edit_text(HWND(PEDIT.load(Relaxed) as *mut c_void)).is_empty() {
+                    txt("Filter, or ? to search in files", &g.small, rect(fb.left + 31.0, fb.top + 4.0, fb.right - 8.0, fb.bottom - 4.0), &dim);
+                }
+                let top = top + 40.0;
                 // the app's tree: folders first with a chevron, files with an icon; a folder opens in place
                 let rows = ui.pane_files.len();
                 ui.pane_scroll = ui.pane_scroll.clamp(0.0, (rows as f32 * 28.0 + 8.0 - (bot - top)).max(0.0));
@@ -4086,6 +4095,14 @@ unsafe fn place_edit(hwnd: HWND) {
         let u = u.borrow();
         (match u.pane { Some(_) => PANE_W.min(cw * 0.45), None if u.panel => RIGHT, None => 0.0 }, u.pane == Some(Pane::Terminal))
     });
+    let files = UI.with(|u| u.borrow().pane == Some(Pane::Files));
+    let pe = HWND(PEDIT.load(Relaxed) as *mut c_void);
+    if files {
+        let x = cw - right;
+        let _ = SetWindowPos(pe, None, ((x + 42.0) * s) as i32, ((TOP + 61.0) * s) as i32, ((right - 70.0) * s) as i32, (18.0 * s) as i32, SWP_NOZORDER | SWP_SHOWWINDOW);
+    } else {
+        let _ = ShowWindow(pe, SW_HIDE);
+    }
     let t = HWND(TEDIT.load(Relaxed) as *mut c_void);
     if term {
         let x = cw - right;
@@ -4101,6 +4118,35 @@ unsafe fn place_edit(hwnd: HWND) {
 }
 
 static EDIT_PROC: AtomicIsize = AtomicIsize::new(0);
+/// The Files pane's filter box (a child edit, id 7).
+static PEDIT: AtomicIsize = AtomicIsize::new(0);
+
+/// Files pane filter: entries under `dir` whose name holds `q` (case-insensitive), as relative paths,
+/// folders first; skips build and package folders; at most 400.
+pub fn filter_files(dir: &std::path::Path, q: &str) -> Vec<(String, bool)> {
+    let q = q.to_lowercase();
+    let mut out = Vec::new();
+    let mut stack = vec![(dir.to_path_buf(), String::new(), 0)];
+    while let Some((d, rel, depth)) = stack.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
+            let r = if rel.is_empty() { name.clone() } else { format!("{rel}\\{name}") };
+            if name.to_lowercase().contains(&q) {
+                out.push((r.clone(), is_dir));
+            }
+            if is_dir && depth < 6 && !matches!(name.as_str(), "target" | "node_modules" | ".git" | "dist" | "build") {
+                stack.push((e.path(), r, depth + 1));
+            }
+        }
+        if out.len() >= 400 {
+            break;
+        }
+    }
+    out.truncate(400);
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+    out
+}
 
 /// The commands the slash menu offers: Claude Code's own, then the user's skills and commands.
 /// How long ago, as the app's sidebar writes it: "now", "5m", "3h", "2d", "4w".
@@ -5162,6 +5208,7 @@ unsafe fn click(hwnd: HWND, act: Act) {
                     u.pane_scroll = 0.0;
                     u.pane_files = list_dir(&folder);
                     u.pane_dir = folder.clone();
+                    let _ = SetWindowTextW(HWND(PEDIT.load(Relaxed) as *mut c_void), w!(""));
                 }),
                 _ => {
                     use crate::menu::Item;
@@ -5206,6 +5253,7 @@ unsafe fn click(hwnd: HWND, act: Act) {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
     }
+    place_edit(hwnd); // a pane may have opened or closed: its child boxes follow
     let _ = InvalidateRect(Some(hwnd), None, false);
 }
 
@@ -5232,7 +5280,10 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let t = CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), w!(""), WS_CHILD | WINDOW_STYLE(ES_AUTOHSCROLL as u32), 0, 0, 10, 10, Some(hwnd), None, inst, None).unwrap_or_default();
             TERM_PROC.store(SetWindowLongPtrW(t, GWLP_WNDPROC, term_proc as *const () as usize as isize), Relaxed);
             TEDIT.store(t.0 as isize, Relaxed);
+            let pe = CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), w!(""), WS_CHILD | WINDOW_STYLE(ES_AUTOHSCROLL as u32), 0, 0, 10, 10, Some(hwnd), Some(HMENU(7 as *mut c_void)), inst, None).unwrap_or_default();
+            PEDIT.store(pe.0 as isize, Relaxed);
             refont(hwnd);
+            SendMessageW(pe, WM_SETFONT, Some(WPARAM(SendMessageW(e, WM_GETFONT, None, None).0 as usize)), Some(LPARAM(1)));
             SetTimer(Some(hwnd), T_ANIM, 380, None);
             fetch_plan();
             // PR badges: the folders of listed sessions that are git checkouts
@@ -5363,6 +5414,12 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_CTLCOLOREDIT => {
             let dc = HDC(wp.0 as *mut c_void);
             SetTextColor(dc, COLORREF(0xFFFFFF));
+            if lp.0 == PEDIT.load(Relaxed) {
+                // the Files filter sits in its own darker box
+                SetBkColor(dc, COLORREF(0x232323));
+                thread_local! { static BRF: HBRUSH = unsafe { CreateSolidBrush(COLORREF(0x232323)) }; }
+                return LRESULT(BRF.with(|b| b.0 as isize));
+            }
             SetBkColor(dc, COLORREF(C_LINE));
             thread_local! { static BR: HBRUSH = unsafe { CreateSolidBrush(COLORREF(0x303030)) }; }
             return LRESULT(BR.with(|b| b.0 as isize));
@@ -5459,6 +5516,16 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     _ => {}
                 }
             }
+        }
+        WM_COMMAND if lp.0 == PEDIT.load(Relaxed) && (wp.0 >> 16) as u32 == 0x0300 => {
+            // EN_CHANGE in the Files filter: matching entries anywhere below, or the plain listing again
+            let q = edit_text(HWND(lp.0 as *mut c_void)).trim().to_string();
+            UI.with(|u| {
+                let u = &mut *u.borrow_mut();
+                u.pane_files = if q.is_empty() { list_dir(&u.pane_dir) } else { filter_files(std::path::Path::new(&u.pane_dir), &q) };
+                u.pane_scroll = 0.0;
+            });
+            let _ = InvalidateRect(Some(hwnd), None, false);
         }
         WM_SETFOCUS => {
             let _ = SetFocus(Some(HWND(EDIT.load(Relaxed) as *mut c_void)));
@@ -5639,6 +5706,19 @@ pub unsafe fn snapshot(path: &str) -> windows::core::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn files_filter_searches_below() {
+        let d = std::env::temp_dir().join(format!("sb-filter-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(d.join("src").join("deep"));
+        let _ = std::fs::create_dir_all(d.join("target"));
+        let _ = std::fs::write(d.join("src").join("deep").join("Main.rs"), "");
+        let _ = std::fs::write(d.join("target").join("main.o"), "");
+        let _ = std::fs::write(d.join("readme.md"), "");
+        let f = filter_files(&d, "MAIN");
+        assert_eq!(f, vec![("src\\deep\\Main.rs".to_string(), false)]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn footer_name_and_plan() {
         let a = serde_json::json!({"displayName": "chole bhature", "organizationType": "claude_max"});
