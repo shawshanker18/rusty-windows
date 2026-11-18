@@ -1079,6 +1079,11 @@ pub(crate) unsafe fn open_rust(target: &str) -> bool {
             return std::process::Command::new(exe).arg("--snip-edit").spawn().is_ok();
         }
     }
+    if matches!(low.as_str(), "osk" | "osk.exe") || low.ends_with(r"\system32\osk.exe") {
+        if let Ok(exe) = std::env::current_exe() {
+            return std::process::Command::new(exe).arg("--osk").spawn().is_ok();
+        }
+    }
     if low.starts_with("microsoft.microsoftstickynotes_") || low == "stikynot" {
         if let Ok(exe) = std::env::current_exe() {
             return std::process::Command::new(exe).arg("--notes").spawn().is_ok();
