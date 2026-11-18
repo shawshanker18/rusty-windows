@@ -1168,6 +1168,10 @@ unsafe fn service_menu(hwnd: HWND, x: i32, y: i32) {
         crate::menu::Item { enabled: !svc.running, ..crate::menu::Item::new(1, 0xE768, "Start") },
         crate::menu::Item { enabled: svc.running, ..crate::menu::Item::new(2, 0xE71A, "Stop") },
         crate::menu::Item { enabled: svc.running, ..crate::menu::Item::new(3, 0xE72C, "Restart") },
+        crate::menu::Item::sep(),
+        crate::menu::Item::new(4, 0, "Startup type: Automatic"),
+        crate::menu::Item::new(5, 0, "Startup type: Manual"),
+        crate::menu::Item::new(6, 0, "Startup type: Disabled"),
     ];
     let mut pt = POINT { x, y };
     let _ = ClientToScreen(hwnd, &mut pt);
@@ -1175,6 +1179,10 @@ unsafe fn service_menu(hwnd: HWND, x: i32, y: i32) {
         Some(1) => format!("/c sc start \"{}\"", svc.name),
         Some(2) => format!("/c sc stop \"{}\"", svc.name),
         Some(3) => format!("/c sc stop \"{0}\" & timeout /t 2 >nul & sc start \"{0}\"", svc.name),
+        // the Services console's startup type, through Windows' own sc.exe (asks for approval: UAC)
+        Some(4) => format!("/c sc config \"{}\" start= auto", svc.name),
+        Some(5) => format!("/c sc config \"{}\" start= demand", svc.name),
+        Some(6) => format!("/c sc config \"{}\" start= disabled", svc.name),
         _ => return,
     };
     windows::Win32::UI::Shell::ShellExecuteW(Some(hwnd), w!("runas"), w!("cmd.exe"), &HSTRING::from(args), PCWSTR::null(), SW_HIDE);

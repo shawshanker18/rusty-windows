@@ -1057,6 +1057,18 @@ pub(crate) fn rust_app(target: &str) -> Option<i32> {
 
 /// Open `target` in its Rust replacement if it has one. Returns false when Windows should open it as usual.
 pub(crate) unsafe fn open_rust(target: &str) -> bool {
+    // the admin tools (tools.rs) run in a process of their own
+    let low = target.trim().trim_matches('"').to_lowercase();
+    let tool = match low.trim_end_matches(".exe").trim_end_matches(".msc") {
+        "eventvwr" => Some("events"),
+        "devmgmt" => Some("devices"),
+        "diskmgmt" => Some("disks"),
+        "regedit" => Some("registry"),
+        _ => None,
+    };
+    if let (Some(tool), Ok(exe)) = (tool, std::env::current_exe()) {
+        return std::process::Command::new(exe).args(["--tool", tool]).spawn().is_ok();
+    }
     let (Some(id), Ok(f)) = (rust_app(target), FindWindowW(w!("shellbits_flyout"), None)) else { return false };
     // a page of Settings ("ms-settings:display"): leave its name for the Settings window to open at
     if let Some(page) = crate::settings::page_for_uri(&target.trim().to_lowercase()) {

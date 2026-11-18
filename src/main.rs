@@ -37,6 +37,7 @@ mod settings;
 mod taskbar;
 mod toast;
 mod tray;
+mod tools;
 mod vdesk;
 mod wallpaper;
 mod winx;
@@ -260,6 +261,13 @@ fn main() -> windows::core::Result<()> {
         if args.get(1).map(String::as_str) == Some("--snapshot-notepad") {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             return notepad::snapshot(args.get(2).map(String::as_str).unwrap_or("notepad.bmp"), args.get(3).map(String::as_str).unwrap_or(""));
+        }
+        if args.get(1).map(String::as_str) == Some("--tool") {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            return tools::run_tool(args.get(2).map(String::as_str).unwrap_or("registry"));
+        }
+        if args.get(1).map(String::as_str) == Some("--snapshot-tool") {
+            return tools::snapshot(args.get(2).map(String::as_str).unwrap_or("tool.bmp"), args.get(3).map(String::as_str).unwrap_or("registry"));
         }
         if args.get(1).map(String::as_str) == Some("--ask") {
             // test entry: show the dark dialog, write the button index (or "none") to %TEMP%/shellbits-ask.txt
