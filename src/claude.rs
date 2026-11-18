@@ -2785,7 +2785,13 @@ unsafe fn text_layout_links(g: &Gfx, md: &str, width: f32) -> Option<(IDWriteTex
         match style {
             Style::Bold => _ = l.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, r),
             Style::Italic => _ = l.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, r),
-            Style::Link => _ = l.SetUnderline(true, r),
+            Style::Link => {
+                // the app's link blue (sampled 2026-11-18), underlined
+                let _ = l.SetUnderline(true, r);
+                if let Ok(blue) = g.rt.CreateSolidColorBrush(&rgb(0x5AA6F2), None) {
+                    let _ = l.SetDrawingEffect(&blue, r);
+                }
+            }
             Style::Strike => _ = l.SetStrikethrough(true, r),
             Style::Code => {
                 let _ = l.SetFontFamilyName(w!("Cascadia Mono"), r);
