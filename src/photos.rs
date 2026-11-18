@@ -118,6 +118,8 @@ struct State {
     zoom: Option<f32>, // None = fit
     pan: (f32, f32),
     rot: u8,
+    crop: Option<(f32, f32, f32, f32)>, // crop mode (C): the area dragged out, in window coordinates
+    cropping: bool,
     bright: i32, // -100..=100: [ and ] darken / brighten; Ctrl+S saves it
     drag: Option<(i32, i32, (f32, f32))>,
     hover: Option<Act>,
@@ -147,7 +149,7 @@ unsafe fn save_rotation(hwnd: HWND) {
     if crate::dialog::ask(Some(hwnd), "Save changes?", &format!("{name} will be saved with your edits, replacing the file."), &["Save", "Cancel"], 0) != Some(0) {
         return;
     }
-    if edit_file(&path, rot, bright).is_ok() {
+    if edit_file(&path, rot, bright, None).is_ok() {
         ST.with(|s| { let mut s = s.borrow_mut(); load(&mut s); });
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
@@ -156,7 +158,37 @@ unsafe fn save_rotation(hwnd: HWND) {
 /// Rewrite `path` turned `rot` quarter turns clockwise, in the same container format (via a temp file).
 #[cfg(test)]
 unsafe fn rotate_file(path: &str, rot: u8) -> windows::core::Result<()> {
-    edit_file(path, rot, 0)
+    edit_file(path, rot, 0, None)
+}
+
+/// A dragged area in the window, as (x, y, w, h) pixels of the full-size picture. `s` is the drawn scale,
+/// (cx, cy) the picture's centre on screen, (dw, dh) the decoded size and `full` the file's size.
+pub fn crop_px(r: (f32, f32, f32, f32), s: f32, cx: f32, cy: f32, dw: f32, dh: f32, full: (u32, u32)) -> Option<(i32, i32, i32, i32)> {
+    let k = full.0 as f32 / dw;
+    let to = |x: f32, y: f32| ((((x - cx) / s + dw / 2.0) * k).clamp(0.0, full.0 as f32), (((y - cy) / s + dh / 2.0) * k).clamp(0.0, full.1 as f32));
+    let (a, b) = (to(r.0.min(r.2), r.1.min(r.3)), to(r.0.max(r.2), r.1.max(r.3)));
+    let (w, h) = ((b.0 - a.0) as i32, (b.1 - a.1) as i32);
+    (w >= 2 && h >= 2).then_some((a.0 as i32, a.1 as i32, w, h))
+}
+
+/// Enter in crop mode: ask, then save the file cut to the dragged area (with any rotation / brightness).
+unsafe fn apply_crop(hwnd: HWND, vw: f32, vh: f32) {
+    let job = ST.with(|s| {
+        let s = s.borrow();
+        let p = s.pic.as_ref()?;
+        let path = std::path::Path::new(&s.folder).join(s.list.get(s.i)?).to_string_lossy().into_owned();
+        let sc = scale(&s, vw, vh);
+        let r = crop_px(s.crop?, sc, vw / 2.0 + s.pan.0, vh / 2.0 + s.pan.1, p.w, p.h, p.full)?;
+        Some((path, r, s.rot, s.bright))
+    });
+    let Some((path, r, rot, bright)) = job else { return };
+    if crate::dialog::ask(Some(hwnd), "Crop picture?", &format!("Keep a {} \u{d7} {} area, replacing the file.", r.2, r.3), &["Crop", "Cancel"], 0) != Some(0) {
+        return;
+    }
+    if edit_file(&path, rot, bright, Some(r)).is_ok() {
+        ST.with(|s| { let mut s = s.borrow_mut(); load(&mut s); });
+    }
+    let _ = InvalidateRect(Some(hwnd), None, false);
 }
 
 /// Brighten (+) or darken (-) premultiplied BGRA pixels by `b` percent, towards white or black.
@@ -172,7 +204,8 @@ pub fn brighten(px: &mut [u8], b: i32) {
 }
 
 /// Rewrite `path` turned `rot` quarter turns clockwise and brightened `bright` percent, in its own format.
-unsafe fn edit_file(path: &str, rot: u8, bright: i32) -> windows::core::Result<()> {
+// ponytail: crop is in the file's stored pixels; a JPEG with a camera-turn tag would crop the wrong area (rare; rotate first)
+unsafe fn edit_file(path: &str, rot: u8, bright: i32, crop: Option<(i32, i32, i32, i32)>) -> windows::core::Result<()> {
     let tmp = format!("{path}.rotating");
     // everything that holds the file is released before it is replaced
     {
@@ -180,6 +213,14 @@ unsafe fn edit_file(path: &str, rot: u8, bright: i32) -> windows::core::Result<(
     let dec = wic.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnLoad)?;
     let format = dec.GetContainerFormat()?;
     let frame = dec.GetFrame(0)?;
+    let frame: IWICBitmapSource = match crop {
+        Some((x, y, w, h)) => {
+            let clip = wic.CreateBitmapClipper()?;
+            clip.Initialize(&frame, &WICRect { X: x, Y: y, Width: w, Height: h })?;
+            clip.into()
+        }
+        None => frame.into(),
+    };
     let src: IWICBitmapSource = if bright != 0 {
         let conv = wic.CreateFormatConverter()?;
         conv.Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
@@ -298,6 +339,8 @@ unsafe fn load(st: &mut State) {
     st.pan = (0.0, 0.0);
     st.rot = 0;
     st.bright = 0;
+    st.cropping = false;
+    st.crop = None;
     let Some(name) = st.list.get(st.i) else { return };
     let path = std::path::Path::new(&st.folder).join(name);
     let p = path.to_string_lossy().to_string();
@@ -389,6 +432,20 @@ unsafe fn draw(st: &mut State, w: f32, h: f32) -> windows::core::Result<()> {
             rt.FillRectangle(&rect(-p.w / 2.0, -p.h / 2.0, p.w / 2.0, p.h / 2.0), &veil);
         }
         rt.SetTransform(&windows_numerics::Matrix3x2::identity());
+        if st.cropping {
+            let shade = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.55 }, None)?;
+            match st.crop {
+                Some((x0, y0, x1, y1)) => {
+                    let (l, t2, r, b2) = (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
+                    for z in [rect(0.0, 0.0, pw, t2), rect(0.0, b2, pw, vh), rect(0.0, t2, l, b2), rect(r, t2, pw, b2)] {
+                        rt.FillRectangle(&z, &shade);
+                    }
+                    rt.DrawRectangle(&rect(l, t2, r, b2), &white, 2.0, None);
+                }
+                None => rt.FillRectangle(&rect(0.0, 0.0, pw, vh), &shade),
+            }
+            txt("Drag to choose the area to keep. Enter crops, Esc cancels.", &font(14.0, DWRITE_TEXT_ALIGNMENT_CENTER)?, rect(0.0, 8.0, pw, 36.0), &white);
+        }
     } else if st.error {
         let msg = "This file can't be shown. It may be damaged, or in a format Windows has no decoder for.";
         txt(msg, &font(15.0, DWRITE_TEXT_ALIGNMENT_CENTER)?, rect(0.0, 0.0, pw, vh), &soft);
@@ -714,7 +771,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_LBUTTONDOWN => {
             let (x, y) = pt();
-            if hit(x, y).is_none() && y < vh {
+            if ST.with(|s| s.borrow().cropping) && y < vh {
+                ST.with(|s| s.borrow_mut().crop = Some((x, y, x, y)));
+                SetCapture(hwnd);
+            } else if hit(x, y).is_none() && y < vh {
                 ST.with(|s| { let mut st = s.borrow_mut(); st.drag = Some((x as i32, y as i32, st.pan)); });
                 SetCapture(hwnd);
             }
@@ -750,6 +810,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let (x, y) = pt();
             let changed = ST.with(|s| {
                 let mut st = s.borrow_mut();
+                if st.cropping && GetCapture() == hwnd {
+                    if let Some(c) = &mut st.crop { (c.2, c.3) = (x.clamp(0.0, vw), y.clamp(0.0, vh)); }
+                    return true;
+                }
                 if let Some((dx, dy, p)) = st.drag {
                     st.pan = (p.0 + x - dx as f32, p.1 + y - dy as f32);
                     if st.zoom.is_none() { st.pan = (0.0, 0.0); } // a fitted picture does not move
@@ -788,6 +852,20 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 VK_OEM_4 | VK_OEM_6 => {
                     ST.with(|s| { let mut s = s.borrow_mut(); s.bright = (s.bright + if k == VK_OEM_6 { 10 } else { -10 }).clamp(-100, 100); });
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    return LRESULT(0);
+                }
+                VK_C if !ctrl => {
+                    ST.with(|s| { let mut s = s.borrow_mut(); if s.pic.is_some() && s.rot == 0 { s.cropping = !s.cropping; s.crop = None; } });
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    return LRESULT(0);
+                }
+                VK_RETURN if ST.with(|s| s.borrow().cropping) => {
+                    apply_crop(hwnd, vw, vh);
+                    return LRESULT(0);
+                }
+                VK_ESCAPE if ST.with(|s| s.borrow().cropping) => {
+                    ST.with(|s| { let mut s = s.borrow_mut(); s.cropping = false; s.crop = None; });
                     let _ = InvalidateRect(Some(hwnd), None, false);
                     return LRESULT(0);
                 }
@@ -978,5 +1056,16 @@ mod bright_tests {
         assert_eq!(px, vec![177, 177, 177, 255]);
         super::brighten(&mut px, -100);
         assert_eq!(px, vec![0, 0, 0, 255]);
+    }
+}
+
+#[cfg(test)]
+mod crop_tests {
+    #[test]
+    fn screen_area_to_file_pixels() {
+        // a 1000x500 picture decoded at 500x250, drawn at scale 1 centred on (400, 300)
+        let r = super::crop_px((150.0, 175.0, 400.0, 300.0), 1.0, 400.0, 300.0, 500.0, 250.0, (1000, 500));
+        assert_eq!(r, Some((0, 0, 500, 250)));
+        assert_eq!(super::crop_px((10.0, 10.0, 10.5, 10.5), 1.0, 0.0, 0.0, 10.0, 10.0, (10, 10)), None);
     }
 }
