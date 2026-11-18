@@ -325,6 +325,11 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             match VIRTUAL_KEY(wp.0 as u16) {
                 VK_DELETE if n > 0 => {
                     let id = st.items[st.sel].0.clone();
+                    // gone from the list at once, so a second Delete acts on the next item, not this one again
+                    st.items.retain(|i| i.0 != id);
+                    st.all.retain(|i| i.0 != id);
+                    st.sel = st.sel.min(st.items.len().saturating_sub(1));
+                    let _ = InvalidateRect(Some(hwnd), None, true);
                     drop(st);
                     remove(Some(id), hwnd.0 as isize);
                 }
