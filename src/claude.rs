@@ -2975,19 +2975,20 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             }
             hits.push((r, Act::SideToggle));
         }
-        lucide(rt, name, r, 16.0, if k == 3 { &dim } else { &soft });
+        lucide(rt, name, r, 18.0, if k == 3 { &dim } else { &white }); // the app's are white and 18 px
     }
     if side() > 0.0 {
         rt.FillRoundedRectangle(&rrect(rect(196.0, 5.0, 256.0, 31.0), 6.0), &b(0x2A2A2A)?);
-        rt.FillRoundedRectangle(&rrect(rect(227.0, 7.0, 254.0, 29.0), 5.0), &b(C_SEL)?);
-        lucide(rt, "message-circle", rect(198.0, 5.0, 226.0, 31.0), 18.0, &soft);
-        lucide(rt, "code", rect(227.0, 5.0, 254.0, 31.0), 18.0, &white);
+        rt.FillRoundedRectangle(&rrect(rect(225.0, 6.0, 256.0, 30.0), 6.0), &b(0x383838)?);
+        rt.DrawRoundedRectangle(&rrect(rect(225.5, 6.5, 255.5, 29.5), 6.0), &b(0x4A4A4A)?, 1.0, None);
+        lucide(rt, "message-circle", rect(198.0, 5.0, 226.0, 31.0), 18.0, &white);
+        lucide(rt, "code-xml", rect(227.0, 5.0, 254.0, 31.0), 18.0, &white);
     }
     // hidden sidebar: everything below its buttons is clipped away (and its click zones dropped below)
     let hits_before_side = hits.len();
     rt.PushAxisAlignedClip(&rect(0.0, TOP, side(), ch), D2D1_ANTIALIAS_MODE_ALIASED);
     let mut y = TOP + 7.0;
-    for (icon_name, label, act) in [("plus", "New", Act::New), ("search", "Search", Act::Search), ("folder", "Projects", Act::Web(3)), ("copy", "Artifacts", Act::Web(0)), ("clock", "Scheduled", Act::Web(1)), ("briefcase", "Plugins", Act::Web(2))] {
+    for (icon_name, label, act) in [("plus", "New", Act::New), ("search", "Search", Act::Search), ("tray", "Projects", Act::Web(3)), ("copy", "Artifacts", Act::Web(0)), ("clock", "Scheduled", Act::Web(1)), ("plug", "Plugins", Act::Web(2))] {
         let r = rect(8.0, y, side() - 8.0, y + 32.0);
         if hov(act) {
             rt.FillRoundedRectangle(&rrect(r, 6.0), &b(C_HOVER)?);
@@ -2997,7 +2998,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         if label == "Projects" {
             // the app's "Beta" badge: a small rounded grey pill after the label
             let bx = 44.0 + 54.0;
-            rt.FillRoundedRectangle(&rrect(rect(bx, y + 8.0, bx + 34.0, y + 24.0), 4.0), &b(0x2E2E2E)?);
+            rt.FillRoundedRectangle(&rrect(rect(bx, y + 7.0, bx + 36.0, y + 25.0), 9.0), &b(0x2E2E2E)?); // a full pill, as the app
             txt("Beta", &g.small, rect(bx + 6.0, y + 8.0, bx + 34.0, y + 24.0), &dim);
         }
         hits.push((r, act));
