@@ -1971,6 +1971,8 @@ enum Act {
     Web(u8),  // claude.ai pages the CLI doesn't cover
     Tool(u8), // top-right tools: terminal, diff, browser, folder, more
     Gear, // the settings button in the account row
+    TitleMenu,      // the chevron after the session title
+    RowMenu(usize), // the "..." on a hovered session row
     SideToggle, // the panel button at the top left: hide / show the session sidebar
     Min,
     Max,
@@ -2750,6 +2752,18 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                 rt.FillEllipse(&D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: side() - 22.0, Y: y + 16.0 }, radiusX: 3.0, radiusY: 3.0 }, &b(c)?);
             }
             hits.push((r, Act::Session(i)));
+            if sel || hov(Act::Session(i)) || hov(Act::RowMenu(i)) {
+                // the app's row "..." button (it covers the time / dot while shown)
+                let d = rect(side() - 38.0, y + 4.0, side() - 14.0, y + 28.0);
+                rt.FillRoundedRectangle(&rrect(rect(d.left - 6.0, y + 1.0, side() - 9.0, y + 31.0), 5.0), &b(if sel { C_SEL } else { C_HOVER })?);
+                if hov(Act::RowMenu(i)) {
+                    rt.FillRoundedRectangle(&rrect(d, 4.0), &b(0x3A3A3A)?);
+                }
+                lucide(rt, "ellipsis", d, 15.0, &white);
+                hits.push((d, Act::RowMenu(i)));
+            } else if unread().contains(&sessions[i].id) && dot.is_none() {
+                rt.FillEllipse(&D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: side() - 22.0, Y: y + 16.0 }, radiusX: 3.0, radiusY: 3.0 }, &b(0x257DE0)?);
+            }
             y += 34.0;
         }
         y += if folded { 6.0 } else { 10.0 }; // folded headings sit 36 apart, as in the app
@@ -2785,7 +2799,14 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     let title = ui.selected.and_then(|i| sessions.get(i).map(|s| s.title.clone())).unwrap_or_else(|| "New session".into());
     let tw = measure_side(g, &title);
     txt(&title, &g.side, rect(side().max(128.0) + 25.0, -1.0, cw - 420.0, TOP - 1.0), &white);
+    let chev = rect(side().max(128.0) + 28.0 + tw, 5.0, side().max(128.0) + 50.0 + tw, TOP - 5.0);
+    if hov(Act::TitleMenu) {
+        rt.FillRoundedRectangle(&rrect(chev, 5.0), &b(0x2D2D2D)?);
+    }
     lucide(rt, "chevron-down", rect(side().max(128.0) + 30.0 + tw, 0.0, side().max(128.0) + 46.0 + tw, TOP), 18.0, &white);
+    if ui.selected.is_some() {
+        hits.push((chev, Act::TitleMenu));
+    }
     let wb = [(Act::Min, 0xE921u32), (Act::Max, if maximized { 0xE923 } else { 0xE922 }), (Act::Close, 0xE8BB)];
     for (k, (act, cp)) in wb.iter().enumerate() {
         let r = rect(cw - 46.0 * (3 - k) as f32, 0.0, cw - 46.0 * (2 - k) as f32, TOP - 1.0);
@@ -4162,30 +4183,202 @@ unsafe fn export_markdown(hwnd: HWND) {
     let _ = std::fs::write(path, text);
 }
 
+/// Keep computer awake (the "..." menu), for as long as this window runs.
+static AWAKE: AtomicBool = AtomicBool::new(false);
+static UNREAD: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
+fn unread_file() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("shellbits").join("claude-unread.txt")
+}
+/// Sessions marked unread from the session menu (this window's own list): a blue dot until opened.
+fn unread() -> Vec<String> {
+    UNREAD.lock().unwrap().get_or_insert_with(|| std::fs::read_to_string(unread_file()).unwrap_or_default().lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()).clone()
+}
+fn set_unread(id: &str, on: bool) {
+    let mut v = unread();
+    let had = v.iter().any(|x| x == id);
+    if had == on {
+        return;
+    }
+    if on { v.push(id.to_string()) } else { v.retain(|x| x != id) }
+    let _ = std::fs::write(unread_file(), v.join("\n"));
+    *UNREAD.lock().unwrap() = Some(v);
+}
+
+/// A new random session id, in the CLI's uuid form.
+fn new_session_id() -> String {
+    let mut b = [0u8; 16];
+    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let mix = n ^ ((std::process::id() as u128) << 64) ^ (&b as *const _ as u128).rotate_left(17);
+    for (k, x) in b.iter_mut().enumerate() {
+        *x = (mix.wrapping_mul(0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C835).rotate_left(k as u32 * 8) >> 120) as u8 ^ (k as u8).wrapping_mul(97);
+    }
+    b[6] = (b[6] & 0x0F) | 0x40;
+    b[8] = (b[8] & 0x3F) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+}
+
+/// Fork: a copy of the session's history under a new id (every line's sessionId rewritten), beside it.
+pub fn fork_text(text: &str, old: &str, new: &str) -> String {
+    text.replace(&format!("\"sessionId\":\"{old}\""), &format!("\"sessionId\":\"{new}\""))
+}
+
+/// The app's session menu (row "...", right-click, and the title's chevron; captured 2026-11-18):
+/// Open in >, Pin / Unpin, Mark as unread, Rename, Fork, Archive, Delete (+ Transcript > export in the title's).
+unsafe fn session_menu(hwnd: HWND, i: usize, title: bool, x: i32, y: i32) {
+    use crate::menu::Item;
+    let Some(s) = SESSIONS.lock().unwrap().get(i).cloned() else { return };
+    let pinned = pins().contains(&s.id);
+    let is_unread = unread().contains(&s.id);
+    let mut items = vec![
+        Item { sub: vec![Item::new(11, 0xEC50, "File Explorer"), Item::new(12, 0xE756, "Terminal")], ..Item::new(1, 0, "Open in") },
+        Item::sep(),
+    ];
+    if !title {
+        items.push(Item::new(2, 0, if pinned { "Unpin\tP" } else { "Pin\tP" }));
+        items.push(Item::new(3, 0, if is_unread { "Mark as read\tU" } else { "Mark as unread\tU" }));
+    }
+    items.push(Item::new(4, 0, if title { "Rename" } else { "Rename\tR" }));
+    items.push(Item::new(5, 0, if title { "Fork" } else { "Fork\tF" }));
+    if title {
+        items.push(Item::sep());
+        items.push(Item { sub: vec![Item::new(13, 0xE792, "Export to Markdown..."), Item::new(14, 0xE8C8, "Copy session ID")], ..Item::new(6, 0, "Transcript") });
+    } else {
+        items.push(Item::new(14, 0, "Copy session ID"));
+    }
+    items.push(Item::sep());
+    let arch = archived().contains(&s.id);
+    items.push(Item::new(7, 0, &format!("{}{}", if arch { "Unarchive" } else { "Archive" }, if title { "" } else { "\tA" })));
+    items.push(Item::new(8, 0, if title { "Delete" } else { "Delete\tD" }));
+    let Some(id) = crate::menu::pick(hwnd, items, x, y) else { return };
+    match id {
+        11 => {
+            crate::files::request(&s.cwd);
+            if let Ok(a) = FindWindowW(w!("shellbits_apps"), None) {
+                let _ = PostMessageW(Some(a), WM_HOTKEY, WPARAM(crate::FILES_ID as usize), LPARAM(0));
+            }
+        }
+        12 => {
+            windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), w!("cmd.exe"), PCWSTR::null(), &windows::core::HSTRING::from(s.cwd.as_str()), SW_SHOWNORMAL);
+        }
+        2 => toggle_pin(&s.id),
+        3 => set_unread(&s.id, !is_unread),
+        4 => {
+            if let Some(name) = crate::dialog::ask_text(Some(hwnd), "Rename session", "", &s.title, "Rename") {
+                let name = name.trim().to_string();
+                if !name.is_empty() && session_file(&s.id).is_some_and(|p| rename_in(&p, &s.id, &name).is_ok()) {
+                    if let Some(x) = SESSIONS.lock().unwrap().get_mut(i) {
+                        x.title = name;
+                    }
+                }
+            }
+        }
+        5 => {
+            if let Some(p) = session_file(&s.id) {
+                let new = new_session_id();
+                if let Ok(text) = std::fs::read_to_string(&p) {
+                    let to = p.with_file_name(format!("{new}.jsonl"));
+                    if std::fs::write(&to, fork_text(&text, &s.id, &new)).is_ok() {
+                        let _ = rename_in(&to, &new, &format!("{} (fork)", s.title));
+                        std::thread::spawn(|| { *SESSIONS.lock().unwrap() = scan_sessions(); notify(); });
+                    }
+                }
+            }
+        }
+        13 => export_markdown(hwnd),
+        14 => crate::settings::copy_text(&s.id),
+        7 => {
+            archive(&s.id);
+            UI.with(|u| u.borrow_mut().items_key = None);
+        }
+        8 => {
+            // to the Recycle Bin after asking, so it can be brought back
+            if crate::dialog::ask(Some(hwnd), "Delete session?", &format!("\u{201c}{}\u{201d} goes to the Recycle Bin. The Claude app will no longer list it.", s.title), &["Delete", "Cancel"], 1) == Some(0) {
+                if let Some(p) = session_file(&s.id) {
+                    use windows::Win32::UI::Shell::*;
+                    let mut from: Vec<u16> = p.display().to_string().encode_utf16().collect();
+                    from.extend([0, 0]);
+                    let mut op = SHFILEOPSTRUCTW { hwnd, wFunc: FO_DELETE, pFrom: PCWSTR(from.as_ptr()), fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT).0 as u16, ..Default::default() };
+                    if SHFileOperationW(&mut op) == 0 {
+                        std::thread::spawn(|| { *SESSIONS.lock().unwrap() = scan_sessions(); notify(); });
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    let _ = InvalidateRect(Some(hwnd), None, false);
+}
+
+/// The signed-in account's email, as the app shows at the top of its account menu (~/.claude.json).
+fn account_email() -> String {
+    let f = std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join(".claude.json");
+    std::fs::read_to_string(f).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()).and_then(|v| v["oauthAccount"]["emailAddress"].as_str().map(str::to_string)).unwrap_or_default()
+}
+
 unsafe fn gear_menu(hwnd: HWND) {
+    use crate::menu::Item;
     let creds = std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join(".claude").join(".credentials.json");
     let signed_in = plan_signed_in(&std::fs::read_to_string(&creds).unwrap_or_default());
-    let items: [(&str, &str); 11] = [
-        (if SHOW_ARCHIVED.load(Relaxed) { "Hide archived sessions" } else { "Show archived sessions" }, "arch"),
-        ("New window\tCtrl+Shift+N", "new"),
-        (if crate::term::uses_powershell() { "Terminal pane: use Command Prompt" } else { "Terminal pane: use PowerShell" }, "shell"),
-        ("Export conversation to Markdown...", "export"),
-        ("Settings", "settings"),
-        (if signed_in { "Signed in to your Claude plan" } else { "Sign in with your Claude plan..." }, "login"),
-        ("Open Claude Code settings file", "file"),
-        ("Keyboard shortcuts", "keys"),
-        ("Get help", "help"),
-        ("Learn more", "learn"),
-        ("About this window", "about"),
-    ];
-    let Some(pick) = menu(hwnd, &items, "") else { return };
+    // the app's account menu (captured 2026-11-18): email, Settings, Usage, Language, Get help, Send feedback,
+    // Learn more >, plan, View changelog, Get API keys, Log out; this window's own extras sit under Learn more
+    let email = account_email();
+    let mut items = Vec::new();
+    if !email.is_empty() {
+        items.push(Item { enabled: false, ..Item::new(99, 0, &email) });
+    }
+    items.extend([
+        Item::new(1, 0xE713, "Settings\tCtrl+,"),
+        Item::new(2, 0xE9D2, "Usage"),
+        Item::new(3, 0xE774, "Language"),
+        Item::new(4, 0xE897, "Get help"),
+        Item::new(5, 0xED15, "Send feedback"),
+        Item { sub: vec![
+            Item::new(20, 0xE736, "Documentation"),
+            Item::new(21, 0xE765, "Keyboard shortcuts"),
+            Item::new(22, 0xE946, "About this window"),
+            Item::sep(),
+            Item::new(23, 0xE7C4, if SHOW_ARCHIVED.load(Relaxed) { "Hide archived sessions" } else { "Show archived sessions" }),
+            Item::new(24, 0xE78B, "New window\tCtrl+Shift+N"),
+            Item::new(25, 0xE756, if crate::term::uses_powershell() { "Terminal pane: use Command Prompt" } else { "Terminal pane: use PowerShell" }),
+            Item::new(26, 0xE8A5, "Open Claude Code settings file"),
+        ], ..Item::new(6, 0xE946, "Learn more") },
+        Item::sep(),
+        Item::new(7, 0xE72C, if signed_in { "Manage plan" } else { "Sign in with your Claude plan..." }),
+        Item::new(8, 0xE81C, "View changelog"),
+        Item::sep(),
+        Item::new(9, 0xE8D7, "Get API keys\t\u{2197}"),
+        Item::sep(),
+        Item::new(10, 0xF3B1, "Log out"),
+    ]);
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let Some(id) = crate::menu::pick_up(hwnd, items, pt.x - 12, pt.y - 10) else { return };
+    let pick = match id {
+        1 => "settings", 2 => "usage", 3 => "language", 4 => "help", 5 => "feedback", 7 => "login", 8 => "changelog", 9 => "keys_api", 10 => "logout",
+        20 => "learn", 21 => "keys", 22 => "about", 23 => "arch", 24 => "new", 25 => "shell", 26 => "file", _ => return,
+    };
     let open = |what: &str, args: &str| {
         windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &windows::core::HSTRING::from(what), &windows::core::HSTRING::from(args), PCWSTR::null(), SW_SHOWNORMAL);
     };
     let say = |title: &str, text: &str| {
         crate::dialog::ask(Some(hwnd), &title, &text, &["OK"], 0);
     };
-    match pick.as_str() {
+    match pick {
+        "usage" => open("https://claude.ai/settings/usage", ""),
+        "language" => open("ms-settings:regionlanguage", ""),
+        "feedback" => open("https://github.com/anthropics/claude-code/issues", ""),
+        "changelog" => open("https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md", ""),
+        "keys_api" => open("https://console.anthropic.com/settings/keys", ""),
+        "login" if signed_in => open("https://claude.ai/settings/billing", ""),
+        "logout" => {
+            // signing the claude tool out is the user's choice: ask first, then run its own command
+            if crate::dialog::ask(Some(hwnd), "Log out?", "This signs the claude tool on this PC out of your Claude account. The Claude app keeps its own sign-in.", &["Log out", "Cancel"], 1) == Some(0) {
+                use std::os::windows::process::CommandExt;
+                let _ = std::process::Command::new(claude_exe()).args(["auth", "logout"]).creation_flags(0x0800_0000).spawn();
+            }
+        }
         "new" => new_window(),
         "arch" => {
             SHOW_ARCHIVED.fetch_xor(true, Relaxed);
@@ -4196,7 +4389,6 @@ unsafe fn gear_menu(hwnd: HWND) {
             crate::term::set_powershell(!crate::term::uses_powershell());
             *CONSOLE.lock().unwrap() = None; // the next keystroke in the pane starts the chosen shell
         }
-        "export" => export_markdown(hwnd),
         "settings" => {
             // a docked Settings pane, like the app's settings page
             UI.with(|u| u.borrow_mut().pane = Some(Pane::Settings));
@@ -4303,6 +4495,7 @@ unsafe fn click(hwnd: HWND, act: Act) {
         }
         Act::Session(i) => {
             let Some(info) = SESSIONS.lock().unwrap().get(i).cloned() else { return };
+            set_unread(&info.id, false);
             // each session keeps its own unsent text
             let e = HWND(EDIT.load(Relaxed) as *mut c_void);
             if let Some(old) = settings().session {
@@ -4509,6 +4702,23 @@ unsafe fn click(hwnd: HWND, act: Act) {
             }
         }
         Act::Gear => gear_menu(hwnd),
+        Act::TitleMenu => {
+            if let Some(i) = UI.with(|u| u.borrow().selected) {
+                let s = eff_dpi(hwnd) / 96.0;
+                let tw = UI.with(|u| u.borrow().selected).and_then(|i| SESSIONS.lock().unwrap().get(i).map(|s| s.title.clone())).unwrap_or_default();
+                let _ = tw;
+                let mut pt = POINT { x: 0, y: (TOP * s) as i32 };
+                let mut cur = POINT::default();
+                let _ = GetCursorPos(&mut cur);
+                let _ = ClientToScreen(hwnd, &mut pt);
+                session_menu(hwnd, i, true, cur.x - (12.0 * s) as i32, pt.y + 2);
+            }
+        }
+        Act::RowMenu(i) => {
+            let mut cur = POINT::default();
+            let _ = GetCursorPos(&mut cur);
+            session_menu(hwnd, i, false, cur.x - 8, cur.y + 14);
+        }
         Act::SideToggle => {
             SIDE_HIDDEN.fetch_xor(true, Relaxed);
             UI.with(|u| u.borrow_mut().items_key = None); // the conversation is laid out for the new width
@@ -4568,12 +4778,34 @@ unsafe fn click(hwnd: HWND, act: Act) {
                     u.pane_dir = folder.clone();
                 }),
                 _ => {
-                    if let Some(v) = menu(hwnd, &[("Reload sessions", "reload"), ("Open session file folder", "files")], "") {
-                        if v == "reload" {
-                            std::thread::spawn(|| { *SESSIONS.lock().unwrap() = scan_sessions(); notify(); });
-                        } else {
-                            run("explorer.exe", &format!("\"{}\"", projects_dir().display()));
+                    use crate::menu::Item;
+                    let awake = AWAKE.load(Relaxed);
+                    let plan = settings().mode == "plan";
+                    let tasks = if BUSY.load(Relaxed) { "Background tasks\t1" } else { "Background tasks" };
+                    let items = vec![
+                        Item::new(1, 0xE8F2, tasks),
+                        Item::new(2, 0xE9D5, "Plan").checked(plan),
+                        Item::sep(),
+                        Item::new(3, 0xE7E8, "Keep computer awake\tOnly for this session").checked(awake),
+                        Item::sep(),
+                        Item::new(4, 0xE72C, "Reload sessions"),
+                        Item::new(5, 0xE8B7, "Open session file folder"),
+                    ];
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    let sc = eff_dpi(hwnd) / 96.0;
+                    match crate::menu::pick(hwnd, items, pt.x - (200.0 * sc) as i32, pt.y + (16.0 * sc) as i32) {
+                        Some(1) => UI.with(|u| u.borrow_mut().pane = Some(Pane::Terminal)),
+                        Some(2) => set_settings(|s| s.mode = if plan { "default".into() } else { "plan".into() }),
+                        Some(3) => {
+                            // Windows stays awake (the screen may still turn off) while this window runs
+                            AWAKE.store(!awake, Relaxed);
+                            let flags = if awake { windows::Win32::System::Power::ES_CONTINUOUS } else { windows::Win32::System::Power::ES_CONTINUOUS | windows::Win32::System::Power::ES_SYSTEM_REQUIRED };
+                            let _ = windows::Win32::System::Power::SetThreadExecutionState(flags);
                         }
+                        Some(4) => _ = std::thread::spawn(|| { *SESSIONS.lock().unwrap() = scan_sessions(); notify(); }),
+                        Some(5) => run("explorer.exe", &format!("\"{}\"", projects_dir().display())),
+                        _ => {}
                     }
                 }
             }
@@ -4816,40 +5048,10 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_RBUTTONUP => {
             // right-click on a session: pin it to the top, or open its folder
             let (x, y) = dips(lp);
-            if let Some(Act::Session(i)) = hit(x, y) {
-                let Some(s) = SESSIONS.lock().unwrap().get(i).cloned() else { return LRESULT(0) };
-                let pinned = pins().contains(&s.id);
-                // "Rename" takes the new name from what is typed in the message box (as Search does)
-                let typed = edit_text(HWND(EDIT.load(Relaxed) as *mut c_void)).trim().to_string();
-                let rename = format!("Rename to \u{201c}{}\u{201d}", typed.chars().take(40).collect::<String>());
-                let mut items = vec![(if pinned { "Unpin" } else { "Pin" }, "pin"), ("Open folder", "folder"), ("Copy session ID", "id"), (if archived().contains(&s.id) { "Unarchive" } else { "Archive" }, "archive")];
-                if !typed.is_empty() && !typed.contains('\n') {
-                    items.push((rename.as_str(), "rename"));
-                }
-                match menu(hwnd, &items, "").as_deref() {
-                    Some("rename") => {
-                        if session_file(&s.id).is_some_and(|p| rename_in(&p, &s.id, &typed).is_ok()) {
-                            let _ = SetWindowTextW(HWND(EDIT.load(Relaxed) as *mut c_void), w!(""));
-                            if let Some(x) = SESSIONS.lock().unwrap().get_mut(i) {
-                                x.title = typed.clone();
-                            }
-                        }
-                    }
-                    Some("pin") => toggle_pin(&s.id),
-                    Some("id") => crate::settings::copy_text(&s.id),
-                    Some("archive") => {
-                        archive(&s.id);
-                        UI.with(|u| u.borrow_mut().items_key = None);
-                    }
-                    Some("folder") => {
-                        // in the Rust File Explorer (same apps process), not Explorer
-                        crate::files::request(&s.cwd);
-                        if let Ok(a) = FindWindowW(w!("shellbits_apps"), None) {
-                            let _ = PostMessageW(Some(a), WM_HOTKEY, WPARAM(crate::FILES_ID as usize), LPARAM(0));
-                        }
-                    }
-                    _ => {}
-                }
+            if let Some(Act::Session(i) | Act::RowMenu(i)) = hit(x, y) {
+                let mut cur = POINT::default();
+                let _ = GetCursorPos(&mut cur);
+                session_menu(hwnd, i, false, cur.x, cur.y);
                 let _ = InvalidateRect(Some(hwnd), None, false);
             } else if let Some(text) = UI.with(|u| u.borrow().msgs.iter().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).map(|(_, t)| t.clone())) {
                 // right-click on a message: copy it, put it back in the box to change and send, or ask again
@@ -5054,6 +5256,15 @@ pub unsafe fn snapshot(path: &str) -> windows::core::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fork_rewrites_only_the_session_id() {
+        let log = "{\"sessionId\":\"a\",\"text\":\"sessionId a\"}";
+        assert_eq!(fork_text(log, "a", "b"), "{\"sessionId\":\"b\",\"text\":\"sessionId a\"}");
+        let id = new_session_id();
+        assert_eq!(id.len(), 36);
+        assert_eq!(&id[14..15], "4");
+    }
+
     #[test]
     fn find_matches_items_case_insensitively() {
         let t: Vec<String> = ["Hello there", "nothing", "say HELLO"].iter().map(|s| s.to_string()).collect();
