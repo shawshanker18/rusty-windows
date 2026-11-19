@@ -1383,6 +1383,23 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         if y + ROW > st.scroll + (h - HEAD) { st.scroll = y + ROW - (h - HEAD); }
                     }
                 });
+            } else if GetKeyState(VK_CONTROL.0 as i32) < 0 && k == VK_TAB {
+                // Ctrl+Tab / Ctrl+Shift+Tab: next / previous page, as in Windows' Task Manager
+                let back = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                ST.with(|s| { let mut st = s.borrow_mut(); let n = 8u8; let p = if back { (st.page + n - 1) % n } else { (st.page + 1) % n }; click(&mut st, Act::Page(p)); });
+            } else if k == VK_F5 {
+                ST.with(|s| refresh(&mut s.borrow_mut()));
+            } else if k == VK_RETURN || (k == VK_RIGHT) || (k == VK_LEFT) {
+                // Enter: switch to the app; Right / Left: open / fold the group
+                let sel = ST.with(|s| s.borrow().sel.clone());
+                if let Some((key, None)) = sel {
+                    if k == VK_RETURN {
+                        let pids: Vec<u32> = ST.with(|s| s.borrow().groups.iter().find(|g| g.key == key).map(|g| g.procs.iter().map(|p| p.pid).collect()).unwrap_or_default());
+                        if let Some(w) = pids.iter().find_map(|&p| top_window(p)) { if IsIconic(w).as_bool() { let _ = ShowWindow(w, SW_RESTORE); } crate::flyout::force_foreground(w); }
+                    } else {
+                        ST.with(|s| { let mut st = s.borrow_mut(); if k == VK_RIGHT { st.open.insert(key); } else { st.open.remove(&key); } });
+                    }
+                }
             } else if GetKeyState(VK_CONTROL.0 as i32) < 0 && k == VK_F {
                 let s = ST.with(|s| s.borrow().search);
                 let _ = SetFocus(Some(s));
