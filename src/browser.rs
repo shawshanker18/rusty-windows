@@ -27,6 +27,13 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::flyout::{rect, utf16};
 use crate::quick::rgb;
 
+static CLOSED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Chrome's Ctrl+digit: 1-8 is that tab if it exists, 9 is always the last tab.
+pub fn tab_for_digit(d: usize, n: usize) -> Option<usize> {
+    match d { 9 if n > 0 => Some(n - 1), 1..=8 if d <= n => Some(d - 1), _ => None }
+}
+
 pub static WIN: AtomicIsize = AtomicIsize::new(0);
 static EDIT: AtomicIsize = AtomicIsize::new(0);
 static EDIT_PROC: AtomicIsize = AtomicIsize::new(0);
@@ -235,7 +242,7 @@ unsafe fn shortcut(hwnd: HWND, vk: u32) -> bool {
         let _ = PostMessageW(Some(hwnd), WM_APP + 3, WPARAM(code(h)), LPARAM(0));
     };
     match (ctrl, alt, vk) {
-        (true, false, 0x54) => post(Hit::NewTab),
+        (true, false, 0x54) if !shift => post(Hit::NewTab),
         (true, false, 0x57) => post(Hit::CloseTab(usize::MAX)),
         (true, false, 0x09) => {
             let _ = PostMessageW(Some(hwnd), WM_APP + 4, WPARAM(if shift { 1 } else { 0 }), LPARAM(0));
@@ -247,6 +254,8 @@ unsafe fn shortcut(hwnd: HWND, vk: u32) -> bool {
         (true, false, 0x44) => { let _ = PostMessageW(Some(hwnd), WM_APP + 6, WPARAM(0), LPARAM(0)); }
         (true, false, 0x48) => { let _ = PostMessageW(Some(hwnd), WM_APP + 6, WPARAM(1), LPARAM(0)); }
         (true, false, 0x4F) if shift => { let _ = PostMessageW(Some(hwnd), WM_APP + 6, WPARAM(2), LPARAM(0)); }
+        (true, false, 0x31..=0x39) => { let _ = PostMessageW(Some(hwnd), WM_APP + 7, WPARAM((vk - 0x30) as usize), LPARAM(0)); }
+        (true, false, 0x54) if shift => { let _ = PostMessageW(Some(hwnd), WM_APP + 8, WPARAM(0), LPARAM(0)); }
         (false, true, 0x25) => post(Hit::Back),
         (false, true, 0x27) => post(Hit::Fwd),
         _ => return false,
@@ -382,6 +391,8 @@ unsafe fn act(hwnd: HWND, h: Hit) {
                     return None;
                 }
                 let t = st.tabs.remove(i);
+                let url = unsafe { pwstr(|p| t.wv.Source(p)) };
+                if !url.is_empty() { CLOSED.lock().unwrap().push(url); }
                 if st.cur >= st.tabs.len() && st.cur > 0 {
                     st.cur -= 1;
                 } else if i < st.cur {
@@ -659,6 +670,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             refresh(hwnd);
             LRESULT(0)
         }
+        m if m == WM_APP + 7 => {
+            // Ctrl+1..8 picks that tab, Ctrl+9 the last one
+            ST.with(|st| { let mut st = st.borrow_mut(); let n = st.tabs.len(); if let Some(i) = tab_for_digit(wp.0, n) { st.cur = i; } });
+            layout(hwnd);
+            refresh(hwnd);
+            LRESULT(0)
+        }
+        m if m == WM_APP + 8 => {
+            // Ctrl+Shift+T: the most recently closed tab
+            let url = CLOSED.lock().unwrap().pop();
+            if let Some(u) = url { new_tab(hwnd, &u); }
+            LRESULT(0)
+        }
         m if m == WM_APP + 6 => {
             lists(hwnd, wp.0);
             LRESULT(0)
@@ -768,6 +792,13 @@ mod tests {
 
 #[cfg(test)]
 mod list_tests {
+    #[test]
+    fn ctrl_digits() {
+        assert_eq!(super::tab_for_digit(1, 3), Some(0));
+        assert_eq!(super::tab_for_digit(4, 3), None);
+        assert_eq!(super::tab_for_digit(9, 3), Some(2));
+        assert_eq!(super::tab_for_digit(9, 0), None);
+    }
     #[test]
     fn newest_first_once() {
         let mut v = vec![("A".to_string(), "https://a".to_string()), ("B".to_string(), "https://b".to_string())];
