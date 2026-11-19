@@ -880,7 +880,8 @@ fn bt_manage(_id: &str, name: &str) {
     std::thread::spawn(move || {
         let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
         if !crate::qsx::bt_audio(&key, !on) {
-            crate::quick::open("ms-settings:bluetooth");
+            // not an audio device: Windows' own Bluetooth page can connect it (ours would only loop back here)
+            let _ = windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), w!("ms-settings:bluetooth"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
         }
     });
 }
@@ -5665,6 +5666,10 @@ pub unsafe fn show(inst: HINSTANCE) {
         let _ = DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const c_void, 4);
         let _ = DwmExtendFrameIntoClientArea(h, &MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 1, cyBottomHeight: 0 });
         let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+    }
+    if !first && !IsWindowVisible(h).as_bool() {
+        // closing only hid it: reopening starts at Home, as a new Windows Settings window does
+        if let Some(i) = page_index("Home") { UI.with(|u| { let mut u = u.borrow_mut(); u.page = i; u.query.clear(); }); }
     }
     if first {
         // the size and place it had when it was last closed
