@@ -45,6 +45,21 @@ unsafe fn favicon_pixels(s: &windows::Win32::System::Com::IStream) -> Option<Vec
     Some(px)
 }
 
+/// Which tabs a tab-menu choice closes (ascending): 4 this one, 5 all others, 6 those to its right.
+pub fn tab_menu_closes(id: u32, i: usize, n: usize) -> Vec<usize> {
+    match id { 4 => vec![i], 5 => (0..n).filter(|&k| k != i).collect(), 6 => (i + 1..n).collect(), _ => vec![] }
+}
+
+/// Move the newest tab (just opened at the end) to position `to`, keeping it current.
+unsafe fn move_last_to(hwnd: HWND, to: usize) {
+    ST.with(|st| {
+        let mut st = st.borrow_mut();
+        if let Some(t) = st.tabs.pop() { let to = to.min(st.tabs.len()); st.tabs.insert(to, t); st.cur = to; }
+    });
+    layout(hwnd);
+    refresh(hwnd);
+}
+
 static CLOSED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Chrome's Ctrl+digit: 1-8 is that tab if it exists, 9 is always the last tab.
@@ -757,6 +772,32 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             LRESULT(0)
         }
+        WM_RBUTTONUP => {
+            // Chrome's tab menu
+            let (x, y) = at(lp);
+            if let Some(Hit::Tab(i)) = hit_at(x, y) {
+                let mut pt = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
+                let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pt);
+                use crate::menu::Item;
+                let n = ST.with(|st| st.borrow().tabs.len());
+                let items = vec![
+                    Item::new(1, 0xE710, "New tab to the right"), Item::sep(),
+                    Item::new(2, 0xE72C, "Reload"), Item::new(3, 0xE8C8, "Duplicate"), Item::sep(),
+                    Item::new(4, 0xE711, "Close"), Item::new(5, 0, "Close other tabs"), Item::new(6, 0, "Close tabs to the right"),
+                ];
+                if let Some(id) = crate::menu::pick(hwnd, items, pt.x, pt.y) {
+                    let url = ST.with(|st| st.borrow().tabs.get(i).map(|t| pwstr(|p| t.wv.Source(p)))).unwrap_or_default();
+                    for c in tab_menu_closes(id, i, n).into_iter().rev() { act(hwnd, Hit::CloseTab(c)); }
+                    match id {
+                        1 => { new_tab(hwnd, ""); move_last_to(hwnd, i + 1); }
+                        2 => { if let Some(w) = ST.with(|st| st.borrow().tabs.get(i).map(|t| t.wv.clone())) { let _ = w.Reload(); } }
+                        3 => { new_tab(hwnd, &url); move_last_to(hwnd, i + 1); }
+                        _ => {}
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONDBLCLK => {
             let (x, y) = at(lp);
             if y < TABS_H && hit_at(x, y).is_none() {
@@ -828,6 +869,13 @@ mod tests {
 
 #[cfg(test)]
 mod list_tests {
+    #[test]
+    fn tab_menu() {
+        assert_eq!(super::tab_menu_closes(5, 1, 4), vec![0, 2, 3]);
+        assert_eq!(super::tab_menu_closes(6, 1, 4), vec![2, 3]);
+        assert_eq!(super::tab_menu_closes(4, 2, 4), vec![2]);
+        assert!(super::tab_menu_closes(2, 0, 3).is_empty());
+    }
     #[test]
     fn ctrl_digits() {
         assert_eq!(super::tab_for_digit(1, 3), Some(0));
