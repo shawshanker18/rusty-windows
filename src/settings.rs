@@ -881,7 +881,7 @@ fn bt_manage(_id: &str, name: &str) {
         let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
         if !crate::qsx::bt_audio(&key, !on) {
             // not an audio device: Windows' own Bluetooth page can connect it (ours would only loop back here)
-            let _ = windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), w!("ms-settings:bluetooth"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+            let _ = unsafe { windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), w!("ms-settings:bluetooth"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
         }
     });
 }
