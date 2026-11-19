@@ -228,9 +228,9 @@ pub fn icon_source(class: &str) -> Option<&'static str> {
         "shellbits_settings" => r"shell:AppsFolder\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel",
         "shellbits_files" => r"C:\Windows\explorer.exe",
         "shellbits_photos" => r"shell:AppsFolder\Microsoft.Windows.Photos_8wekyb3d8bbwe!App",
-        "shellbits_paint" => r"shell:AppsFolder\Microsoft.Paint_8wekyb3d8bbwe!App",
+        "shellbits_paint" => r"shell:AppsFolder\Microsoft.Paint_8wekyb3d8bbwe!App|shell:AppsFolder\Microsoft.MSPaint_8wekyb3d8bbwe!Microsoft.MSPaint|C:\Windows\System32\mspaint.exe",
         "shellbits_media" => r"shell:AppsFolder\Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic",
-        "shellbits_clock" => r"shell:AppsFolder\Microsoft.WindowsAlarms_8wekyb3d8bbwe!App",
+        "shellbits_clock" => r"shell:AppsFolder\Microsoft.WindowsAlarms_8wekyb3d8bbwe!App|C:\Windows\System32\timedate.cpl",
         "shellbits_terminal" => r"shell:AppsFolder\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
         "shellbits_taskmgr" => r"C:\Windows\System32\Taskmgr.exe",
         "shellbits_claude" => r"shell:AppsFolder\Claude_pzs8sxrjxfjjc!Claude",
@@ -270,7 +270,7 @@ pub unsafe fn set_app_icons() {
                     let big = GetSystemMetrics(SM_CXICON).max(32) as u32;
                     let small = GetSystemMetrics(SM_CXSMICON).max(16) as u32;
                     for (which, side) in [(ICON_BIG, big), (ICON_SMALL, small)] {
-                        if let Some(i) = crate::launcher::icon_pixels(&wic, src, side).ok().and_then(|p| hicon_from(&p, side)) {
+                        if let Some(i) = src.split('|').find_map(|one| crate::launcher::icon_pixels(&wic, one, side).ok()).and_then(|p| hicon_from(&p, side)) {
                             SendMessageW(h, WM_SETICON, Some(WPARAM(which as usize)), Some(LPARAM(i.0 as isize)));
                         }
                     }
@@ -521,6 +521,19 @@ fn main() -> windows::core::Result<()> {
             Some("--zones-selftest") => {
                 let _ = CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
                 let _ = std::fs::write(args.get(2).map(String::as_str).unwrap_or("zones-selftest.txt"), launcher::zone_report());
+                return Ok(());
+            }
+            Some("--icon-selftest") => {
+                // does every Rust app's stand-in icon load (no windows opened)
+                let _ = CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+                let wic: windows::Win32::Graphics::Imaging::IWICImagingFactory = windows::Win32::System::Com::CoCreateInstance(&windows::Win32::Graphics::Imaging::CLSID_WICImagingFactory, None, windows::Win32::System::Com::CLSCTX_INPROC_SERVER)?;
+                let out: Vec<String> = APP_CLASSES.iter().map(|c| {
+                    let c = c.to_string().unwrap_or_default();
+                    let ok = icon_source(&c).is_some_and(|src| src.split('|').any(|one| launcher::icon_pixels(&wic, one, 32).is_ok()));
+                    format!("{c}: {}", if ok { "ok" } else { "MISSING" })
+                }).collect();
+                let _ = std::fs::write(args.get(2).map(String::as_str).unwrap_or("icon-selftest.txt"), out.join("
+"));
                 return Ok(());
             }
             Some("--bt-selftest") => {
