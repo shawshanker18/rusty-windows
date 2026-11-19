@@ -60,6 +60,11 @@ unsafe fn move_last_to(hwnd: HWND, to: usize) {
     refresh(hwnd);
 }
 
+/// Pages worth restoring: real web addresses, not blank or internal pages.
+pub fn session_urls(urls: &[String]) -> Vec<String> {
+    urls.iter().filter(|u| u.starts_with("http://") || u.starts_with("https://") || u.starts_with("file:")).cloned().collect()
+}
+
 static CLOSED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Chrome's Ctrl+digit: 1-8 is that tab if it exists, 9 is always the last tab.
@@ -812,6 +817,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_DESTROY => {
+            // Chrome's "continue where you left off": the open pages come back next time
+            let urls: Vec<String> = ST.with(|st| st.borrow().tabs.iter().map(|t| pwstr(|p| t.wv.Source(p))).collect());
+            let f = list_file("session.txt");
+            if let Some(d) = f.parent() { let _ = std::fs::create_dir_all(d); }
+            let _ = std::fs::write(f, session_urls(&urls).join("\n"));
             let tabs: Vec<ICoreWebView2Controller> = ST.with(|st| { let mut st = st.borrow_mut(); st.rt = None; st.dw = None; st.hits.clear(); st.tabs.drain(..).map(|t| t.ctl).collect() });
             for c in tabs {
                 let _ = c.Close();
@@ -837,7 +847,8 @@ pub unsafe fn show(inst: HINSTANCE) {
         let _ = DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const c_void, 4);
         let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
         crate::flyout::show_painted(h, SW_SHOW);
-        let first: Vec<String> = take_requests();
+        let mut first: Vec<String> = std::fs::read_to_string(list_file("session.txt")).unwrap_or_default().lines().map(String::from).collect();
+        first.extend(take_requests());
         if first.is_empty() {
             new_tab(h, "");
             let _ = SetFocus(Some(HWND(EDIT.load(Relaxed) as *mut c_void)));
@@ -869,6 +880,11 @@ mod tests {
 
 #[cfg(test)]
 mod list_tests {
+    #[test]
+    fn session_keeps_web_pages() {
+        let v: Vec<String> = ["https://a.com", "about:blank", "", "edge://settings", "http://b"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(super::session_urls(&v), vec!["https://a.com", "http://b"]);
+    }
     #[test]
     fn tab_menu() {
         assert_eq!(super::tab_menu_closes(5, 1, 4), vec![0, 2, 3]);
