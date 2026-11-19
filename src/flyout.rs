@@ -587,7 +587,8 @@ pub(crate) unsafe fn force_foreground(h: windows::Win32::Foundation::HWND) {
     if GetForegroundWindow() == h {
         return;
     }
-    if !is_ours(h) {
+    // other apps, and our own app windows (Task Manager, Settings...): panels are tool windows and need none of this
+    if !is_ours(h) || (GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0) == 0 {
         // the call Windows' own Alt+Tab uses: allowed past the foreground lock
         SwitchToThisWindow(h, true);
         for _ in 0..4 {
