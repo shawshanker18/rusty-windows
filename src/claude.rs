@@ -2381,6 +2381,7 @@ enum Act {
     Attach,
     Mic,
     Compact,
+    CreatePr,      // the Changes header's "Create PR" button
     Remote,
     CopyMsg(usize),
     CopyCode(usize),
@@ -2439,6 +2440,7 @@ fn tip_for(a: Act) -> Option<&'static str> {
         Act::CopyMsg(_) => "Copy",
         Act::CopyCode(_) => "Copy code",
         Act::Compact => "Compact this session now",
+        Act::CreatePr => "Ask Claude to open a pull request with these changes",
         Act::Remote => "Remote Control",
         Act::Model => "Model",
         Act::Effort => "Effort",
@@ -3855,6 +3857,15 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             if py + 70.0 < ch {
                 rt.FillRectangle(&rect(x + 16.0, py, cw - 16.0, py + 1.0), &b(C_LINE)?);
                 txt("Changes", &g.small, rect(x + 17.0, py + 12.0, cw - 16.0, py + 34.0), &white);
+                if in_git {
+                    // the app's "Create PR" button, right of the heading
+                    let label = "Create PR";
+                    let lw = measure(g, label) + 16.0;
+                    let br = rect(cw - 16.0 - lw, py + 11.0, cw - 16.0, py + 35.0);
+                    rt.FillRoundedRectangle(&rrect(br, 6.0), &b(if hov(Act::CreatePr) { 0x3A3A3A } else { 0x262626 })?);
+                    txt(label, &g.small, rect(br.left + 8.0, br.top, br.right, br.bottom), &soft);
+                    hits.push((br, Act::CreatePr));
+                }
                 py += 42.0;
                 let r = rect(x + 8.0, py, cw - 8.0, py + 28.0);
                 if hov(Act::ChangesRow) {
@@ -5598,6 +5609,7 @@ unsafe fn click_inner(hwnd: HWND, act: Act) {
             SendInput(&[k(VK_LWIN, false), k(VK_H, false), k(VK_H, true), k(VK_LWIN, true)], size_of::<INPUT>() as i32);
         }
         Act::Compact => send("/compact".into()),
+        Act::CreatePr => send("Create a pull request for the changes in this session: commit them on a new branch, push it, and open the PR with a clear title and description.".into()),
         Act::Remote => {
             // takes effect on the helper's next start: stop it now when idle (the session resumes by id)
             REMOTE.fetch_xor(true, Relaxed);
