@@ -421,6 +421,48 @@ fn endpoints(capture: bool) -> Vec<Item> {
 /// own Sound settings make: a one-shot reconnect/disconnect on the device's Bluetooth audio driver, found
 /// through each of its sound endpoints. `key` is the device's id from bt_devices (it holds the Bluetooth
 /// address, which the driver's id carries too). Returns whether any driver took it.
+/// The 48-bit address in a device id ("...DEV_A1B2C3D4E5F6...").
+pub fn bt_addr(key: &str) -> Option<u64> {
+    let up = key.to_uppercase();
+    let i = up.find("DEV_")?;
+    u64::from_str_radix(up.get(i + 4..i + 16)?, 16).ok()
+}
+
+/// One click to connect any paired device, as Quick Settings does: audio through the audio driver,
+/// anything else by asking it for its services uncached, which makes Windows open the link (the HID /
+/// GATT driver then keeps it). Disconnecting a non-audio device has no public call: false then.
+pub fn bt_toggle(key: &str, connect: bool) -> bool {
+    if bt_audio(key, connect) {
+        return true;
+    }
+    if !connect {
+        return false;
+    }
+    let Some(addr) = bt_addr(key) else { return false };
+    use windows::Devices::Bluetooth::*;
+    if key.to_uppercase().starts_with("BTHLE") {
+        (|| -> windows::core::Result<bool> {
+            let d = BluetoothLEDevice::FromBluetoothAddressAsync(addr)?.get()?;
+            let _ = d.GetGattServicesWithCacheModeAsync(BluetoothCacheMode::Uncached)?.get();
+            for _ in 0..30 {
+                if d.ConnectionStatus()? == BluetoothConnectionStatus::Connected { return Ok(true); }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            Ok(false)
+        })().unwrap_or(false)
+    } else {
+        (|| -> windows::core::Result<bool> {
+            let d = BluetoothDevice::FromBluetoothAddressAsync(addr)?.get()?;
+            let _ = d.GetRfcommServicesWithCacheModeAsync(BluetoothCacheMode::Uncached)?.get();
+            for _ in 0..30 {
+                if d.ConnectionStatus()? == BluetoothConnectionStatus::Connected { return Ok(true); }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            Ok(false)
+        })().unwrap_or(false)
+    }
+}
+
 pub fn bt_audio(key: &str, connect: bool) -> bool {
     let up = key.to_uppercase();
     let Some(addr) = up.find("DEV_").and_then(|i| up.get(i + 4..i + 16)).map(str::to_string) else { return false };
@@ -475,6 +517,11 @@ mod tests {
     use super::*;
     /// Live: SHELLBITS_BT_DEVICE="<paired audio device>" cargo test bt_reconnect -- --ignored
     /// (a reconnect of a device that is already connected changes nothing)
+    #[test]
+    fn bt_address() {
+        assert_eq!(super::bt_addr(r"BTHLE\DEV_A1B2C3D4E5F6&1"), Some(0xA1B2C3D4E5F6));
+        assert_eq!(super::bt_addr("nothing"), None);
+    }
     #[test]
     #[ignore]
     fn bt_reconnect() {

@@ -65,6 +65,8 @@ features = [
   "Win32_System_Rpc",
   "Devices_Radios",
   "Devices_Bluetooth",
+  "Devices_Bluetooth_GenericAttributeProfile",
+  "Devices_Bluetooth_Rfcomm",
   "Devices_Enumeration",
   "Foundation_Collections",
   "Win32_System_Shutdown",

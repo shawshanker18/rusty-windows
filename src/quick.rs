@@ -1262,8 +1262,9 @@ unsafe fn page_click(hwnd: HWND, hit: Option<Hit>) {
                     let (key, on) = (it.key.clone(), it.on);
                     std::thread::spawn(move || {
                         let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
-                        if !crate::qsx::bt_audio(&key, !on) {
-                            crate::quick::open("ms-settings:bluetooth");
+                        if !crate::qsx::bt_toggle(&key, !on) {
+                            // nothing answered: Windows' own Bluetooth page (ours would loop back here)
+                            let _ = unsafe { windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), w!("ms-settings:bluetooth"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
                         }
                     });
                     load_page(Page::Bt, 4000);

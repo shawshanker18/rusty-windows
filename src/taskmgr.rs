@@ -1107,10 +1107,34 @@ unsafe fn click(st: &mut State, a: Act) -> bool {
     }
 }
 
+/// The process's main window: visible, unowned, titled.
+unsafe fn top_window(pid: u32) -> Option<HWND> {
+    struct F { pid: u32, out: Option<HWND> }
+    unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> windows::core::BOOL {
+        let f = &mut *(lp.0 as *mut F);
+        let mut p = 0;
+        GetWindowThreadProcessId(h, Some(&mut p));
+        if p == f.pid && IsWindowVisible(h).as_bool() && GetWindow(h, GW_OWNER).map_or(true, |o| o.is_invalid()) && GetWindowTextLengthW(h) > 0 {
+            f.out = Some(h);
+            return false.into();
+        }
+        true.into()
+    }
+    let mut f = F { pid, out: None };
+    let _ = EnumWindows(Some(each), LPARAM(&mut f as *mut F as isize));
+    f.out
+}
+
 /// Right-click a row: End task / Open file location / Properties. Called with no state borrowed.
 unsafe fn row_menu(hwnd: HWND, x: i32, y: i32) {
     let Some((what, pids, path)) = ST.with(|s| pending(&s.borrow())) else { return };
     let m = CreatePopupMenu().unwrap_or_default();
+    let (page, grouped) = ST.with(|s| { let st = s.borrow(); (st.page, st.sel.as_ref().is_some_and(|(_, p)| p.is_none())) });
+    let win = pids.iter().find_map(|&p| top_window(p));
+    if grouped && page == 0 {
+        let _ = AppendMenuW(m, MF_STRING, 6, w!("Expand"));
+        let _ = AppendMenuW(m, MF_STRING | if win.is_some() { MF_ENABLED } else { MF_GRAYED }, 5, w!("Switch to"));
+    }
     let _ = AppendMenuW(m, MF_STRING, 1, w!("End task"));
     let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
     let has = if path.is_empty() { MF_GRAYED } else { MF_ENABLED };
@@ -1118,11 +1142,29 @@ unsafe fn row_menu(hwnd: HWND, x: i32, y: i32) {
     let _ = AppendMenuW(m, MF_STRING | has, 3, w!("Properties"));
     let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(m, MF_STRING, 4, w!("Efficiency mode"));
+    let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
+    if page == 0 { let _ = AppendMenuW(m, MF_STRING, 7, w!("Go to details")); }
+    let _ = AppendMenuW(m, MF_STRING, 8, w!("Search online"));
     let mut pt = POINT { x, y };
     let _ = ClientToScreen(hwnd, &mut pt);
     let pick = crate::menu::track(m, hwnd, pt.x, pt.y, None) as i32;
     let _ = DestroyMenu(m);
     match pick {
+        5 => { if let Some(w) = win { if IsIconic(w).as_bool() { let _ = ShowWindow(w, SW_RESTORE); } crate::flyout::force_foreground(w); } }
+        6 => {
+            ST.with(|s| { let mut st = s.borrow_mut(); if let Some((k, _)) = st.sel.clone() { if !st.open.remove(&k) { st.open.insert(k); } } });
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        7 => {
+            let first = pids.first().copied();
+            ST.with(|s| { let mut st = s.borrow_mut(); click(&mut st, Act::Page(3)); if let Some(p) = first { if let Some(e) = st.procs.iter().find(|x| x.pid == p) { st.sel = Some((e.exe.clone(), Some(p))); } } });
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        8 => {
+            let name = std::path::Path::new(&path).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| what.split(" (").next().unwrap_or("").to_string());
+            let url = format!("https://www.bing.com/search?q={}", crate::launcher::url_encode(&name));
+            let _ = windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &windows::core::HSTRING::from(url), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+        }
         1 => {
             confirm_and_end(hwnd, what, pids);
             ST.with(|s| { let mut st = s.borrow_mut(); st.sel = None; refresh(&mut st); });
@@ -1380,7 +1422,8 @@ pub unsafe fn show(inst: HINSTANCE) {
             st.sort = sort;
             refresh(&mut st);
         });
-        ST.with(|s| { click(&mut s.borrow_mut(), Act::Page(page)); });
+        let _ = page; // Windows starts at its default start page, Processes
+        ST.with(|s| { click(&mut s.borrow_mut(), Act::Page(0)); });
         crate::perf::start(perf_ping); // disk / GPU / temperature figures for the Performance page
         let prefs = std::fs::read_to_string(prefs_file()).unwrap_or_default();
         let opt = |k: &str| prefs.lines().find_map(|l| l.strip_prefix(k)).and_then(|v| v.trim().parse::<u8>().ok());
