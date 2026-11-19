@@ -27,6 +27,24 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::flyout::{rect, utf16};
 use crate::quick::rgb;
 
+/// Site icons by WebView pointer: FAV x FAV premultiplied BGRA.
+static FAVICONS: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, Vec<u8>>>> = std::sync::LazyLock::new(Default::default);
+const FAV: u32 = 32;
+
+unsafe fn favicon_pixels(s: &windows::Win32::System::Com::IStream) -> Option<Vec<u8>> {
+    use windows::Win32::Graphics::Imaging::*;
+    let wic: IWICImagingFactory = windows::Win32::System::Com::CoCreateInstance(&CLSID_WICImagingFactory, None, windows::Win32::System::Com::CLSCTX_INPROC_SERVER).ok()?;
+    let dec = wic.CreateDecoderFromStream(s, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+    let frame = dec.GetFrame(0).ok()?;
+    let sc = wic.CreateBitmapScaler().ok()?;
+    sc.Initialize(&frame, FAV, FAV, WICBitmapInterpolationModeFant).ok()?;
+    let cv = wic.CreateFormatConverter().ok()?;
+    cv.Initialize(&sc, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+    let mut px = vec![0u8; (FAV * FAV * 4) as usize];
+    cv.CopyPixels(std::ptr::null(), FAV * 4, &mut px).ok()?;
+    Some(px)
+}
+
 static CLOSED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Chrome's Ctrl+digit: 1-8 is that tab if it exists, 9 is always the last tab.
@@ -191,6 +209,20 @@ unsafe fn new_tab(hwnd: HWND, url: &str) {
     let _ = wv.add_NavigationStarting(&NavigationStartingEventHandler::create(Box::new(move |_, _| { p3(); Ok(()) })), &mut token);
     let p4 = poke;
     let _ = wv.add_NavigationCompleted(&NavigationCompletedEventHandler::create(Box::new(move |_, _| { p4(); Ok(()) })), &mut token);
+    // the site's icon for the tab, as Chrome shows it
+    if let Ok(wv15) = windows::core::Interface::cast::<ICoreWebView2_15>(&wv) {
+        let key = windows::core::Interface::as_raw(&wv) as usize;
+        let w2 = wv15.clone();
+        let _ = wv15.add_FaviconChanged(&FaviconChangedEventHandler::create(Box::new(move |_, _| {
+            let _ = w2.GetFavicon(COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, &GetFaviconCompletedHandler::create(Box::new(move |_, stream| {
+                let px = stream.and_then(|s| unsafe { favicon_pixels(&s) });
+                match px { Some(p) => { FAVICONS.lock().unwrap().insert(key, p); } None => { FAVICONS.lock().unwrap().remove(&key); } }
+                let _ = unsafe { PostMessageW(Some(hwnd), WM_WV, WPARAM(0), LPARAM(0)) };
+                Ok(())
+            })));
+            Ok(())
+        })), &mut token);
+    }
     // links that want a new window open as a new tab here, like Chrome
     let _ = wv.add_NewWindowRequested(
         &NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
@@ -459,7 +491,11 @@ unsafe fn draw(st: &mut State, w: f32, hwnd: HWND) -> windows::core::Result<()> 
             rt.FillRectangle(&rect(r.right - 0.5, r.top + 10.0, r.right + 0.5, r.bottom - 10.0), &b(0x4A4A4A)?);
         }
         // a spinner glyph while loading, else a globe
-        text(if t.loading { "\u{F16A}" } else { "\u{E774}" }, &small_icons, rect(r.left + 10.0, r.top, r.left + 26.0, r.bottom), C_DIM)?;
+        let fav = if t.loading { None } else { FAVICONS.lock().unwrap().get(&(windows::core::Interface::as_raw(&t.wv) as usize)).cloned() };
+        match fav.and_then(|p| crate::flyout::icon_bitmap(&rt, &p)) {
+            Some(b) => crate::flyout::draw_icon(&rt, &b, r.left + 10.0, (r.top + r.bottom) / 2.0 - 8.0, 16.0),
+            None => text(if t.loading { "\u{F16A}" } else { "\u{E774}" }, &small_icons, rect(r.left + 10.0, r.top, r.left + 26.0, r.bottom), C_DIM)?,
+        }
         let close = rect(r.right - 26.0, r.top + 8.0, r.right - 8.0, r.bottom - 8.0);
         text(&t.title, &font, rect(r.left + 32.0, r.top, close.left - 4.0, r.bottom), if cur { C_TEXT } else { C_DIM })?;
         if hov(Hit::CloseTab(k)) {
