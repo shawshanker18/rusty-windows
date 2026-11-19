@@ -219,6 +219,69 @@ unsafe fn open_app(id: i32) {
     }
 }
 
+/// The real Windows app each Rust app stands in for: its icon goes on our window, so the taskbar,
+/// Alt+Tab and the title bar show the same picture as Windows' own app.
+pub fn icon_source(class: &str) -> Option<&'static str> {
+    Some(match class {
+        "shellbits_calc" => r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+        "shellbits_notepad" => r"shell:AppsFolder\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App",
+        "shellbits_settings" => r"shell:AppsFolder\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel",
+        "shellbits_files" => r"C:\Windows\explorer.exe",
+        "shellbits_photos" => r"shell:AppsFolder\Microsoft.Windows.Photos_8wekyb3d8bbwe!App",
+        "shellbits_paint" => r"shell:AppsFolder\Microsoft.Paint_8wekyb3d8bbwe!App",
+        "shellbits_media" => r"shell:AppsFolder\Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic",
+        "shellbits_clock" => r"shell:AppsFolder\Microsoft.WindowsAlarms_8wekyb3d8bbwe!App",
+        "shellbits_terminal" => r"shell:AppsFolder\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
+        "shellbits_taskmgr" => r"C:\Windows\System32\Taskmgr.exe",
+        "shellbits_claude" => r"shell:AppsFolder\Claude_pzs8sxrjxfjjc!Claude",
+        "shellbits_browser" => r"shell:AppsFolder\Chrome",
+        _ => return None,
+    })
+}
+
+/// An HICON from premultiplied BGRA pixels (side x side).
+unsafe fn hicon_from(px: &[u8], side: u32) -> Option<HICON> {
+    use windows::Win32::Graphics::Gdi::*;
+    // icons want straight alpha
+    let mut v = px.to_vec();
+    for c in v.chunks_mut(4) {
+        let a = c[3] as u32;
+        if a > 0 && a < 255 { for k in 0..3 { c[k] = ((c[k] as u32 * 255 + a / 2) / a).min(255) as u8; } }
+    }
+    let color = CreateBitmap(side as i32, side as i32, 1, 32, Some(v.as_ptr() as *const _));
+    let mask = CreateBitmap(side as i32, side as i32, 1, 1, None);
+    let info = ICONINFO { fIcon: true.into(), xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
+    let h = CreateIconIndirect(&info).ok();
+    let _ = DeleteObject(color.into());
+    let _ = DeleteObject(mask.into());
+    h
+}
+
+/// Give every window of this thread that has no icon yet the real app's icon (big and small).
+pub unsafe fn set_app_icons() {
+    unsafe extern "system" fn each(h: HWND, _: LPARAM) -> windows::core::BOOL {
+        let mut buf = [0u16; 64];
+        let n = GetClassNameW(h, &mut buf) as usize;
+        let class = String::from_utf16_lossy(&buf[..n]);
+        if let Some(src) = icon_source(&class) {
+            if SendMessageW(h, WM_GETICON, Some(WPARAM(ICON_BIG as usize)), None).0 == 0 {
+                let wic: Option<windows::Win32::Graphics::Imaging::IWICImagingFactory> = windows::Win32::System::Com::CoCreateInstance(&windows::Win32::Graphics::Imaging::CLSID_WICImagingFactory, None, windows::Win32::System::Com::CLSCTX_INPROC_SERVER).ok();
+                if let Some(wic) = wic {
+                    let big = GetSystemMetrics(SM_CXICON).max(32) as u32;
+                    let small = GetSystemMetrics(SM_CXSMICON).max(16) as u32;
+                    for (which, side) in [(ICON_BIG, big), (ICON_SMALL, small)] {
+                        if let Some(i) = crate::launcher::icon_pixels(&wic, src, side).ok().and_then(|p| hicon_from(&p, side)) {
+                            SendMessageW(h, WM_SETICON, Some(WPARAM(which as usize)), Some(LPARAM(i.0 as isize)));
+                        }
+                    }
+                }
+            }
+        }
+        true.into()
+    }
+    let _ = EnumThreadWindows(windows::Win32::System::Threading::GetCurrentThreadId(), Some(each), LPARAM(0));
+}
+
 const APP_CLASSES: [windows::core::PCWSTR; 12] = [w!("shellbits_paint"), w!("shellbits_media"), w!("shellbits_browser"), w!("shellbits_clock"), w!("shellbits_terminal"), w!("shellbits_taskmgr"), w!("shellbits_photos"), w!("shellbits_files"), w!("shellbits_settings"), w!("shellbits_calc"), w!("shellbits_notepad"), w!("shellbits_claude")];
 
 /// Asked of the apps process to prove it is working (not just a window left behind): it answers APPS_ALIVE.
@@ -246,6 +309,7 @@ unsafe extern "system" fn apps_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     PAINT_ID => paint::show(inst),
                     _ => {}
                 }
+                set_app_icons();
             }
             LRESULT(0)
         }
