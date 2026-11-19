@@ -1143,6 +1143,73 @@ pub fn session_changes(text: &str) -> (usize, usize) {
     (add, del)
 }
 
+/// The app's "Background tasks" section: commands the session started with run_in_background, as
+/// (description, still running), plus how many have finished. A task counts as finished once its
+/// <task-notification> with a completed / failed / killed status is in the session.
+pub fn background_tasks(text: &str) -> (Vec<(String, bool)>, usize) {
+    let mut started: Vec<(String, String)> = Vec::new(); // tool_use id, description
+    let mut bg_of: std::collections::HashMap<String, String> = Default::default(); // background id -> tool_use id
+    let mut done: std::collections::HashSet<String> = Default::default(); // background ids
+    let mut described: std::collections::HashMap<String, String> = Default::default(); // Bash tool_use id -> description
+    for line in text.lines() {
+        if line.contains("\"Bash\"") && line.contains("\"tool_use\"") {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+            for c in v["message"]["content"].as_array().into_iter().flatten().filter(|c| c["type"] == "tool_use" && c["name"] == "Bash") {
+                let i = &c["input"];
+                let d = i["description"].as_str().filter(|d| !d.is_empty()).or(i["command"].as_str()).unwrap_or("").to_string();
+                described.insert(c["id"].as_str().unwrap_or("").to_string(), d);
+            }
+        } else if line.contains("ID: ") && line.contains("background") && line.contains("tool_result") {
+            // "running in background with ID: x", or a long command "moved to the background (ID: x)"
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+            for c in v["message"]["content"].as_array().into_iter().flatten().filter(|c| c["type"] == "tool_result") {
+                let body = c["content"].as_str().map(String::from).unwrap_or_else(|| c["content"].to_string());
+                if let Some(i) = body.find("ID: ").filter(|_| body.contains("background")) {
+                    let id: String = body[i + 4..].chars().take_while(|ch| ch.is_ascii_alphanumeric()).collect();
+                    let tool = c["tool_use_id"].as_str().unwrap_or("").to_string();
+                    if let Some(d) = described.get(&tool) { started.push((tool.clone(), d.clone())); }
+                    bg_of.insert(id, tool);
+                }
+            }
+        }
+        if let Some(i) = line.find("<task-id>") {
+            let id: String = line[i + 9..].chars().take_while(|ch| ch.is_ascii_alphanumeric()).collect();
+            if ["<status>completed", "<status>failed", "<status>killed"].iter().any(|k| line.contains(k)) {
+                done.insert(id);
+            }
+        }
+    }
+    let finished: std::collections::HashSet<&String> = bg_of.iter().filter(|(b, _)| done.contains(*b)).map(|(_, t)| t).collect();
+    let running: Vec<(String, bool)> = started.iter().filter(|(t, _)| !finished.contains(t)).map(|(_, d)| (d.clone(), true)).collect();
+    let n = running.len();
+    (running, started.len() - n)
+}
+
+static BG: Mutex<Option<(String, u64, Vec<(String, bool)>, usize)>> = Mutex::new(None);
+
+fn bg_for(id: &str) -> Option<(Vec<(String, bool)>, usize)> {
+    let path = session_file(id)?;
+    let size = std::fs::metadata(&path).ok()?.len();
+    let mut c = BG.lock().unwrap();
+    if let Some((cid, csize, run, fin)) = c.as_ref() {
+        if cid == id && *csize == size { return Some((run.clone(), *fin)); }
+    }
+    // a huge session: its last 64 MB (background tasks are recent by nature)
+    let text = if size > 64 << 20 {
+        use std::io::{Read, Seek};
+        let mut f = std::fs::File::open(&path).ok()?;
+        f.seek(std::io::SeekFrom::Start(size - (64 << 20))).ok()?;
+        let mut v = Vec::new();
+        f.read_to_end(&mut v).ok()?;
+        String::from_utf8_lossy(&v).into_owned()
+    } else {
+        std::fs::read_to_string(&path).ok()?
+    };
+    let (run, fin) = background_tasks(&text);
+    *c = Some((id.to_string(), size, run.clone(), fin));
+    Some((run, fin))
+}
+
 /// Session id -> (file size when counted, added, removed): counted again only when the file grows.
 static CHANGES: Mutex<Option<(String, u64, usize, usize)>> = Mutex::new(None);
 
@@ -3805,6 +3872,28 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                 py += 32.0;
             }
         }
+        // Background tasks: what the session left running, then how many finished (the app's section)
+        if let Some((run, fin)) = set.session.as_ref().and_then(|id| bg_for(id)).filter(|b| !b.0.is_empty() || b.1 > 0) {
+            if py + 60.0 < ch {
+                rt.FillRectangle(&rect(x + 16.0, py, cw - 16.0, py + 1.0), &b(C_LINE)?);
+                txt("Background tasks", &g.small, rect(x + 17.0, py + 12.0, cw - 16.0, py + 34.0), &white);
+                py += 42.0;
+                for (d, _) in run.iter().rev().take(5) {
+                    if py + 28.0 > ch { break; }
+                    let ir = icon(rect(x + 8.0, py, cw - 8.0, py + 28.0));
+                    let (cx, cy) = ((ir.left + ir.right) / 2.0, (ir.top + ir.bottom) / 2.0);
+                    rt.DrawEllipse(&D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: cx, Y: cy }, radiusX: 5.0, radiusY: 5.0 }, &b(C_ACCENT)?, 1.5, None);
+                    txt(d, &g.small, rect(x + 47.0, py, cw - 16.0, py + 28.0), &soft);
+                    py += 28.0;
+                }
+                if fin > 0 && py + 28.0 <= ch {
+                    txt("\u{2713}", &g.small, icon(rect(x + 8.0, py, cw - 8.0, py + 28.0)), &soft);
+                    txt(&format!("{fin} finished"), &g.small, rect(x + 47.0, py, cw - 16.0, py + 28.0), &dim);
+                    py += 28.0;
+                }
+                py += 4.0;
+            }
+        }
         let tasks_top = py;
         // the app's panel has no task list (the plan card above the message box shows it)
         let todos: Vec<(String, String)> = Vec::new();
@@ -6351,6 +6440,18 @@ pub unsafe fn snapshot(path: &str) -> windows::core::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn background_tasks_listed() {
+        let t = concat!(
+            r#"{"message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"a","description":"Render clip","run_in_background":true}}]}}"#, "\n",
+            r#"{"message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"Command running in background with ID: b1x"}]}}"#, "\n",
+            r#"{"message":{"content":[{"type":"tool_use","id":"t2","name":"Bash","input":{"command":"sleep 9","run_in_background":true}}]}}"#, "\n",
+            r#"{"message":{"content":[{"type":"tool_result","tool_use_id":"t2","content":"Command running in background with ID: b2y"}]}}"#, "\n",
+            r#"{"message":{"content":"<task-notification><task-id>b1x</task-id><status>completed</status></task-notification>"}}"#, "\n");
+        let (run, fin) = super::background_tasks(t);
+        assert_eq!(run, vec![("sleep 9".to_string(), true)]);
+        assert_eq!(fin, 1);
+    }
     #[test]
     fn scheduled_tasks_read_their_skill_files() {
         // reads whatever this PC has; every entry must have a name and point at a SKILL.md
