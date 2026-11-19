@@ -157,6 +157,23 @@ unsafe fn finish(hwnd: HWND, shot: HBITMAP, r: (i32, i32, i32, i32)) {
     }
 }
 
+/// Win+PrtScn: the whole main screen straight to Pictures\Screenshots (dims briefly, as Windows does).
+pub unsafe fn whole_screen() -> Result<std::path::PathBuf> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+    let screen = GetDC(None);
+    let mem = CreateCompatibleDC(Some(screen));
+    let bmp = CreateCompatibleBitmap(screen, w, h);
+    let old = SelectObject(mem, bmp.into());
+    let _ = BitBlt(mem, 0, 0, w, h, Some(screen), 0, 0, SRCCOPY | CAPTUREBLT);
+    SelectObject(mem, old);
+    let _ = DeleteDC(mem);
+    ReleaseDC(None, screen);
+    let r = save_png(bmp);
+    let _ = DeleteObject(bmp.into());
+    r
+}
+
 unsafe fn save_png(piece: HBITMAP) -> Result<std::path::PathBuf> {
     let dir = std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join("Pictures").join("Screenshots");
     let _ = std::fs::create_dir_all(&dir);

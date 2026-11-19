@@ -2121,7 +2121,7 @@ static SWALLOW_SPACE_UP: AtomicBool = AtomicBool::new(false);
 static SWALLOW_DOT_UP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static SWALLOW_VK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 // + Win+Home, Win+Pause, Win+comma, Win+Shift+Left/Right, Win+Shift+M, Win+1..9
-const SHELL_KEYS: [(u32, bool); 31] = [(b'W' as u32, false), (b'R' as u32, true), (b'P' as u32, false), (b'K' as u32, false), (b'G' as u32, false), (b'C' as u32, false), (b'M' as u32, true), (0x31, false), (0x32, false), (0x33, false), (0x34, false), (0x35, false), (0x36, false), (0x37, false), (0x38, false), (0x39, false), (0x24, false), (0x13, false), (0xBC, false), (0x25, true), (0x27, true), (b'E' as u32, false), (b'I' as u32, false), (b'S' as u32, true), (b'D' as u32, false), (b'M' as u32, false), (b'L' as u32, false), (0x25, false), (0x26, false), (0x27, false), (0x28, false)];
+const SHELL_KEYS: [(u32, bool); 34] = [(b'U' as u32, false), (0xBB, false), (0x2C, false), (b'W' as u32, false), (b'R' as u32, true), (b'P' as u32, false), (b'K' as u32, false), (b'G' as u32, false), (b'C' as u32, false), (b'M' as u32, true), (0x31, false), (0x32, false), (0x33, false), (0x34, false), (0x35, false), (0x36, false), (0x37, false), (0x38, false), (0x39, false), (0x24, false), (0x13, false), (0xBC, false), (0x25, true), (0x27, true), (b'E' as u32, false), (b'I' as u32, false), (b'S' as u32, true), (b'D' as u32, false), (b'M' as u32, false), (b'L' as u32, false), (0x25, false), (0x26, false), (0x27, false), (0x28, false)];
 static SWALLOW_R_UP: AtomicBool = AtomicBool::new(false);
 static SWALLOW_ESC_UP: AtomicBool = AtomicBool::new(false);
 static RCLICK_START: AtomicBool = AtomicBool::new(false);
@@ -2335,6 +2335,14 @@ pub unsafe fn on_key(k: &KBDLLHOOKSTRUCT, up: bool) -> bool {
                 }
             }
             let ctrl_only = GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000 != 0 && GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000 == 0;
+            if ctrl_only && !shift && vk == b'O' as u32 {
+                // Win+Ctrl+O: the on-screen keyboard, ours
+                WIN_STATE.store(2, Relaxed);
+                SWALLOW_VK.store(vk, Relaxed);
+                inject(&[(0xE8, false), (0xE8, true)]);
+                if let Ok(exe) = std::env::current_exe() { let _ = std::process::Command::new(exe).arg("--osk").spawn(); }
+                return true;
+            }
             if ctrl_only && !shift && matches!(vk, 0x44 | 0x25 | 0x27 | 0x73) {
                 // Win+Ctrl+D new desktop, Win+Ctrl+Left/Right switch, Win+Ctrl+F4 close it (vdesk.rs)
                 WIN_STATE.store(2, Relaxed);

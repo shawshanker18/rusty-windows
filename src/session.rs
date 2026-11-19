@@ -498,6 +498,12 @@ pub fn hotkey(vk: u32, shift: bool) -> bool {
                 }
             }
             (0x13, false) => open(w!("ms-settings:about")),
+            (b'U', false) => open(w!("ms-settings:easeofaccess")),
+            (0xBB, false) => {
+                // Win+plus: Magnifier, ours in a process of its own
+                if let Ok(exe) = std::env::current_exe() { let _ = std::process::Command::new(exe).arg("--magnifier").spawn(); }
+            }
+            (0x2C, false) => { let _ = crate::snip::whole_screen(); }
             (0xBC, false) => show_desktop(true), // peek; the release brings the windows back
             (0x25 | 0x27, true) => {
                 let fg = GetForegroundWindow();
