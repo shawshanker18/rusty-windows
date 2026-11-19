@@ -5390,9 +5390,14 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     if let Some(p) = page_index(uri) { go(p); }
                 }
                 Some(Hit::Open(uri)) => open_link(uri),
-                Some(Hit::Tile(_)) => {
-                    // ponytail: pairing/connecting goes through Windows' own Bluetooth page for now
-                    windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), w!("ms-settings:bluetooth"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+                Some(Hit::Tile(k)) => {
+                    // Connect on a device tile: audio devices connect here (the call Windows' Sound settings
+                    // make); a device that cannot be connected that way opens Windows' Bluetooth page
+                    if let Some(d) = crate::qsx::bt_devices().into_iter().nth(k) {
+                        bt_manage("", &d.name);
+                        let h = hwnd.0 as isize;
+                        std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(2500)); let _ = unsafe { InvalidateRect(Some(HWND(h as *mut _)), None, false) }; });
+                    }
                 }
                 Some(Hit::Vol(..)) => {} // handled on the press
                 Some(Hit::DropOff) => UI.with(|u| u.borrow_mut().drop = None),
@@ -5662,14 +5667,15 @@ pub unsafe fn show(inst: HINSTANCE) {
         let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
     }
     if first {
-        // the size, place and page it had when it was last closed
+        // the size and place it had when it was last closed
         let saved = std::fs::read_to_string(place_file()).unwrap_or_default();
         let mut lines = saved.lines();
         if let Some((x, y, cw, ch, max)) = lines.next().and_then(crate::photos::parse_place) {
             let wpl = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, showCmd: if max { SW_SHOWMAXIMIZED.0 as u32 } else { SW_HIDE.0 as u32 }, rcNormalPosition: RECT { left: x, top: y, right: x + cw, bottom: y + ch }, ..Default::default() };
             let _ = SetWindowPlacement(h, &wpl);
         }
-        if let Some(i) = lines.next().and_then(page_index) {
+        // Windows' Settings always starts at Home: the page is not restored
+        if let Some(i) = page_index("Home") {
             UI.with(|u| u.borrow_mut().page = i);
         }
     }
