@@ -1339,6 +1339,14 @@ pub fn summary(tools: &[&str]) -> String {
 
 /// A step of one file tool reads as the app writes it: the verb, then the file's name
 /// ("Read  notes.md"). `line` is that tool's tool_line. None for other steps.
+/// "Output is being written to: <file>" in a background command's result -> that file.
+pub fn live_output(t: &str) -> Option<String> {
+    let i = t.find("Output is being written to: ")?;
+    let rest = &t[i + 28..];
+    let path = rest.lines().next()?.trim().trim_end_matches('.');
+    (!path.is_empty()).then(|| path.to_string())
+}
+
 pub fn single_step(tool: &str, line: &str) -> Option<(&'static str, String)> {
     let verb = match tool { "Read" => "Read", "Edit" | "MultiEdit" => "Edited", "Write" => "Wrote", "NotebookEdit" => "Edited", _ => return None };
     let path = line.strip_prefix(tool)?.trim();
@@ -2381,7 +2389,8 @@ enum Act {
     Attach,
     Mic,
     Compact,
-    CreatePr,      // the Changes header's "Create PR" button
+    CreatePr,
+    LiveOutput(usize), // a background command's output file, in the Rust Notepad      // the Changes header's "Create PR" button
     Remote,
     CopyMsg(usize),
     CopyCode(usize),
@@ -2440,6 +2449,7 @@ fn tip_for(a: Act) -> Option<&'static str> {
         Act::CopyMsg(_) => "Copy",
         Act::CopyCode(_) => "Copy code",
         Act::Compact => "Compact this session now",
+        Act::LiveOutput(_) => "Open what this command has written so far",
         Act::CreatePr => "Ask Claude to open a pull request with these changes",
         Act::Remote => "Remote Control",
         Act::Model => "Model",
@@ -2913,7 +2923,7 @@ enum Item {
     User(IDWriteTextLayout, String, Vec<(Option<ID2D1Bitmap>, f32, f32)>), // layout, the message as typed (for Copy), picture thumbnails (None: still decoding)
 
     Text(Vec<Part>, String),         // parts, the reply's markdown (for Copy)
-    Group { start: usize, label: String, target: Option<String>, lines: Vec<IDWriteTextLayout>, open: bool }, // target: the file of a one-file step
+    Group { start: usize, label: String, target: Option<String>, lines: Vec<IDWriteTextLayout>, open: bool, live: Option<String> }, // live: a background command's output file // target: the file of a one-file step
     Permission(usize, IDWriteTextLayout, Vec<String>, bool), // log index, text, button labels, question (one option per row)
     Info(IDWriteTextLayout),
 }
@@ -3065,7 +3075,8 @@ unsafe fn build(g: &Gfx, log: &[Entry], width: f32, ui: &Ui) -> Vec<(Item, f32)>
                 let first_line = log[start..i].iter().find(|e| e.kind == Kind::Tool).map(|e| e.text.lines().next().unwrap_or("").to_string()).unwrap_or_default();
                 let target = if names.len() == 1 { single_step(names[0], &first_line) } else { None };
                 let label = match &target { Some((v, _)) => v.to_string(), None => summary(&names) };
-                out.push((Item::Group { start, label, target: target.map(|t| t.1), lines: ls, open }, h));
+                let live = lines.iter().find_map(|(t, _)| live_output(t));
+                out.push((Item::Group { start, label, target: target.map(|t| t.1), lines: ls, open, live }, h));
             }
             Kind::Permission => {
                 let input: serde_json::Value = serde_json::from_str(&e.input).unwrap_or_default();
@@ -4120,7 +4131,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                         }
                     }
                 }
-                Item::Group { start, label, target, lines, open } => {
+                Item::Group { start, label, target, lines, open, live } => {
                     let r = rect(x0, y, x0 + width, y + 22.0);
                     let col = if hov(Act::Group(*start, *open)) { 0xD0D0D0 } else { C_DIM };
                     let chev = if *open { "\u{02C5}" } else { "\u{203A}" };
@@ -4133,7 +4144,14 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                         }
                         None => txt(&format!("{label}  {chev}"), &g.side, r, &b(col)?),
                     }
-                    hits.push((r, Act::Group(*start, *open)));
+                    if live.is_some() {
+                        // the app's "View live output" link after a background command
+                        let lx = x0 + measure_side(g, &format!("{label}  {chev}")) + measure_side(g, target.as_deref().unwrap_or("")) + 14.0;
+                        let lr = rect(lx, r.top, lx + measure_side(g, "View live output") + 4.0, r.bottom);
+                        txt("View live output", &g.side, lr, &b(if hov(Act::LiveOutput(*start)) { 0xFFFFFF } else { 0xD0D0D0 })?);
+                        hits.push((lr, Act::LiveOutput(*start)));
+                    }
+                    hits.push((rect(r.left, r.top, if live.is_some() { x0 + measure_side(g, label) + 40.0 } else { r.right }, r.bottom), Act::Group(*start, *open)));
                     let mut yy = y + 26.0;
                     for l in lines {
                         let lh = metrics(l).height;
@@ -5895,6 +5913,15 @@ unsafe fn click_inner(hwnd: HWND, act: Act) {
                 }
             }
         }
+        Act::LiveOutput(start) => {
+            let f = UI.with(|u| u.try_borrow().ok().and_then(|u| u.items.iter().find_map(|(it, _)| match it { Item::Group { start: s, live, .. } if *s == start => live.clone(), _ => None })));
+            if let Some(f) = f {
+                crate::notepad::request(&f);
+                if let Ok(fly) = FindWindowW(w!("shellbits_flyout"), None) {
+                    let _ = PostMessageW(Some(fly), WM_HOTKEY, WPARAM(crate::NOTEPAD_ID as usize), LPARAM(0));
+                }
+            }
+        }
         Act::PageBg => {}
         Act::Tool(k) => {
             let folder = settings().folder;
@@ -6452,6 +6479,11 @@ pub unsafe fn snapshot(path: &str) -> windows::core::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn live_output_path() {
+        assert_eq!(super::live_output("Command running in background with ID: b1. Output is being written to: C:\\t\\b1.output\nmore"), Some("C:\\t\\b1.output".to_string()));
+        assert_eq!(super::live_output("done"), None);
+    }
     #[test]
     fn background_tasks_listed() {
         let t = concat!(
