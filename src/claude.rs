@@ -683,7 +683,6 @@ fn term_send(keys: &str) {
     if !c.as_ref().is_some_and(|c| c.alive()) {
         let dir = TERM_DIR.lock().unwrap().clone();
         // as wide as the pane holds at 13 px Cascadia Mono (~7.9 px a character)
-        // ponytail: set once at start; ResizePseudoConsole on window resize if it matters
         let (cols, rows) = *TERM_SIZE.lock().unwrap();
         *c = crate::term::start(&dir, cols, rows, notify).ok();
     }
@@ -696,7 +695,7 @@ fn term_send(keys: &str) {
 /// question / permission waits), as the app's notification does.
 /// Also a Windows notification: a tray-icon balloon, which Windows shows as a toast (no AppUserModelID
 /// needed); the icon is removed again after 10 s. Quiet hours / do not disturb are respected.
-/// ponytail: in shell mode our own tray host does not draw balloons, so there it is the flash only.
+/// In shell mode our own tray host shows the balloon as one of our banners.
 fn attention(what: &str) {
     unsafe {
         let h = HWND(WIN.load(Relaxed) as *mut c_void);
@@ -951,8 +950,10 @@ fn load_diff(folder: String) {
         let lines = match (run(&["diff", "--stat"]), run(&["diff"])) {
             (Ok(stat), Ok(diff)) if diff.status.success() => {
                 let text = format!("{}\n{}", String::from_utf8_lossy(&stat.stdout), String::from_utf8_lossy(&diff.stdout));
-                // ponytail: the first 2,000 lines; a bigger diff wants a real viewer
-                let v: Vec<String> = text.lines().take(2000).map(|l| l.replace('\t', "    ")).collect();
+                // only visible lines are drawn, so a long diff is cheap; memory capped at 50,000 lines
+                let total = text.lines().count();
+                let mut v: Vec<String> = text.lines().take(50_000).map(|l| l.replace('\t', "    ")).collect();
+                if total > 50_000 { v.push(format!("... {} more lines not shown", total - 50_000)); }
                 if v.iter().all(|l| l.trim().is_empty()) { vec!["No changes.".to_string()] } else { v }
             }
             (_, Ok(diff)) => {
