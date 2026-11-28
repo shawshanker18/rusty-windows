@@ -408,7 +408,7 @@ unsafe fn show(owner: HWND, items: Vec<Item>, x: i32, y: i32, up: bool, parent: 
         // the Claude window's menus are the app's: 28 px rows
         let mut cls = [0u16; 32];
         let n = GetClassNameW(owner, &mut cls) as usize;
-        ROW_H.with(|r| r.set(if String::from_utf16_lossy(&cls[..n]) == "shellbits_claude" { 28.0 } else { ROW }));
+        ROW_H.with(|r| r.set(if matches!(String::from_utf16_lossy(&cls[..n]).as_str(), "shellbits_claude" | "shellbits_mistral") { 28.0 } else { ROW }));
     }
     let inst: HINSTANCE = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).map(|m| HINSTANCE(m.0)).unwrap_or_default();
     static REG: std::sync::Once = std::sync::Once::new();

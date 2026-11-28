@@ -154,7 +154,7 @@ static BUSY_SINCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// The status line under a reply being written: "Working... 12s", minutes once past a minute.
 pub fn status_line(ms: u64) -> String {
     let s = ms / 1000;
-    if s < 60 { format!("WorkingÃ¢â‚¬Â¦ {s}s") } else { format!("WorkingÃ¢â‚¬Â¦ {}m {}s", s / 60, s % 60) }
+    if s < 60 { format!("Working\u{2026} {s}s") } else { format!("Working\u{2026} {}m {}s", s / 60, s % 60) }
 }
 /// Characters streamed in the reply being written (text and thinking), for the status line's token count.
 static STREAM_CHARS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -355,7 +355,7 @@ pub fn plan_label(json: &str) -> Option<String> {
 static MCP_LIVE: Mutex<Option<(String, Vec<(String, String)>)>> = Mutex::new(None);
 static MCP_ASKED: Mutex<String> = Mutex::new(String::new());
 
-/// Lines of `claude mcp list` ("name: target - Ã¢Å“â€œ Connected") -> (name, short status).
+/// Lines of `claude mcp list` ("name: target - \u{2713} Connected") -> (name, short status).
 pub fn mcp_status(text: &str) -> Vec<(String, String)> {
     text.lines().filter_map(|l| {
         let (name, rest) = l.split_once(": ")?;
@@ -3282,7 +3282,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         let ty = list_top + (view_h - th) * ui.side_scroll / (content - view_h);
         rt.FillRoundedRectangle(&rrect(rect(side() - 6.0, ty, side() - 3.0, ty + th), 1.5), &b(0x5A5A5A)?);
     }
-    // the app's footer: your Claude account's name and plan ("chole bhature Ã‚Â· Max"), else the Windows user;
+    // the app's footer: your Claude account's name and plan, else the Windows user;
     // its avatar is the email's first letter on purple
     let (acct, plan) = account_footer();
     let email = account_email();
@@ -3364,7 +3364,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             rt.FillRoundedRectangle(&rrect(r, 5.0), &b(0x2D2D2D)?);
         }
         if *name == "diff" {
-            // the app's diff button: a small Ã‚Â± inside a rounded square
+            // the app's diff button: a small +/- inside a rounded square
             let (cx, cy) = ((r.left + r.right) / 2.0 + 2.0, (r.top + r.bottom) / 2.0);
             rt.DrawRoundedRectangle(&rrect(rect(cx - 7.5, cy - 7.5, cx + 7.5, cy + 7.5), 2.5), &white, 1.5, None);
             lucide(rt, name, rect(r.left + 2.0, r.top, r.right + 2.0, r.bottom), 9.0, &white);
@@ -4297,7 +4297,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             (Some(w), false) => w.clone(),
             (None, false) => String::new(),
         };
-        // like the app's "Ã¢â€ â€œ 1.9k tokens" while it writes (about 4 characters a token)
+        // like the app's "\u{2193} 1.9k tokens" while it writes (about 4 characters a token)
         let streamed = STREAM_CHARS.load(Relaxed);
         if busy && streamed >= 4 {
             line += &format!("  \u{00B7}  \u{2193} {} tokens", tokens((streamed / 4) as f64));
@@ -6651,8 +6651,8 @@ mod tests {
 
     #[test]
     fn status_line_counts_up() {
-        assert_eq!(super::status_line(12_400), "WorkingÃ¢â‚¬Â¦ 12s");
-        assert_eq!(super::status_line(75_000), "WorkingÃ¢â‚¬Â¦ 1m 15s");
+        assert_eq!(super::status_line(12_400), "Working\u{2026} 12s");
+        assert_eq!(super::status_line(75_000), "Working\u{2026} 1m 15s");
     }
 
     #[test]

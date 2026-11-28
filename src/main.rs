@@ -11,6 +11,7 @@ mod paint;
 mod calc;
 mod calctools;
 mod claude;
+mod mistral;
 mod term;
 mod tex;
 mod desktop;
@@ -386,6 +387,15 @@ fn main() -> windows::core::Result<()> {
         flyout::dark_menus();
         // test mode: render the Start menu to an image, touch nothing on screen
         let args: Vec<String> = std::env::args().collect();
+        // Mistral Code on its own (no shell): `--mistral [folder]`, or this program named mistral-code.exe
+        let named_mistral = std::env::current_exe().ok().and_then(|p| p.file_stem().map(|s| s.to_string_lossy().eq_ignore_ascii_case("mistral-code"))).unwrap_or(false);
+        if named_mistral || args.get(1).map(String::as_str) == Some("--mistral") {
+            return mistral::run(args.iter().skip(1).find(|a| !a.starts_with("--")).cloned());
+        }
+        if args.get(1).map(String::as_str) == Some("--snapshot-mistral") {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            return mistral::snapshot(args.get(2).map(String::as_str).unwrap_or("mistral.bmp"));
+        }
         if args.get(1).map(String::as_str) == Some("--watchdog") {
             return watchdog(&args);
         }
