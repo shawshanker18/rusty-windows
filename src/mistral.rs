@@ -68,13 +68,78 @@ pub fn zoom_step(now: u32, key: usize) -> u32 {
 }
 /// The session sidebar folded away (the panel button at the top left).
 static SIDE_HIDDEN: AtomicBool = AtomicBool::new(false);
-fn side() -> f32 {
-    if SIDE_HIDDEN.load(Relaxed) { 0.0 } else { SIDE_W }
+/// The widths the dividers were dragged to (f32 bits; 0 = the default), and the pane's share of the window.
+static SIDE_PX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static RIGHT_PX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static PANE_FRAC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The divider being dragged (0 sidebar, 1 panel, 2 pane; -1 none).
+static DRAG: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+/// The sidebar sliding in or out: (start, from width, to width).
+static SIDE_ANIM: Mutex<Option<(std::time::Instant, f32, f32)>> = Mutex::new(None);
+
+fn px_or(a: &std::sync::atomic::AtomicU32, d: f32) -> f32 {
+    let v = f32::from_bits(a.load(Relaxed));
+    if v > 0.0 { v } else { d }
 }
-const RIGHT: f32 = 320.0;
+fn side_full() -> f32 {
+    px_or(&SIDE_PX, SIDE_W)
+}
+fn side() -> f32 {
+    if let Some((t0, a, b)) = *SIDE_ANIM.lock().unwrap() {
+        let k = t0.elapsed().as_secs_f32() / 0.2;
+        if k < 1.0 {
+            return a + (b - a) * pane_ease(k);
+        }
+    }
+    if SIDE_HIDDEN.load(Relaxed) { 0.0 } else { side_full() }
+}
+fn right_w() -> f32 {
+    px_or(&RIGHT_PX, 320.0)
+}
+fn pane_frac() -> f32 {
+    px_or(&PANE_FRAC, 0.5)
+}
+/// Where a divider dragged to `x` (of a `cw` wide window) leaves its widths, kept within reason.
+pub fn drag_to(k: i32, x: f32, cw: f32) -> f32 {
+    match k {
+        0 => x.clamp(200.0, 440.0),
+        1 => (cw - x).clamp(260.0, 600.0),
+        _ => ((cw - x) / cw).clamp(0.25, 0.8),
+    }
+}
+fn save_layout() {
+    let _ = std::fs::write(state_file("mistral-layout.txt"), format!("{} {} {}", side_full(), right_w(), pane_frac()));
+}
+fn load_layout() {
+    let t = std::fs::read_to_string(state_file("mistral-layout.txt")).unwrap_or_default();
+    let v: Vec<f32> = t.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+    if let [a, b, c] = v[..] {
+        SIDE_PX.store(a.clamp(200.0, 440.0).to_bits(), Relaxed);
+        RIGHT_PX.store(b.clamp(260.0, 600.0).to_bits(), Relaxed);
+        PANE_FRAC.store(c.clamp(0.25, 0.8).to_bits(), Relaxed);
+    }
+}
+
+/// Frames for an animation: the window repaints every 16 ms until `ms` from now.
+static ANIM_UNTIL: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+const T_FRAME: usize = 0xF4A;
+fn animate(ms: u64) {
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    let mut a = ANIM_UNTIL.lock().unwrap();
+    if a.is_none_or(|t| t < until) {
+        *a = Some(until);
+    }
+    unsafe {
+        let h = HWND(WIN.load(Relaxed) as *mut c_void);
+        if !h.is_invalid() {
+            SetTimer(Some(h), T_FRAME, 16, None);
+        }
+    }
+}
 const COL: f32 = 733.0;
-const COMPOSER_H: f32 = 44.0;
-const BOTTOM: f32 = 84.0; // composer + model row
+const COMPOSER_H: f32 = 112.0; // the message box: text on top, its controls in a row under it
+const BOTTOM: f32 = 128.0; // the box and the space under it
+const C_COMPOSER: u32 = 0x262626;
 const C_MAIN: u32 = 0x191919;
 const C_SIDE: u32 = 0x1F1F1F;
 const C_LINE: u32 = 0x303030;
@@ -113,6 +178,10 @@ pub struct Entry {
     pub result: String,      // Tool: the start of what it returned
     pub failed: bool,        // Tool: it failed
     pub changes: (usize, usize), // Tool: lines an edit added and removed
+    pub agent: String,       // Tool: the subagent a task step runs ("" for other steps)
+    pub task: String,        // ...what it was asked to do
+    pub status: String,      // Tool: pending / in_progress / completed / failed
+    pub turns: u64,          // ...how many turns the subagent took
 }
 
 impl Entry {
@@ -358,6 +427,18 @@ fn choose(id: &str, value: String) {
     });
 }
 
+/// One short line for each of Vibe's modes (its own descriptions are long); "" for others.
+pub fn mode_help(mode: &str) -> &'static str {
+    match mode {
+        "ask" => "Asks before every step",
+        "accept-edits" => "Edits run, commands ask",
+        "smart-approve" => "Safe steps run, risky ones ask",
+        "auto-approve" => "Everything runs, nothing asks",
+        "planner" => "Read-only: plans first",
+        _ => "",
+    }
+}
+
 /// The mode after `cur` in Shift+Tab's cycle (every mode but Auto Approve, which runs anything).
 pub fn next_mode(modes: &[String], cur: &str) -> Option<String> {
     let list: Vec<&String> = modes.iter().filter(|m| m.as_str() != "auto-approve").collect();
@@ -476,7 +557,7 @@ fn ensure_acp() -> Result<(), String> {
     });
     let init = request("initialize", serde_json::json!({
         "protocolVersion": 1,
-        "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false, "elicitation": { "form": {} } },
+        "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false, "elicitation": { "form": {} }, "_meta": { "connectors-connect": true } },
         "clientInfo": { "name": "mistral-code-rs", "title": "Mistral Code", "version": env!("CARGO_PKG_VERSION") },
     }));
     match init {
@@ -617,6 +698,12 @@ pub fn apply_update(u: &serde_json::Value, log: &mut Vec<Entry>, replay: bool) -
     match u["sessionUpdate"].as_str().unwrap_or("") {
         "user_message_chunk" => {
             if !replay {
+                // what you just sent comes back with its id: kept, so Rewind can find the message
+                if let Some(e) = log.iter_mut().rev().find(|e| e.kind == Kind::User) {
+                    if e.request_id.is_empty() {
+                        e.request_id = u["messageId"].as_str().unwrap_or("").to_string();
+                    }
+                }
                 return false;
             }
             let id = u["messageId"].as_str().unwrap_or("");
@@ -784,6 +871,23 @@ pub fn step_update(e: &mut Entry, u: &serde_json::Value) {
     }
     if !result.is_empty() {
         e.result = first_lines(&result.join("\n"), 4);
+    }
+    // a subagent's run: its name, task, turns and whole answer
+    if let Some(s) = u["status"].as_str() {
+        e.status = s.to_string();
+    }
+    let m = &u["_meta"];
+    if let Some(a) = m["agent"].as_str() {
+        e.agent = a.to_string();
+    }
+    if let Some(t) = m["task"].as_str() {
+        e.task = t.to_string();
+    }
+    if let Some(n) = m["turn_count"].as_u64() {
+        e.turns = n;
+    }
+    if let Some(r) = m["response"].as_str().filter(|r| !r.trim().is_empty()) {
+        e.result = shown_text(r.to_string());
     }
     let head = u["title"].as_str().map(|t| t.lines().next().unwrap_or("").chars().take(200).collect::<String>()).unwrap_or_else(|| e.text.lines().next().unwrap_or("").to_string());
     let rest = detail.unwrap_or_else(|| e.text.split_once('\n').map(|x| x.1.to_string()).unwrap_or_default());
@@ -1038,12 +1142,12 @@ pub enum Pane {
 /// the sidebar.
 static PANE_FULL: AtomicBool = AtomicBool::new(false);
 fn pane_target(cw: f32) -> f32 {
-    if PANE_FULL.load(Relaxed) { (cw - side() - 381.0).max((cw * 0.5).round()).max(300.0) } else { (cw * 0.5).round().max(300.0) }
+    if PANE_FULL.load(Relaxed) { (cw - side() - 381.0).max((cw * pane_frac()).round()).max(300.0) } else { (cw * pane_frac()).round().max(300.0) }
 }
 fn pane_w(cw: f32) -> f32 {
     let w = pane_target(cw);
     // a pane that just opened slides in from the right edge (ease-out over PANE_MS)
-    let from = RIGHT.min(w);
+    let from = right_w().min(w);
     from + (w - from) * pane_ease(PANE_T0.lock().unwrap().map_or(1.0, |t0| t0.elapsed().as_millis() as f32 / PANE_MS))
 }
 /// When the open pane started sliding in, and how long the slide takes.
@@ -1059,7 +1163,9 @@ const T_GLIDE: usize = 0x6C3;
 
 /// Terminal pane: a real cmd.exe on a pseudo console (crate::term), started in the session folder
 /// the first time the pane is used, and the folder it was started in.
-static CONSOLE: Mutex<Option<crate::term::Console>> = Mutex::new(None);
+static CONSOLE: Mutex<Vec<crate::term::Console>> = Mutex::new(Vec::new());
+/// The Terminal pane's tab on show.
+static TERM_TAB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static TERM_DIR: Mutex<String> = Mutex::new(String::new());
 static TEDIT: AtomicIsize = AtomicIsize::new(0);
 /// Find in page (Ctrl+F): its text box, the query, which match is current, and a jump waiting to happen.
@@ -1256,15 +1362,24 @@ fn branch_of(dir: &str) -> Option<String> {
 /// Send keys to the console, starting it first if it is not running.
 fn term_send(keys: &str) {
     let mut c = CONSOLE.lock().unwrap();
-    if !c.as_ref().is_some_and(|c| c.alive()) {
+    let tab = TERM_TAB.load(Relaxed).min(c.len());
+    if c.get(tab).is_none_or(|c| !c.alive()) {
         let dir = TERM_DIR.lock().unwrap().clone();
         // as wide as the pane holds at 13 px Cascadia Mono (~7.9 px a character)
         let (cols, rows) = *TERM_SIZE.lock().unwrap();
-        *c = crate::term::start(&dir, cols, rows, notify).ok();
+        if let Ok(n) = crate::term::start(&dir, cols, rows, notify) {
+            if tab < c.len() { c[tab] = n } else { c.push(n) }
+        }
+        TERM_TAB.store(tab.min(c.len().saturating_sub(1)), Relaxed);
     }
-    if let Some(c) = c.as_ref() {
+    if let Some(c) = c.get(TERM_TAB.load(Relaxed)) {
         c.write(keys);
     }
+}
+
+/// What the open tab shows, as text (for Copy).
+fn term_text() -> String {
+    CONSOLE.lock().unwrap().get(TERM_TAB.load(Relaxed)).map(|c| c.screen.lock().unwrap().lines().join("\r\n").trim_end().to_string()).unwrap_or_default()
 }
 
 /// When the window is not in front, flash its taskbar button until it is (a reply finished, or a
@@ -1304,7 +1419,7 @@ unsafe fn balloon(h: HWND, what: &str) {
 }
 
 fn term_runs() -> Vec<Vec<(String, u8)>> {
-    CONSOLE.lock().unwrap().as_ref().map(|c| c.screen.lock().unwrap().runs()).unwrap_or_default()
+    CONSOLE.lock().unwrap().get(TERM_TAB.load(Relaxed)).map(|c| c.screen.lock().unwrap().runs()).unwrap_or_default()
 }
 
 unsafe extern "system" fn term_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -2037,6 +2152,36 @@ fn pick_option(i: usize, k: usize) {
     notify();
 }
 
+/// The text a rewind gave back, to put in the message box (the window's thread does that).
+static REFILL: Mutex<Option<String>> = Mutex::new(None);
+
+/// Rewind the session to before one of your messages: Vibe drops it and everything after, puts back
+/// the files it changed since, and the message returns to the box to change and send again.
+unsafe fn rewind(hwnd: HWND, mid: String) {
+    let Some(sid) = settings().session else { return };
+    if crate::dialog::ask(Some(hwnd), "Rewind to this message?", "This message and everything after it leave the session, and files Mistral changed since then are put back as they were. The message returns to the box.", &["Rewind", "Cancel"], 1) != Some(0) {
+        return;
+    }
+    let folder = settings().folder;
+    std::thread::spawn(move || {
+        let r = ready(&sid, &folder).and_then(|_| call("_rewind/to", serde_json::json!({ "sessionId": sid, "messageId": mid, "restoreFiles": true })));
+        match r {
+            Ok(v) => {
+                LOG.lock().unwrap().clear();
+                TODOS.lock().unwrap().clear();
+                let _ = load_session(&sid, &folder, true);
+                *REFILL.lock().unwrap() = v["messageContent"].as_str().map(String::from);
+                let errs = v["restoreErrors"].as_array().map_or(0, |a| a.len());
+                if errs > 0 {
+                    LOG.lock().unwrap().push(Entry::new(Kind::Info, format!("Rewound, but {errs} file(s) could not be put back.")));
+                }
+            }
+            Err(e) => LOG.lock().unwrap().push(Entry::new(Kind::Info, format!("Couldn't rewind: {e}"))),
+        }
+        notify();
+    });
+}
+
 /// Turn down a card: a permission is rejected (its reject option, else cancelled), a question skipped.
 fn answer(i: usize, _allow: bool) {
     let done = {
@@ -2147,6 +2292,15 @@ enum Act {
     FindNext,
     FindClose,
     Skills,   // the Skills and connectors page
+    Split(u8),   // a divider: 0 sidebar, 1 panel, 2 pane
+    Starter(u8), // a starting suggestion on the empty conversation
+    Agents,   // the Agents and loops page
+    TermTab(usize), // Terminal pane: a tab
+    TermNew,        // ...a new tab
+    TermClear,      // ...clear the screen
+    TermCopy,       // ...copy what is on it
+    TermKill,       // ...close the tab
+    Suggest(usize), // a row of the suggestion list above the message box
     Trust(u8), // the untrusted-folder strip: 0 trust the folder, 1 trust the repository, 2 not now
     Tool(u8), // top-right tools: terminal, diff, browser, folder, more
     Gear, // the settings button in the account row
@@ -2218,6 +2372,8 @@ struct Ui {
     panel: bool,
     anim: u32,
     gfx: Option<Gfx>,
+    born: std::collections::HashMap<usize, std::time::Instant>, // when each laid-out item first showed (it fades in)
+    last_len: usize,
 }
 
 thread_local! {
@@ -2675,6 +2831,7 @@ enum Item {
     Group { start: usize, label: String, target: Option<String>, lines: Vec<IDWriteTextLayout>, open: bool, live: Option<String> }, // live: a background command's output file // target: the file of a one-file step
     Permission(usize, IDWriteTextLayout, Vec<String>, bool), // log index, text, button labels, question (one option per row)
     Info(IDWriteTextLayout),
+    Agent { i: usize, open: bool, task: Option<IDWriteTextLayout>, resp: Option<IDWriteTextLayout>, has_result: bool }, // a subagent's run
 }
 
 unsafe fn metrics(l: &IDWriteTextLayout) -> DWRITE_TEXT_METRICS {
@@ -2782,11 +2939,22 @@ unsafe fn build(g: &Gfx, log: &[Entry], width: f32, ui: &Ui) -> Vec<(Item, f32)>
                 out.push((Item::Text(parts, e.text.clone()), (h - 10.0).max(0.0)));
                 i += 1;
             }
+            Kind::Tool if !e.agent.is_empty() => {
+                // a subagent's run gets a card of its own: agent, task, state, its answer when opened
+                let open = ui.expanded.contains(&i);
+                let task = g.dw.CreateTextLayout(&utf16(&e.task), &g.body, width - 36.0, 1e6).ok();
+                let resp = if open && !e.result.is_empty() { text_layout_links(g, &e.result, width - 36.0).map(|x| x.0) } else { None };
+                let mut h = 14.0 + 24.0 + 8.0;
+                if let Some(t) = &task { h += metrics(t).height + 8.0; }
+                match &resp { Some(r) => h += metrics(r).height + 14.0, None if !e.result.is_empty() => h += 26.0, None => {} }
+                out.push((Item::Agent { i, open, task, resp, has_result: !e.result.is_empty() }, h + 8.0));
+                i += 1;
+            }
             Kind::Tool | Kind::ToolResult => {
                 let start = i;
                 let mut names = Vec::new();
                 let mut lines = Vec::new();
-                while i < log.len() && matches!(log[i].kind, Kind::Tool | Kind::ToolResult) {
+                while i < log.len() && matches!(log[i].kind, Kind::Tool | Kind::ToolResult) && log[i].agent.is_empty() {
                     if log[i].kind == Kind::Tool {
                         names.push(log[i].tool.as_str());
                     }
@@ -2891,6 +3059,10 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     rt.FillRectangle(&rect(0.0, 0.0, side(), ch), &b(C_SIDE)?);
     rt.FillRectangle(&rect(side(), 0.0, side() + 1.0, ch), &b(C_LINE)?);
     {
+        if side() > 160.0 {
+            draw_logo(rt, 50.0, 8.0, 20.0)?;
+            txt("Mistral Code", &g.head, rect(78.0, 0.0, side() - 8.0, TOP), &white);
+        }
         let r = rect(12.0, 4.0, 40.0, 32.0);
         if hov(Act::SideToggle) {
             rt.FillRoundedRectangle(&rrect(r, 5.0), &b(C_HOVER)?);
@@ -2902,7 +3074,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     let hits_before_side = hits.len();
     rt.PushAxisAlignedClip(&rect(0.0, TOP, side(), ch), D2D1_ANTIALIAS_MODE_ALIASED);
     let mut y = TOP + 7.0;
-    for (icon_name, label, act) in [("plus", "New session", Act::New), ("search", "Search", Act::Search), ("plug", "Skills and connectors", Act::Skills)] {
+    for (icon_name, label, act) in [("plus", "New session", Act::New), ("search", "Search", Act::Search), ("plug", "Skills and connectors", Act::Skills), ("list", "Agents and loops", Act::Agents)] {
         let r = rect(8.0, y, side() - 8.0, y + 32.0);
         if hov(act) {
             rt.FillRoundedRectangle(&rrect(r, 6.0), &b(C_HOVER)?);
@@ -3033,17 +3205,17 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     let iw = measure(g, &initial);
     txt(&initial, &g.small, rect(26.0 - iw / 2.0 - 1.0, fy - 11.0, 40.0, fy + 11.0), &white);
     let nw = measure_side(g, &name);
-    txt(&name, &g.side, rect(44.0, fy - 14.0, 220.0, fy + 14.0), &white);
+    txt(&name, &g.side, rect(44.0, fy - 14.0, side() - 46.0, fy + 14.0), &white);
     if let Some(p) = plan {
         let p = format!("\u{00B7} {p}");
-        txt(&p, &g.small, rect(48.0 + nw, fy - 13.0, 220.0, fy + 14.0), &dim);
+        txt(&p, &g.small, rect(48.0 + nw, fy - 13.0, side() - 46.0, fy + 14.0), &dim);
         lucide(rt, "chevron-down", rect(54.0 + nw + measure(g, &p), fy - 8.0, 66.0 + nw + measure(g, &p), fy + 8.0), 12.0, &soft);
     }
-    let gear = rect(222.0, fy - 16.0, 258.0, fy + 16.0);
+    let gear = rect(side() - 44.0, fy - 16.0, side() - 8.0, fy + 16.0);
     if ui.hover == Some(Act::Gear) {
         rt.FillRoundedRectangle(&rrect(gear, 4.0), &b(0x2A2A2A)?);
     }
-    lucide(rt, "settings", rect(226.0, fy - 14.0, 254.0, fy + 14.0), 19.0, &white);
+    lucide(rt, "settings", rect(gear.left + 4.0, fy - 14.0, gear.right - 4.0, fy + 14.0), 19.0, &white);
     hits.push((rect(8.0, fy - 16.0, gear.left - 4.0, fy + 16.0), Act::Gear));
     hits.push((gear, Act::Gear));
 
@@ -3121,7 +3293,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     // ---- right panel ----
     let right = match ui.pane {
         Some(_) => pane_target(cw), // the conversation takes its final width at once; only the pane slides
-        None if ui.panel => RIGHT,
+        None if ui.panel => right_w(),
         None => 0.0,
     };
     if let Some(pane) = ui.pane {
@@ -3137,7 +3309,38 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             Pane::Preview => "Local servers".to_string(),
             Pane::Settings => "Settings".to_string(),
         };
-        txt(&title, &g.side, rect(x + 17.0, TOP + 8.0, cw - 80.0, TOP + 36.0), &white);
+        if pane == Pane::Terminal {
+            // tabs, + for another, then Clear / Copy / close for the tab on show
+            let n = CONSOLE.lock().unwrap().len().max(1);
+            let cur = TERM_TAB.load(Relaxed);
+            let mut tx = x + 10.0;
+            for k in 0..n {
+                let label = if crate::term::uses_powershell() { format!("PowerShell {}", k + 1) } else { format!("Command Prompt {}", k + 1) };
+                let tw = measure(g, &label) + 22.0;
+                let tr = rect(tx, TOP + 9.0, tx + tw, TOP + 35.0);
+                if k == cur || hov(Act::TermTab(k)) {
+                    rt.FillRoundedRectangle(&rrect(tr, 6.0), &b(if k == cur { 0x333333 } else { C_HOVER })?);
+                }
+                txt(&label, &g.small, rect(tr.left + 11.0, tr.top, tr.right, tr.bottom), &if k == cur { white.clone() } else { soft.clone() });
+                hits.push((tr, Act::TermTab(k)));
+                tx += tw + 4.0;
+            }
+            let nr = rect(tx, TOP + 9.0, tx + 26.0, TOP + 35.0);
+            if hov(Act::TermNew) { rt.FillRoundedRectangle(&rrect(nr, 6.0), &b(C_HOVER)?); }
+            lucide(rt, "plus", nr, 15.0, &white);
+            hits.push((nr, Act::TermNew));
+            let mut bx = cw - 80.0;
+            for (label, act) in [("Close tab", Act::TermKill), ("Copy", Act::TermCopy), ("Clear", Act::TermClear)] {
+                let bw = measure(g, label) + 18.0;
+                let br = rect(bx - bw, TOP + 9.0, bx, TOP + 35.0);
+                if hov(act) { rt.FillRoundedRectangle(&rrect(br, 6.0), &b(C_HOVER)?); }
+                txt(label, &g.small, rect(br.left + 9.0, br.top, br.right, br.bottom), &soft);
+                hits.push((br, act));
+                bx = br.left - 4.0;
+            }
+        } else {
+            txt(&title, &g.side, rect(x + 17.0, TOP + 8.0, cw - 80.0, TOP + 36.0), &white);
+        }
         let close = rect(cw - 40.0, TOP + 8.0, cw - 12.0, TOP + 36.0);
         if hov(Act::PaneClose) {
             rt.FillRoundedRectangle(&rrect(close, 5.0), &b(C_HOVER)?);
@@ -3220,7 +3423,6 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                         txt(&add, &g.small, rect(rx - dw_ - aw, y + 5.0, rx - dw_, y + 27.0), &b(0x3FB950)?);
                         let open_r = rect(cw - 70.0, y + 6.0, cw - 50.0, y + 26.0);
                         lucide(rt, "arrow-up-right", open_r, 15.0, &white);
-                        lucide(rt, "ellipsis", rect(cw - 44.0, y + 6.0, cw - 24.0, y + 26.0), 15.0, &white);
                         hits.push((r, Act::PaneRow(k)));
                         hits.push((open_r, Act::DiffOpen(k)));
                     }
@@ -3251,7 +3453,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                 // the console follows the pane's size (13 px Cascadia Mono: ~7.9 px a character, 18 px a row)
                 let size = ((((cw - x) - 28.0) / 7.9) as usize, (view / 18.0) as usize);
                 *TERM_SIZE.lock().unwrap() = size;
-                if let Some(c) = CONSOLE.lock().unwrap().as_ref() {
+                if let Some(c) = CONSOLE.lock().unwrap().get(TERM_TAB.load(Relaxed)) {
                     c.resize(size.0, size.1);
                 }
                 let lines = term_runs();
@@ -3273,7 +3475,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                     rt.DrawTextLayout(windows_numerics::Vector2 { X: x + 14.0, Y: y }, &l, &b(0xD8D8D8)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
                 }
                 // the console's cursor, as a thin bar where the next character goes
-                if let Some((cy, cx)) = CONSOLE.lock().unwrap().as_ref().map(|c| c.screen.lock().unwrap().cursor()) {
+                if let Some((cy, cx)) = CONSOLE.lock().unwrap().get(TERM_TAB.load(Relaxed)).map(|c| c.screen.lock().unwrap().cursor()) {
                     let y = top + cy as f32 * 18.0 - ui.pane_scroll;
                     if y >= top && y + 18.0 <= top + view {
                         let cxp = x + 14.0 + cx as f32 * 7.9;
@@ -3355,7 +3557,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         }
         rt.PopAxisAlignedClip();
     } else if ui.panel {
-        let x = cw - RIGHT;
+        let x = cw - right_w();
         rt.FillRectangle(&rect(x, TOP, x + 1.0, ch), &b(C_LINE)?);
         txt("Environment", &g.small, rect(x + 17.0, TOP + 13.0, cw - 16.0, TOP + 35.0), &white);
         // three rows, 32 apart: where it runs, its folder, Remote Control
@@ -3530,6 +3732,32 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             py += 14.0;
         }
 
+        // Agents: the subagents this session ran, the newest first; a row opens its card
+        let runs: Vec<(usize, Entry)> = LOG.lock().unwrap().iter().enumerate().filter(|(_, e)| e.kind == Kind::Tool && !e.agent.is_empty()).map(|(i, e)| (i, e.clone())).collect();
+        if !runs.is_empty() && py + 60.0 < ch {
+            rt.FillRectangle(&rect(x + 16.0, py, cw - 16.0, py + 1.0), &b(C_LINE)?);
+            txt("Agents", &g.small, rect(x + 17.0, py + 12.0, cw - 16.0, py + 34.0), &white);
+            let working = runs.iter().filter(|r| matches!(r.1.status.as_str(), "in_progress" | "pending")).count();
+            if working > 0 {
+                let t = format!("{working} working");
+                txt(&t, &g.small, rect(cw - 16.0 - measure(g, &t) - 2.0, py + 12.0, cw - 8.0, py + 34.0), &b(C_ACCENT)?);
+            }
+            py += 42.0;
+            for (i, e) in runs.iter().rev().take(6) {
+                if py + 28.0 > ch { break; }
+                let rr = rect(x + 8.0, py, cw - 8.0, py + 28.0);
+                let open = ui.expanded.contains(i);
+                if hov(Act::Group(*i, open)) {
+                    rt.FillRoundedRectangle(&rrect(rr, 5.0), &b(C_HOVER)?);
+                }
+                let col = if matches!(e.status.as_str(), "in_progress" | "pending") { C_ACCENT } else if e.failed { 0xF0806F } else { 0x6CCB8E };
+                rt.FillEllipse(&D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: x + 27.0, Y: py + 14.0 }, radiusX: 3.5, radiusY: 3.5 }, &b(col)?);
+                txt(&format!("{}: {}", cap(&e.agent), e.task.lines().next().unwrap_or("")), &g.small, rect(x + 41.0, py, cw - 16.0, py + 28.0), &soft);
+                hits.push((rr, Act::Group(*i, open)));
+                py += 28.0;
+            }
+            py += 6.0;
+        }
         // Outputs: the files this session wrote, newest first
         // ...those inside the session's own folder (scratch files elsewhere are not its outputs)
         let home = set.folder.replace('/', "\\").to_lowercase();
@@ -3674,24 +3902,48 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     ui.scroll = ui.scroll.clamp(0.0, max);
     rt.PushAxisAlignedClip(&rect(main_l, view_top, main_r, view_bot), D2D1_ANTIALIAS_MODE_ALIASED);
     if log_is_empty {
-        // Mistral's mark: a small stepped block of its orange
-        for (k, c) in [0xFFD800u32, 0xFFAF00, 0xFF8205, 0xFA500F, 0xE10500].iter().enumerate() {
-            let yy = view_top + 160.0 + k as f32 * 5.0;
-            rt.FillRectangle(&rect(x0, yy, x0 + 26.0, yy + 5.0), &b(*c)?);
-        }
+        // the mark, a greeting, where you are, and four ways to start
+        let mid = ((view_top + view_bot) / 2.0 - 120.0).max(view_top + 24.0);
+        let cx = x0 + width / 2.0;
+        draw_logo(rt, cx - 26.0, mid, 52.0)?;
         let (head, line) = if LOADING.load(Relaxed) {
             ("Opening the session\u{2026}".to_string(), String::new())
         } else if let Some(e) = VIBE_ERR.lock().unwrap().clone() {
             ("Vibe isn't available".to_string(), e)
         } else {
-            ("What should we work on?".to_string(), format!("In {}", set.folder))
+            ("What should we work on?".to_string(), set.folder.clone())
         };
-        txt(&head, &g.side, rect(x0, view_top + 196.0, x0 + width, view_top + 224.0), &white);
-        if let Ok(l) = g.dw.CreateTextLayout(&utf16(&line), &g.body, width, 400.0) {
-            rt.DrawTextLayout(windows_numerics::Vector2 { X: x0, Y: view_top + 226.0 }, &l, &dim, D2D1_DRAW_TEXT_OPTIONS_NONE);
+        let big = g.dw.CreateTextFormat(w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 22.0, w!("en-us"))?;
+        let centred = |t: &str, f: &IDWriteTextFormat, y: f32, br: &ID2D1SolidColorBrush| {
+            if let Ok(l) = g.dw.CreateTextLayout(&utf16(t), f, width, 200.0) {
+                let _ = l.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                let _ = l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                rt.DrawTextLayout(windows_numerics::Vector2 { X: x0, Y: y }, &l, br, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            }
+        };
+        centred(&head, &big, mid + 70.0, &white);
+        centred(&line, &g.body, mid + 104.0, &dim);
+        if !LOADING.load(Relaxed) && VIBE_ERR.lock().unwrap().is_none() {
+            let cw2 = (width.min(600.0) - 12.0) / 2.0;
+            let gx = cx - cw2 - 6.0;
+            for (k, (icon, label, _)) in STARTERS.iter().enumerate() {
+                let (col, row) = ((k % 2) as f32, (k / 2) as f32);
+                let r = rect(gx + col * (cw2 + 12.0), mid + 150.0 + row * 56.0, gx + col * (cw2 + 12.0) + cw2, mid + 150.0 + row * 56.0 + 46.0);
+                let hot = hov(Act::Starter(k as u8));
+                rt.FillRoundedRectangle(&rrect(r, 12.0), &b(if hot { 0x2A2A2A } else { 0x212121 })?);
+                rt.DrawRoundedRectangle(&rrect(rect(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5), 12.0), &b(if hot { 0x444444 } else { C_LINE })?, 1.0, None);
+                lucide(rt, icon, rect(r.left + 12.0, r.top, r.left + 34.0, r.bottom), 16.0, &b(C_ACCENT)?);
+                txt(label, &g.side, rect(r.left + 42.0, r.top, r.right - 10.0, r.bottom), &soft);
+                hits.push((r, Act::Starter(k as u8)));
+            }
         }
     }
     let mut y = view_top + 24.0 - ui.scroll;
+    if key.0 < ui.last_len {
+        ui.born.clear(); // another session: its items arrive anew
+    }
+    ui.last_len = key.0;
+    let still = std::env::var_os("SHELLBITS_SNAPSHOT").is_some();
     for (k, (item, h)) in items.iter().enumerate() {
         if hits_found.contains(&k) && !matches!(item, Item::Text(..)) && y + h >= view_top && y <= view_bot {
             // a matching message: a faint accent wash, stronger on the current match
@@ -3699,6 +3951,12 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             rt.FillRoundedRectangle(&rrect(rect(x0 - 10.0, y - 6.0, x0 + width + 10.0, y + h + 6.0), 8.0), &rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.30, g: 0.76, b: 1.0, a }, None)?);
         }
         if y + h >= view_top && y <= view_bot {
+            // new items fade in and rise 10 px into place
+            let born = *ui.born.entry(k).or_insert_with(|| { animate(260); std::time::Instant::now() });
+            let e = if still { 1.0 } else { pane_ease(born.elapsed().as_secs_f32() / 0.24) };
+            let y = y + (1.0 - e) * 10.0;
+            let layer = (e < 1.0).then(|| rt.CreateLayer(None).ok()).flatten();
+            if let Some(l) = &layer { rt.PushLayer(&fade_params(e), l); }
             match item {
                 Item::User(l, raw, thumbs) => {
                     let m = metrics(l);
@@ -3874,9 +4132,51 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                     }
                 }
                 Item::Info(l) => rt.DrawTextLayout(windows_numerics::Vector2 { X: x0, Y: y }, l, &dim, D2D1_DRAW_TEXT_OPTIONS_NONE),
+                Item::Agent { i, open, task, resp, has_result } => {
+                    let e = LOG.lock().unwrap().get(*i).cloned().unwrap_or_default();
+                    let r = rect(x0, y, x0 + width, y + h);
+                    let running = matches!(e.status.as_str(), "in_progress" | "pending");
+                    rt.FillRoundedRectangle(&rrect(r, 10.0), &b(if hov(Act::Group(*i, *open)) { 0x232323 } else { 0x1E1E1E })?);
+                    rt.DrawRoundedRectangle(&rrect(rect(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5), 10.0), &b(if running { 0x5A3A1A } else { C_LINE })?, 1.0, None);
+                    rt.FillRoundedRectangle(&rrect(rect(r.left + 6.0, r.top + 12.0, r.left + 9.0, r.bottom - 12.0), 1.5), &b(if running { C_ACCENT } else if e.failed { 0xF0806F } else { 0x4A4A4A })?);
+                    let hy = y + 12.0;
+                    txt(&format!("{} agent", cap(&e.agent)), &g.head, rect(x0 + 20.0, hy, x0 + width - 180.0, hy + 24.0), &white);
+                    let (state, col) = if running {
+                        (format!("{}  Working", ["\u{2722}", "\u{2733}", "\u{2734}", "\u{2735}"][ui.anim as usize % 4]), C_ACCENT)
+                    } else if e.failed {
+                        ("Failed".to_string(), 0xF0806F)
+                    } else if e.turns > 0 {
+                        (format!("Done \u{00B7} {} turn{}", e.turns, if e.turns == 1 { "" } else { "s" }), 0x6CCB8E)
+                    } else {
+                        ("Done".to_string(), 0x6CCB8E)
+                    };
+                    let sw = measure(g, &state) + 4.0;
+                    txt(&state, &g.small, rect(x0 + width - 16.0 - sw, hy + 2.0, x0 + width - 12.0, hy + 22.0), &b(col)?);
+                    let mut yy = hy + 30.0;
+                    if let Some(t) = task {
+                        rt.DrawTextLayout(windows_numerics::Vector2 { X: x0 + 20.0, Y: yy }, t, &soft, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                        yy += metrics(t).height + 8.0;
+                    }
+                    match resp {
+                        Some(rl) => {
+                            rt.FillRectangle(&rect(x0 + 20.0, yy, x0 + width - 16.0, yy + 1.0), &b(C_LINE)?);
+                            rt.DrawTextLayout(windows_numerics::Vector2 { X: x0 + 20.0, Y: yy + 10.0 }, rl, &white, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                        }
+                        None if *has_result => txt("Show its answer  \u{203A}", &g.small, rect(x0 + 20.0, yy, x0 + width - 16.0, yy + 22.0), &dim),
+                        None => {}
+                    }
+                    hits.push((r, Act::Group(*i, *open)));
+                }
             }
+            if layer.is_some() { rt.PopLayer(); }
         }
         y += h + 20.0;
+    }
+    // Mistral is writing: a soft orange dot pulses under the reply
+    if BUSY.load(Relaxed) && matches!(items.last(), Some((Item::Text(..), _))) {
+        let a = if ui.anim % 2 == 0 { 1.0 } else { 0.4 };
+        let col = rgb(C_ACCENT);
+        rt.FillEllipse(&D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: x0 + 5.0, Y: y - 10.0 }, radiusX: 4.0, radiusY: 4.0 }, &rt.CreateSolidColorBrush(&D2D1_COLOR_F { a, ..col }, None)?);
     }
     // copy button under the message the mouse is on (a reply: left, your message: right)
     if let Some((r, _)) = ui.hover_msg.and_then(|i| msgs.get(i)).cloned() {
@@ -3988,80 +4288,128 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         if queued > 0 {
             line += &format!("  \u{00B7}  {queued} queued");
         }
-        txt(&format!("{line}  \u{203A}"), &g.small, rect(x0 + 24.0, sy, x0 + width, sy + 26.0), &dim);
+        txt(&line, &g.small, rect(x0 + 24.0, sy, x0 + width, sy + 26.0), &dim);
         sy += status_h;
     }
     let _ = sy;
 
-    // ---- composer ----
+    // ---- the suggestion list, over the bottom of the conversation ----
+    if let Some((_, list)) = current_suggestions() {
+        let sel = SUG_SEL.load(Relaxed).min(list.len() - 1);
+        let rh = 34.0;
+        let h = list.len() as f32 * rh + 12.0;
+        let card = rect(x0 - 17.0, ch - BOTTOM - 8.0 - h, x0 + width + 18.0, ch - BOTTOM - 8.0);
+        rt.FillRoundedRectangle(&rrect(card, 12.0), &b(0x262626)?);
+        rt.DrawRoundedRectangle(&rrect(rect(card.left + 0.5, card.top + 0.5, card.right - 0.5, card.bottom - 0.5), 12.0), &b(C_SEL)?, 1.0, None);
+        for (k, (label, help)) in list.iter().enumerate() {
+            let r = rect(card.left + 6.0, card.top + 6.0 + k as f32 * rh, card.right - 6.0, card.top + 6.0 + (k + 1) as f32 * rh);
+            if k == sel || hov(Act::Suggest(k)) {
+                rt.FillRoundedRectangle(&rrect(r, 8.0), &b(if k == sel { 0x383838 } else { 0x2E2E2E })?);
+            }
+            let lw = measure_side(g, label).min((r.right - r.left) * 0.5);
+            txt(label, &g.side, rect(r.left + 12.0, r.top, r.left + 12.0 + lw + 4.0, r.bottom), &white);
+            if !help.is_empty() {
+                txt(help, &g.small, rect(r.left + 28.0 + lw, r.top, r.right - 12.0, r.bottom), &dim);
+            }
+            hits.push((r, Act::Suggest(k)));
+        }
+    }
+
+    // ---- composer: one card, the text on top, its controls in a row under it ----
     let cr = rect(x0 - 17.0, ch - BOTTOM, x0 + width + 18.0, ch - BOTTOM + COMPOSER_H);
-    rt.FillRoundedRectangle(&rrect(cr, 12.0), &b(C_LINE)?);
-    rt.DrawRoundedRectangle(&rrect(rect(cr.left + 0.5, cr.top + 0.5, cr.right - 0.5, cr.bottom - 0.5), 12.0), &b(C_SEL)?, 1.0, None);
-    let plus = rect(cr.left + 6.0, cr.top + 6.0, cr.left + 38.0, cr.bottom - 6.0);
-    if hov(Act::Attach) {
-        rt.FillRoundedRectangle(&rrect(plus, 6.0), &b(0x3A3A3A)?);
+    rt.FillRoundedRectangle(&rrect(cr, 16.0), &b(C_COMPOSER)?);
+    rt.DrawRoundedRectangle(&rrect(rect(cr.left + 0.5, cr.top + 0.5, cr.right - 0.5, cr.bottom - 0.5), 16.0), &b(0x3C3C3C)?, 1.0, None);
+    if ui.gfx.is_some() && std::env::var_os("SHELLBITS_SNAPSHOT").is_some() {
+        txt(PLACEHOLDER, &g.body, rect(cr.left + 18.0, cr.top + 12.0, cr.right - 18.0, cr.top + 36.0), &b(0x8C8C8C)?);
     }
-    lucide(rt, "plus", plus, 21.0, &white); // measured: the app's + is 13 px across
-    hits.push((plus, Act::Attach));
+    let row_y = cr.bottom - 42.0;
+    let pill = |r: D2D_RECT_F, act: Act, hits: &mut Vec<(D2D_RECT_F, Act)>| -> windows::core::Result<()> {
+        if hov(act) {
+            rt.FillRoundedRectangle(&rrect(r, 9.0), &b(0x363636)?);
+        }
+        hits.push((r, act));
+        Ok(())
+    };
+    // left: + (files, agents, skills) and the mode
+    let plus = rect(cr.left + 10.0, row_y, cr.left + 42.0, row_y + 32.0);
+    pill(plus, Act::Attach, &mut hits)?;
+    lucide(rt, "plus", plus, 18.0, &soft);
+    let mode = Some(config_name("mode")).filter(|m| !m.is_empty()).unwrap_or_else(|| "Mode".into());
+    let risky = config_value("mode") == "auto-approve";
+    let mw = measure(g, &mode);
+    let mr = rect(plus.right + 4.0, row_y, plus.right + 4.0 + mw + 42.0, row_y + 32.0);
+    pill(mr, Act::Mode, &mut hits)?;
+    txt(&mode, &g.small, rect(mr.left + 11.0, mr.top, mr.right, mr.bottom), &b(if risky { 0xE8A33D } else { 0xC8C8C8 })?);
+    lucide(rt, "chevron-down", rect(mr.right - 22.0, mr.top, mr.right - 8.0, mr.bottom), 12.0, &dim);
+    // right: send (or stop), voice, the model and thinking, the context meter
     let busy = BUSY.load(Relaxed);
-    // the app: mic at the far right, send / stop to its left
-    let mr = rect(cr.right - 40.0, cr.top + 6.0, cr.right - 8.0, cr.bottom - 6.0);
-    let sr = rect(mr.left - 34.0, mr.top, mr.left - 2.0, mr.bottom);
-    if hov(Act::Mic) {
-        rt.FillRoundedRectangle(&rrect(mr, 6.0), &b(0x3A3A3A)?);
-    }
-    lucide(rt, "mic", mr, 19.0, &white);
-    hits.push((mr, Act::Mic));
-    if hov(Act::Stop) || hov(Act::Send) {
-        rt.FillRoundedRectangle(&rrect(sr, 6.0), &b(0x3A3A3A)?);
-    }
+    let typed = GetWindowTextLengthW(HWND(EDIT.load(Relaxed) as *mut c_void)) > 0;
+    let sr = rect(cr.right - 44.0, row_y, cr.right - 12.0, row_y + 32.0);
+    let c = windows_numerics::Vector2 { X: (sr.left + sr.right) / 2.0, Y: (sr.top + sr.bottom) / 2.0 };
+    let hot = hov(Act::Send) || hov(Act::Stop);
+    let fill = if busy { 0xF0F0F0 } else if typed { if hot { 0xFF8A2A } else { C_ACCENT } } else { 0x3A3A3A };
+    rt.FillEllipse(&D2D1_ELLIPSE { point: c, radiusX: 16.0, radiusY: 16.0 }, &b(fill)?);
     if busy {
-        rt.FillRoundedRectangle(&rrect(rect(sr.left + 10.0, sr.top + 10.0, sr.right - 10.0, sr.bottom - 10.0), 2.0), &white);
+        rt.FillRoundedRectangle(&rrect(rect(c.X - 5.0, c.Y - 5.0, c.X + 5.0, c.Y + 5.0), 2.0), &b(0x161616)?);
         hits.push((sr, Act::Stop));
     } else {
-        lucide(rt, "arrow-up", sr, 18.0, &white);
+        lucide(rt, "arrow-up", sr, 17.0, &if typed { white.clone() } else { b(0x8A8A8A)? });
         hits.push((sr, Act::Send));
     }
-    if ui.gfx.is_some() && std::env::var_os("SHELLBITS_SNAPSHOT").is_some() {
-        txt("Enter to send, Ctrl+Enter to queue for later", &g.body, rect(cr.left + 43.0, (cr.top + cr.bottom) / 2.0 - 11.0, cr.right - 48.0, cr.bottom), &b(0x8C8C8C)?);
-    }
-    // model / effort / permissions row
+    let mic = rect(sr.left - 40.0, row_y, sr.left - 8.0, row_y + 32.0);
+    pill(mic, Act::Mic, &mut hits)?;
+    lucide(rt, "mic", mic, 17.0, &soft);
     let model = Some(config_name("model")).filter(|m| !m.is_empty()).unwrap_or_else(|| "Model".into());
-    let effort = Some(config_name("thinking")).filter(|t| !t.is_empty()).map(|t| format!("Thinking: {t}")).unwrap_or_default();
-    let mode = Some(config_name("mode")).filter(|m| !m.is_empty()).unwrap_or_else(|| "Mode".into());
-    let mode = mode.as_str();
-    let row_y = ch - BOTTOM + COMPOSER_H + 8.0;
-    let (mw, ew, pw) = (measure(g, &model), measure(g, &effort), measure(g, mode));
-    // right-aligned under the box, ending with the meter; gaps measured from the app: 9 px after the
-    // model, 16 after the effort, the meter's centre 18 after the mode
-    let ring_x = x0 + width - 5.0;
-    let mut rx = (ring_x - 23.0 - (mw + ew + pw) - 25.0).round();
-    for (label, w_, act, col, gap) in [(model.as_str(), mw, Act::Model, 0xFFFFFF, 9.0), (effort.as_str(), ew, Act::Effort, C_DIM, 16.0), (mode, pw, Act::Mode, 0xFFFFFF, 0.0)] {
-        let r = rect(rx - 4.0, row_y, rx + w_ + 4.0, row_y + 24.0);
-        if hov(act) {
-            rt.FillRoundedRectangle(&rrect(r, 5.0), &b(C_HOVER)?);
-        }
-        txt(label, &g.small, rect(rx, row_y, rx + w_ + 20.0, row_y + 24.0), &b(col)?);
-        hits.push((r, act));
-        rx += w_ + gap;
-    }
-    // the round context meter after the row: blue progress on a grey ring, as the app
+    let think = config_name("thinking");
+    let label = if think.is_empty() { model } else { format!("{model}  \u{00B7}  {think}") };
+    let lw = measure(g, &label);
+    let mdl = rect(mic.left - 6.0 - lw - 42.0, row_y, mic.left - 6.0, row_y + 32.0);
+    pill(mdl, Act::Model, &mut hits)?;
+    txt(&label, &g.small, rect(mdl.left + 11.0, mdl.top, mdl.right, mdl.bottom), &soft);
+    lucide(rt, "chevron-down", rect(mdl.right - 22.0, mdl.top, mdl.right - 8.0, mdl.bottom), 12.0, &dim);
     if let Some(p) = *CONTEXT.lock().unwrap() {
-        let c = windows_numerics::Vector2 { X: ring_x, Y: row_y + 12.0 };
-        rt.DrawEllipse(&D2D1_ELLIPSE { point: c, radiusX: 6.0, radiusY: 6.0 }, &b(0x3A3A3A)?, 2.0, None);
+        // how full the context is: a ring that fills, amber past 90%
+        let c = windows_numerics::Vector2 { X: mdl.left - 14.0, Y: row_y + 16.0 };
+        rt.DrawEllipse(&D2D1_ELLIPSE { point: c, radiusX: 7.0, radiusY: 7.0 }, &b(0x3A3A3A)?, 2.0, None);
         let f: ID2D1Factory = rt.GetFactory()?;
         let geo = f.CreatePathGeometry()?;
         let sink = geo.Open()?;
-        let a = (p.clamp(0.0, 99.9) / 100.0) * std::f32::consts::TAU;
-        sink.BeginFigure(windows_numerics::Vector2 { X: c.X, Y: c.Y - 6.0 }, D2D1_FIGURE_BEGIN_HOLLOW);
-        sink.AddArc(&D2D1_ARC_SEGMENT { point: windows_numerics::Vector2 { X: c.X + 6.0 * a.sin(), Y: c.Y - 6.0 * a.cos() }, size: D2D_SIZE_F { width: 6.0, height: 6.0 }, rotationAngle: 0.0, sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE, arcSize: if a > std::f32::consts::PI { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL } });
+        let a = (p.clamp(0.5, 99.9) / 100.0) * std::f32::consts::TAU;
+        sink.BeginFigure(windows_numerics::Vector2 { X: c.X, Y: c.Y - 7.0 }, D2D1_FIGURE_BEGIN_HOLLOW);
+        sink.AddArc(&D2D1_ARC_SEGMENT { point: windows_numerics::Vector2 { X: c.X + 7.0 * a.sin(), Y: c.Y - 7.0 * a.cos() }, size: D2D_SIZE_F { width: 7.0, height: 7.0 }, rotationAngle: 0.0, sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE, arcSize: if a > std::f32::consts::PI { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL } });
         sink.EndFigure(D2D1_FIGURE_END_OPEN);
         sink.Close()?;
         rt.DrawGeometry(&geo, &b(if p > 90.0 { 0xF2B04D } else { 0x338CED })?, 2.0, None);
+        hits.push((rect(c.X - 10.0, c.Y - 10.0, c.X + 10.0, c.Y + 10.0), Act::Panel));
     }
     let page = PAGE.load(Relaxed).max(std::env::var("SHELLBITS_PAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(0)); // the env var: renders only
-    if page != 0 {
-        draw_page(rt, g, page, rect(side() + 1.0, TOP, cw - right, ch), cw, &mut hits, ui.hover)?;
+    {
+        // a page fades in when it opens
+        static SEEN: Mutex<Option<(u8, std::time::Instant)>> = Mutex::new(None);
+        let mut s = SEEN.lock().unwrap();
+        if s.is_none_or(|x| x.0 != page) {
+            *s = Some((page, std::time::Instant::now()));
+            if page != 0 { animate(220); }
+        }
+        if page != 0 {
+            let a = if std::env::var_os("SHELLBITS_SNAPSHOT").is_some() { 1.0 } else { pane_ease(s.unwrap().1.elapsed().as_secs_f32() / 0.2) };
+            drop(s);
+            let layer = (a < 1.0).then(|| rt.CreateLayer(None).ok()).flatten();
+            if let Some(l) = &layer { rt.PushLayer(&fade_params(a), l); }
+            draw_page(rt, g, page, rect(side() + 1.0, TOP, cw - right, ch), cw, &mut hits, ui.hover)?;
+            if layer.is_some() { rt.PopLayer(); }
+        }
+    }
+    // the dividers between sidebar, conversation and panel or pane: drag to resize
+    let drag = DRAG.load(Relaxed);
+    let mut seams: Vec<(f32, u8)> = Vec::new();
+    if side() > 0.0 { seams.push((side(), 0)); }
+    if right > 0.0 { seams.push((cw - right, if ui.pane.is_some() { 2 } else { 1 })); }
+    for (sx, k) in seams {
+        if hov(Act::Split(k)) || drag == k as i32 {
+            rt.FillRectangle(&rect(sx - 1.0, TOP, sx + 1.0, ch), &b(C_ACCENT)?);
+        }
+        hits.push((rect(sx - 4.0, TOP, sx + 4.0, ch), Act::Split(k)));
     }
     ui.hits = hits;
     ui.links = links;
@@ -4071,6 +4419,89 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     ui.codes = codes;
     Ok(())
 }
+
+/// The app's mark: a ">_" prompt drawn in white on an orange rounded square with a soft top-to-bottom
+/// gradient, `s` DIPs across at (x, y).
+unsafe fn draw_logo(rt: &ID2D1RenderTarget, x: f32, y: f32, s: f32) -> windows::core::Result<()> {
+    let v = |a: f32, b: f32| windows_numerics::Vector2 { X: x + a * s, Y: y + b * s };
+    let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: rgb(0xFF9B3D) }, D2D1_GRADIENT_STOP { position: 1.0, color: rgb(0xEC4A12) }];
+    let coll = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+    let fill = rt.CreateLinearGradientBrush(&D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: v(0.0, 0.0), endPoint: v(0.0, 1.0) }, None, &coll)?;
+    rt.FillRoundedRectangle(&rrect(rect(x, y, x + s, y + s), s * 0.28), &fill);
+    let f: ID2D1Factory = rt.GetFactory()?;
+    let props = D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, ..Default::default() };
+    let style = f.CreateStrokeStyle(&props, None)?;
+    let geo = f.CreatePathGeometry()?;
+    let sink = geo.Open()?;
+    sink.BeginFigure(v(0.27, 0.31), D2D1_FIGURE_BEGIN_HOLLOW);
+    sink.AddLine(v(0.47, 0.50));
+    sink.AddLine(v(0.27, 0.69));
+    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+    sink.BeginFigure(v(0.55, 0.69), D2D1_FIGURE_BEGIN_HOLLOW);
+    sink.AddLine(v(0.74, 0.69));
+    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+    sink.Close()?;
+    rt.DrawGeometry(&geo, &rt.CreateSolidColorBrush(&rgb(0xFFFFFF), None)?, s * 0.105, Some(&style));
+    Ok(())
+}
+
+/// The mark as an icon `px` pixels across (the window's, so the taskbar and Alt+Tab show it).
+unsafe fn logo_icon(px: u32) -> Option<HICON> {
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::*;
+    let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+    let bmp = wic.CreateBitmap(px, px, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad).ok()?;
+    let f: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()?;
+    let props = D2D1_RENDER_TARGET_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE, dpiX: 96.0, dpiY: 96.0, ..Default::default() };
+    let rt = f.CreateWicBitmapRenderTarget(&bmp, &props).ok()?;
+    rt.BeginDraw();
+    rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+    let s = px as f32;
+    let m = (s * 0.04).round();
+    let drawn = draw_logo(&rt, m, m, s - 2.0 * m);
+    rt.EndDraw(None, None).ok()?;
+    drawn.ok()?;
+    let mut buf = vec![0u8; (px * px * 4) as usize];
+    bmp.CopyPixels(std::ptr::null(), px * 4, &mut buf).ok()?;
+    // icons take straight alpha
+    for p in buf.chunks_mut(4) {
+        let a = p[3] as u32;
+        if a > 0 && a < 255 {
+            for c in &mut p[..3] {
+                *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+    let color = CreateBitmap(px as i32, px as i32, 1, 32, Some(buf.as_ptr() as *const c_void));
+    let mask_bits = vec![0u8; (px.div_ceil(16) * 2 * px) as usize];
+    let mask = CreateBitmap(px as i32, px as i32, 1, 1, Some(mask_bits.as_ptr() as *const c_void));
+    let ii = ICONINFO { fIcon: TRUE, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
+    let icon = CreateIconIndirect(&ii).ok();
+    let _ = DeleteObject(color.into());
+    let _ = DeleteObject(mask.into());
+    icon
+}
+
+/// A layer that draws what is pushed under it at `opacity`.
+fn fade_params(opacity: f32) -> D2D1_LAYER_PARAMETERS {
+    D2D1_LAYER_PARAMETERS {
+        contentBounds: rect(-1e6, -1e6, 1e6, 1e6),
+        geometricMask: std::mem::ManuallyDrop::new(None),
+        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+        maskTransform: windows_numerics::Matrix3x2::identity(),
+        opacity,
+        opacityBrush: std::mem::ManuallyDrop::new(None),
+        layerOptions: D2D1_LAYER_OPTIONS_NONE,
+    }
+}
+
+/// The empty conversation's starting points: (icon, label, what goes in the box).
+const STARTERS: [(&str, &str, &str); 4] = [
+    ("search", "Explain this codebase", "Give me a tour of this codebase: what it does, how it is laid out, and where I should start reading."),
+    ("terminal", "Find and fix a bug", "Find the most likely bug in this project, show me the evidence, then fix it and check the fix."),
+    ("file-pen", "Write tests", "Write tests for the code that changed most recently here, following this project's conventions, and run them."),
+    ("diff", "Review my changes", "Review my uncommitted changes for bugs, missed cases and anything risky. Verify each finding before reporting it."),
+];
 
 /// The app centres the column over the whole area right of the sidebar, unless that would run
 /// under the right panel.
@@ -4296,7 +4727,7 @@ unsafe fn place_edit(hwnd: HWND) {
     let (cw, ch) = (rc.right as f32 / s, rc.bottom as f32 / s);
     let (right, term) = UI.with(|u| {
         let u = u.borrow();
-        (match u.pane { Some(_) => pane_w(cw), None if u.panel => RIGHT, None => 0.0 }, u.pane == Some(Pane::Terminal))
+        (match u.pane { Some(_) => pane_w(cw), None if u.panel => right_w(), None => 0.0 }, u.pane == Some(Pane::Terminal))
     });
     let files = UI.with(|u| u.borrow().pane == Some(Pane::Files));
     let pe = HWND(PEDIT.load(Relaxed) as *mut c_void);
@@ -4316,13 +4747,87 @@ unsafe fn place_edit(hwnd: HWND) {
     let width = COL.min(cw - right - side() - 49.0);
     let x0 = col_x(side() + 1.0, cw, cw - right, width);
     let e = HWND(EDIT.load(Relaxed) as *mut c_void);
-    let top = ch - BOTTOM + 12.0;
-    // a page (Scheduled, Plugins) has no message box, as in the app
+    let top = ch - BOTTOM + 14.0;
+    // a page (Skills, Agents) has no message box, as in the app
     let shown = if PAGE.load(Relaxed) != 0 { SWP_HIDEWINDOW } else { SWP_SHOWWINDOW };
-    let _ = SetWindowPos(e, None, ((x0 + 26.0) * s) as i32, (top * s) as i32, ((width - 59.0) * s) as i32, ((COMPOSER_H - 22.0) * s) as i32, SWP_NOZORDER | shown);
+    let _ = SetWindowPos(e, None, ((x0 + 1.0) * s) as i32, (top * s) as i32, ((width - 2.0) * s) as i32, ((COMPOSER_H - 62.0) * s) as i32, SWP_NOZORDER | shown);
 }
 
 static EDIT_PROC: AtomicIsize = AtomicIsize::new(0);
+/// What the empty message box says.
+const PLACEHOLDER: &str = "Ask Mistral anything  \u{00B7}  / for commands and skills  \u{00B7}  @ for files";
+
+/// The list above the message box while typing "/command" or "@file": which row is picked, and
+/// whether Esc put it away (until the text changes).
+static SUG_SEL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SUG_OFF: AtomicBool = AtomicBool::new(false);
+
+/// What the box's text asks to complete: "/na" at the start (commands and skills), or a last word
+/// "@pa" (files of the folder). (the token, the matches as (label, what it is)), best first, at most 8.
+/// ponytail: the token is read at the end of the text, not at the caret.
+pub fn suggestions(text: &str, commands: &[(String, String)], files: &[String]) -> Option<(String, Vec<(String, String)>)> {
+    let rank = |label: &str, q: &str| { let l = label.to_lowercase(); if l.starts_with(q) { 0 } else if l.contains(q) { 1 } else { 2 } };
+    if let Some(q) = text.strip_prefix('/').filter(|q| !q.contains(char::is_whitespace)) {
+        let ql = q.to_lowercase();
+        let mut v: Vec<(String, String)> = commands.iter().filter(|c| rank(&c.0, &ql) < 2).map(|c| (format!("/{}", c.0), c.1.clone())).collect();
+        v.sort_by_key(|c| rank(&c.0[1..], &ql));
+        v.truncate(8);
+        return (!v.is_empty()).then(|| (text.to_string(), v));
+    }
+    let last = text.rsplit(char::is_whitespace).next().unwrap_or("");
+    let q = last.strip_prefix('@').filter(|q| !q.starts_with('"'))?;
+    let ql = q.to_lowercase();
+    let mut v: Vec<(String, String)> = files.iter().filter(|f| rank(f, &ql) < 2).map(|f| (format!("@{f}"), String::new())).collect();
+    v.sort_by_key(|f| (rank(&f.0[1..], &ql), f.0.len()));
+    v.truncate(8);
+    (!v.is_empty()).then(|| (last.to_string(), v))
+}
+
+/// The text with its token replaced by a picked suggestion (and a space after it).
+pub fn complete(text: &str, token: &str, label: &str) -> String {
+    let label = match label.strip_prefix('@') { Some(p) if p.contains(' ') => format!("@\"{p}\""), _ => label.to_string() };
+    format!("{}{label} ", &text[..text.len() - token.len()])
+}
+
+/// The commands and skills, and the folder's files, the list picks from (files read once per folder).
+fn suggestion_sources() -> (Vec<(String, String)>, Vec<String>) {
+    static FILES: Mutex<Option<(String, Vec<String>)>> = Mutex::new(None);
+    let folder = settings().folder;
+    let disk: Vec<(String, String)> = skills(&folder).into_iter().map(|s| (s.0, s.1)).collect();
+    let cmds = slash_commands(&COMMANDS.lock().unwrap(), &disk);
+    let mut f = FILES.lock().unwrap();
+    if f.as_ref().is_none_or(|x| x.0 != folder) {
+        *f = Some((folder.clone(), mention_list(std::path::Path::new(&folder), 600)));
+    }
+    (cmds, f.as_ref().map(|x| x.1.clone()).unwrap_or_default())
+}
+
+/// The suggestions for the message box as it is now (None when hidden).
+unsafe fn current_suggestions() -> Option<(String, Vec<(String, String)>)> {
+    if SUG_OFF.load(Relaxed) {
+        return None;
+    }
+    let text = edit_text(HWND(EDIT.load(Relaxed) as *mut c_void));
+    if !(text.starts_with('/') || text.contains('@')) {
+        return None; // nothing to read from disk for ordinary typing
+    }
+    let (cmds, files) = suggestion_sources();
+    suggestions(&text, &cmds, &files)
+}
+
+/// Put the picked suggestion into the box.
+unsafe fn take_suggestion(k: usize) {
+    let e = HWND(EDIT.load(Relaxed) as *mut c_void);
+    let Some((token, list)) = current_suggestions() else { return };
+    let Some((label, _)) = list.get(k) else { return };
+    let t = complete(&edit_text(e), &token, label);
+    let _ = SetWindowTextW(e, &windows::core::HSTRING::from(t.as_str()));
+    let n = t.encode_utf16().count();
+    SendMessageW(e, EM_SETSEL, Some(WPARAM(n)), Some(LPARAM(n as isize)));
+    SUG_SEL.store(0, Relaxed);
+    let _ = SetFocus(Some(e));
+    if let Ok(p) = GetParent(e) { let _ = InvalidateRect(Some(p), None, false); }
+}
 /// The Files pane's filter box (a child edit, id 7).
 static PEDIT: AtomicIsize = AtomicIsize::new(0);
 
@@ -4463,18 +4968,29 @@ unsafe fn paste_picture(edit: HWND) -> bool {
 }
 
 unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg == WM_CHAR && wp.0 == '/' as usize && GetWindowTextLengthW(hwnd) == 0 && slash_menu(hwnd) {
-        return LRESULT(0);
-    }
-    if msg == WM_CHAR && wp.0 == '@' as usize {
-        // only at a word start: not inside an e-mail address
-        let t = edit_text(hwnd);
-        let mut caret = 0u32;
-        SendMessageW(hwnd, EM_GETSEL, Some(WPARAM(&mut caret as *mut _ as usize)), None);
-        let before: Vec<u16> = t.encode_utf16().take(caret as usize).collect();
-        if before.last().is_none_or(|c| *c == b' ' as u16 || *c == b'\n' as u16) && mention_menu(hwnd) {
+    // the suggestion list: Up / Down pick, Tab or Enter put it in, Esc puts the list away
+    if msg == WM_KEYDOWN && matches!(VIRTUAL_KEY(wp.0 as u16), VK_UP | VK_DOWN | VK_TAB | VK_RETURN | VK_ESCAPE) && GetKeyState(VK_SHIFT.0 as i32) >= 0 {
+        if let Some((_, list)) = current_suggestions() {
+            let n = list.len();
+            let sel = SUG_SEL.load(Relaxed).min(n - 1);
+            let text = edit_text(hwnd);
+            match VIRTUAL_KEY(wp.0 as u16) {
+                VK_UP => SUG_SEL.store((sel + n - 1) % n, Relaxed),
+                VK_DOWN => SUG_SEL.store((sel + 1) % n, Relaxed),
+                VK_ESCAPE => SUG_OFF.store(true, Relaxed),
+                // Enter on a command already typed in full sends it
+                VK_RETURN if text.trim() == list[sel].0 => {
+                    submit(hwnd);
+                    return LRESULT(0);
+                }
+                _ => take_suggestion(sel),
+            }
+            if let Ok(p) = GetParent(hwnd) { let _ = InvalidateRect(Some(p), None, false); }
             return LRESULT(0);
         }
+    }
+    if msg == WM_CHAR && (wp.0 == 9 || wp.0 == 13 || wp.0 == 27) && current_suggestions().is_some() {
+        return LRESULT(0);
     }
     let ctrl_only = GetKeyState(VK_CONTROL.0 as i32) < 0 && GetKeyState(VK_SHIFT.0 as i32) >= 0 && GetKeyState(VK_MENU.0 as i32) >= 0;
     if msg == WM_KEYDOWN && ctrl_only && (wp.0 == VK_UP.0 as usize || wp.0 == VK_DOWN.0 as usize) {
@@ -4580,15 +5096,21 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         let old = SelectObject(dc, font.into());
         SetTextColor(dc, COLORREF(0x8C8C8C));
         SetBkMode(dc, TRANSPARENT);
-        let mut t: Vec<u16> = "Enter to send, Ctrl+Enter to queue for later".encode_utf16().collect();
+        let mut t: Vec<u16> = PLACEHOLDER.encode_utf16().collect();
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
-        DrawTextW(dc, &mut t, &mut rc, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        DrawTextW(dc, &mut t, &mut rc, DT_SINGLELINE | DT_TOP | DT_NOPREFIX);
         SelectObject(dc, old);
         ReleaseDC(Some(hwnd), dc);
     }
     if msg == WM_SETFOCUS || msg == WM_KILLFOCUS || msg == WM_CHAR {
         let _ = InvalidateRect(Some(hwnd), None, true);
+    }
+    // the text changed: the suggestion list follows it
+    if msg == WM_CHAR || msg == WM_PASTE || msg == WM_SETTEXT || (msg == WM_KEYDOWN && matches!(wp.0, 0x08 | 0x2E)) {
+        SUG_OFF.store(false, Relaxed);
+        SUG_SEL.store(0, Relaxed);
+        if let Ok(p) = GetParent(hwnd) { let _ = InvalidateRect(Some(p), None, false); }
     }
     r
 }
@@ -4674,21 +5196,29 @@ unsafe fn export_markdown(hwnd: HWND) {
     let _ = std::fs::write(path, text);
 }
 
-/// The page shown over the conversation (0 none, 2 Skills and connectors), the files its rows open,
-/// and how far it is scrolled.
+/// The page shown over the conversation (0 none, 2 Skills and connectors, 3 Agents and loops), what
+/// each of its buttons and rows does, how far it is scrolled, and how tall it was last drawn.
 static PAGE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-static PAGE_FILES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static PAGE_ACTS: Mutex<Vec<PageAct>> = Mutex::new(Vec::new());
 static PAGE_SCROLL: Mutex<f32> = Mutex::new(0.0);
+static PAGE_H: Mutex<f32> = Mutex::new(0.0);
 
-/// Vibe's custom agents (~/.vibe/agents/*.toml, and the folder's .vibe/agents): (name, file).
-fn agents(folder: &str) -> Vec<(String, String)> {
-    let mut v: Vec<(String, String)> = [vibe_home().join("agents"), std::path::Path::new(folder).join(".vibe").join("agents")].iter()
-        .flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten())
-        .filter(|e| e.path().extension().is_some_and(|x| x == "toml"))
-        .map(|e| (e.path().file_stem().unwrap_or_default().to_string_lossy().into_owned(), e.path().display().to_string()))
-        .collect();
-    v.sort();
-    v
+/// What a page's button or row does when clicked.
+#[derive(Clone, Debug, PartialEq)]
+enum PageAct {
+    Open(String),
+    NewSkill,
+    NewAgent,
+    RunAgent(String),
+    DeleteAgent(String),
+    AddMcp,
+    RemoveMcp(String),
+    ToggleMcp(String, bool),
+    Cloud(String, &'static str),
+    CloudRefresh,
+    NewLoop,
+    DeleteLoop(String),
+    RestartVibe,
 }
 
 /// A file opened for reading or editing: its own app, else Notepad (Vibe's .toml and .md files often have none).
@@ -4700,103 +5230,601 @@ unsafe fn open_file(path: &str) {
     }
 }
 
-/// The Skills and connectors page over `area`: the skills Vibe can use here (a row opens its SKILL.md),
-/// the MCP servers it starts (a row opens the config file), and your custom agents.
-unsafe fn draw_page(rt: &ID2D1RenderTarget, g: &Gfx, _page: u8, area: D2D_RECT_F, cw: f32, hits: &mut Vec<(D2D_RECT_F, Act)>, hover: Option<Act>) -> windows::core::Result<()> {
+// ---------- agents ----------
+
+/// A file or service name as a label: "github_app" -> "Github app", "test-writer" -> "Test writer".
+pub fn pretty(name: &str) -> String {
+    cap(&name.replace(['_', '-'], " "))
+}
+
+/// One agent Vibe knows: built in, yours (~/.vibe/agents) or the folder's (.vibe/agents).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentInfo {
+    pub name: String,
+    pub title: String,
+    pub desc: String,
+    pub sub: bool,     // a subagent Mistral can delegate to (else a mode you switch to)
+    pub file: String,  // "" when built in
+}
+
+/// `key = "value"` (or 'value') on one line of TOML.
+pub fn toml_value(text: &str, key: &str) -> Option<String> {
+    text.lines().map(str::trim).find_map(|l| {
+        let (k, v) = l.split_once('=')?;
+        (k.trim() == key).then(|| v.trim().trim_matches(['"', '\'']).replace("\\\"", "\""))
+    })
+}
+
+pub fn agent_from_toml(name: &str, text: &str, file: &str) -> AgentInfo {
+    AgentInfo {
+        name: name.to_string(),
+        title: toml_value(text, "display_name").unwrap_or_else(|| pretty(name)),
+        desc: toml_value(text, "description").unwrap_or_default(),
+        sub: toml_value(text, "agent_type").as_deref() == Some("subagent"),
+        file: file.to_string(),
+    }
+}
+
+fn agent_list(folder: &str) -> Vec<AgentInfo> {
+    let mut v = vec![AgentInfo { name: "explore".into(), title: "Explore".into(), desc: "Built in: searches and reads the codebase, never edits".into(), sub: true, file: String::new() }];
+    for d in [vibe_home().join("agents"), std::path::Path::new(folder).join(".vibe").join("agents")] {
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "toml")).collect();
+        files.sort();
+        for p in files {
+            let name = p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            if !v.iter().any(|a| a.name == name) {
+                v.push(agent_from_toml(&name, &std::fs::read_to_string(&p).unwrap_or_default(), &p.display().to_string()));
+            }
+        }
+    }
+    v
+}
+
+/// A name as a file name: lower case, words joined by "-", nothing else.
+pub fn slug(s: &str) -> String {
+    let t: String = s.trim().to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '-' }).collect();
+    t.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-")
+}
+
+/// A new agent file as Vibe reads it. `tools`: None = every tool.
+pub fn agent_toml(title: &str, desc: &str, sub: bool, tools: Option<&[&str]>, instructions: &str) -> String {
+    let q = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let mut t = format!("display_name = \"{}\"\ndescription = \"{}\"\nagent_type = \"{}\"\n", q(title), q(desc), if sub { "subagent" } else { "agent" });
+    if let Some(tools) = tools {
+        t += &format!("enabled_tools = [{}]\n", tools.iter().map(|x| format!("\"{x}\"")).collect::<Vec<_>>().join(", "));
+    }
+    t += &format!("instructions = \"\"\"\n{}\n\"\"\"\n", instructions.replace("\"\"\"", "\"\""));
+    t
+}
+
+/// The new-agent form: name, what it does, subagent or mode, its tools; written to ~/.vibe/agents.
+unsafe fn new_agent(hwnd: HWND) {
+    use crate::menu::Item;
+    let Some(title) = crate::dialog::ask_text(Some(hwnd), "New agent", "Its name, e.g. \"Test writer\".", "", "Next").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else { return };
+    let name = slug(&title);
+    let file = vibe_home().join("agents").join(format!("{name}.toml"));
+    if name.is_empty() || file.exists() {
+        crate::dialog::ask(Some(hwnd), "New agent", &format!("An agent called \u{201c}{name}\u{201d} exists already."), &["OK"], 0);
+        return;
+    }
+    let Some(desc) = crate::dialog::ask_text(Some(hwnd), "New agent", "What it does, in one line. Mistral reads this to decide when to use it.", "", "Next") else { return };
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let kind = crate::menu::pick(hwnd, vec![
+        Item { enabled: false, ..Item::new(99, 0, "How it is used") },
+        Item::new(1, 0, "Subagent\tMistral delegates tasks to it"),
+        Item::new(2, 0, "Mode\tYou switch to it in the Mode picker"),
+    ], pt.x, pt.y);
+    let Some(kind) = kind.filter(|k| *k == 1 || *k == 2) else { return };
+    const READ: [&str; 6] = ["read_file", "grep", "skill", "web_search", "web_fetch", "todo"];
+    const EDIT: [&str; 10] = ["read_file", "grep", "skill", "web_search", "web_fetch", "todo", "write_file", "edit", "bash", "ask_user_question"];
+    let tools = crate::menu::pick(hwnd, vec![
+        Item { enabled: false, ..Item::new(99, 0, "What it may do") },
+        Item::new(1, 0, "Read only\tRead, search, look things up"),
+        Item::new(2, 0, "Read and change\tAlso edit files and run commands"),
+        Item::new(3, 0, "Everything\tEvery tool, MCP servers too"),
+    ], pt.x, pt.y);
+    let tools: Option<&[&str]> = match tools { Some(1) => Some(&READ), Some(2) => Some(&EDIT), Some(3) => None, _ => return };
+    let text = agent_toml(&title, &desc, kind == 1, tools, "Describe how this agent works: what to do, in what order, and what to report back.");
+    let _ = std::fs::create_dir_all(file.parent().unwrap());
+    match std::fs::write(&file, text) {
+        Ok(_) => {
+            LOG.lock().unwrap().push(Entry::new(Kind::Info, format!("Created the {title} agent. Its instructions are open in your editor; new sessions can use it (or Restart Vibe).")));
+            open_file(&file.display().to_string());
+        }
+        Err(e) => LOG.lock().unwrap().push(Entry::new(Kind::Info, format!("Couldn't create the agent: {e}"))),
+    }
+    notify();
+}
+
+/// Give a subagent a task: Mistral delegates it with Vibe's task tool and reports back.
+unsafe fn run_agent(hwnd: HWND, name: &str) {
+    let Some(task) = crate::dialog::ask_text(Some(hwnd), &format!("Run the {name} agent"), "What should it do?", "", "Run").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else { return };
+    PAGE.store(0, Relaxed);
+    UI.with(|u| u.borrow_mut().stick = true);
+    send(format!("Use the task tool to delegate this to the \"{name}\" subagent, then tell me what it found:\n\n{task}"));
+}
+
+/// The + menu's "Run an agent": the subagents, then the task.
+unsafe fn pick_agent_to_run(hwnd: HWND) {
+    use crate::menu::Item;
+    let list: Vec<AgentInfo> = agent_list(&settings().folder).into_iter().filter(|a| a.sub).collect();
+    let mut items = vec![Item { enabled: false, ..Item::new(999, 0, "Run an agent") }];
+    items.extend(list.iter().enumerate().map(|(k, a)| Item::new(k as u32 + 1, 0, &format!("{}\t{}", a.title, a.desc.chars().take(48).collect::<String>()))));
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    if let Some(a) = crate::menu::pick_up(hwnd, items, pt.x - 12, pt.y - 14).and_then(|k| list.get((k as usize).wrapping_sub(1))) {
+        run_agent(hwnd, &a.name.clone());
+    }
+}
+
+// ---------- local MCP servers (config.toml) ----------
+
+/// Where each [[mcp_servers]] table starts and ends (line indexes, end exclusive), with its name.
+fn mcp_blocks(lines: &[&str]) -> Vec<(usize, usize, String)> {
+    let mut v = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].trim() == "[[mcp_servers]]" {
+            let mut j = i + 1;
+            while j < lines.len() && !(lines[j].trim_start().starts_with('[') && !lines[j].trim_start().starts_with("[mcp_servers.")) {
+                j += 1;
+            }
+            let name = lines[i..j].iter().find_map(|l| toml_value(l, "name")).unwrap_or_default();
+            v.push((i, j, name));
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    v
+}
+
+/// config.toml with a new server: a command line (stdio) or an http(s) address.
+pub fn mcp_add(toml: &str, name: &str, target: &str) -> String {
+    let q = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let block = if target.starts_with("http://") || target.starts_with("https://") {
+        format!("[[mcp_servers]]\nname = \"{}\"\ntransport = \"streamable-http\"\nurl = \"{}\"\n", q(name), q(target))
+    } else {
+        format!("[[mcp_servers]]\nname = \"{}\"\ntransport = \"stdio\"\ncommand = \"{}\"\n", q(name), q(target))
+    };
+    format!("{}\n\n{block}", toml.trim_end())
+}
+
+/// config.toml without the server `name` (None when it is not there).
+pub fn mcp_remove(toml: &str, name: &str) -> Option<String> {
+    let lines: Vec<&str> = toml.lines().collect();
+    let (a, b, _) = mcp_blocks(&lines).into_iter().find(|x| x.2 == name)?;
+    let mut out: Vec<&str> = lines[..a].to_vec();
+    out.extend_from_slice(&lines[b..]);
+    Some(out.join("\n").trim_end().to_string() + "\n")
+}
+
+/// config.toml with the server `name` switched off (`disabled = true`) or on.
+pub fn mcp_set_disabled(toml: &str, name: &str, off: bool) -> Option<String> {
+    let lines: Vec<&str> = toml.lines().collect();
+    let (a, b, _) = mcp_blocks(&lines).into_iter().find(|x| x.2 == name)?;
+    let mut block: Vec<String> = lines[a..b].iter().filter(|l| toml_value(l, "disabled").is_none()).map(|l| l.to_string()).collect();
+    if off {
+        let at = block.iter().position(|l| toml_value(l, "name").is_some()).map_or(1, |k| k + 1);
+        block.insert(at, "disabled = true".into());
+    }
+    let mut out: Vec<String> = lines[..a].iter().map(|l| l.to_string()).collect();
+    out.extend(block);
+    out.extend(lines[b..].iter().map(|l| l.to_string()));
+    Some(out.join("\n").trim_end().to_string() + "\n")
+}
+
+/// The servers switched off in config.toml.
+pub fn mcp_disabled(toml: &str) -> Vec<String> {
+    let lines: Vec<&str> = toml.lines().collect();
+    mcp_blocks(&lines).into_iter().filter(|(a, b, _)| lines[*a..*b].iter().any(|l| toml_value(l, "disabled").as_deref() == Some("true"))).map(|x| x.2).collect()
+}
+
+/// Change Vibe's config.toml (a copy of the old one is kept beside it), then restart Vibe so it applies.
+fn edit_config(f: impl FnOnce(&str) -> Option<String>) -> Result<(), String> {
+    let path = vibe_home().join("config.toml");
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let new = f(&old).ok_or("That server isn't in Vibe's config.toml.")?;
+    let _ = std::fs::write(path.with_file_name("config.toml.bak-mistral-code"), &old);
+    std::fs::write(&path, new).map_err(|e| e.to_string())?;
+    restart_vibe();
+    Ok(())
+}
+
+unsafe fn add_mcp(hwnd: HWND) {
+    let Some(target) = crate::dialog::ask_text(Some(hwnd), "Add an MCP server", "Its command line (e.g. npx -y @modelcontextprotocol/server-filesystem C:\\work) or its https:// address.", "", "Next").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else { return };
+    let guess = target.split(['/', ' ', '\\']).filter(|p| !p.is_empty() && !p.starts_with('-') && !p.contains(':')).last().unwrap_or("server").split('@').next().unwrap_or("server").replace("server-", "");
+    let Some(name) = crate::dialog::ask_text(Some(hwnd), "Add an MCP server", "A short name for it.", &slug(&guess), "Add").map(|s| slug(&s)).filter(|s| !s.is_empty()) else { return };
+    let exists = folder_connectors(&settings().folder).iter().any(|c| c.0 == name);
+    let r = if exists { Err(format!("There is a server called {name} already.")) } else { edit_config(|t| Some(mcp_add(t, &name, &target))) };
+    LOG.lock().unwrap().push(Entry::new(Kind::Info, match r { Ok(_) => format!("Added the {name} MCP server. Vibe is restarting to start it."), Err(e) => format!("Couldn't add it: {e}") }));
+    notify();
+}
+
+// ---------- Vibe's cloud connectors and loops (they need the open session) ----------
+
+/// connectors/list for the open session: (its id, Vibe's answer).
+static CLOUD: Mutex<Option<(String, serde_json::Value)>> = Mutex::new(None);
+/// loops/list for the open session: (its id, [(id, prompt, every n seconds)]).
+static LOOPS: Mutex<Option<(String, Vec<(String, String, u64)>)>> = Mutex::new(None);
+
+/// The open session, when Vibe has it loaded (cloud connectors and loops live in it).
+fn live_session() -> Option<String> {
+    settings().session.filter(|id| LOADED.lock().unwrap().contains(id))
+}
+
+/// Read cloud connectors and loops for the open session again, in the background (once per session
+/// unless `force`).
+fn fetch_abilities(force: bool) {
+    let Some(sid) = live_session() else { return };
+    let have = CLOUD.lock().unwrap().as_ref().is_some_and(|c| c.0 == sid) && LOOPS.lock().unwrap().as_ref().is_some_and(|c| c.0 == sid);
+    if have && !force {
+        return;
+    }
+    *CLOUD.lock().unwrap() = Some((sid.clone(), serde_json::json!({ "loading": true })));
+    std::thread::spawn(move || {
+        let c = call("_connectors/list", serde_json::json!({ "sessionId": sid })).unwrap_or_else(|e| serde_json::json!({ "error": e }));
+        *CLOUD.lock().unwrap() = Some((sid.clone(), c));
+        let l = call("_loops/list", serde_json::json!({ "sessionId": sid })).map(|r| loops_of(&r)).unwrap_or_default();
+        *LOOPS.lock().unwrap() = Some((sid, l));
+        notify();
+    });
+}
+
+pub fn loops_of(r: &serde_json::Value) -> Vec<(String, String, u64)> {
+    r["loops"].as_array().into_iter().flatten().filter_map(|l| Some((l["id"].as_str()?.to_string(), l["prompt"].as_str().unwrap_or("").to_string(), l["interval_seconds"].as_u64().unwrap_or(0)))).collect()
+}
+
+/// "every 10 min", "every 2 h" ...
+pub fn every(secs: u64) -> String {
+    match secs {
+        0 => "scheduled".into(),
+        s if s % 3600 == 0 => format!("every {} h", s / 3600),
+        s if s % 60 == 0 => format!("every {} min", s / 60),
+        s => format!("every {s} s"),
+    }
+}
+
+/// A cloud connector's state, in words.
+pub fn reach_label(c: &serde_json::Value) -> &'static str {
+    if c["enabled"] == false {
+        return "Off";
+    }
+    match c["reachability"].as_str().unwrap_or("") {
+        "connected" => "Connected",
+        "needs_auth" => "Needs sign-in",
+        "needs_setup" => "Needs setup by an admin",
+        "needs_connect" => "Not connected",
+        "unavailable" => "Unavailable",
+        _ => "Checking\u{2026}",
+    }
+}
+
+/// Act on a cloud connector: connect, sign in (opens the browser), turn on / off, check again.
+fn cloud_act(name: String, op: &'static str) {
+    let Some(sid) = live_session() else { return };
+    std::thread::spawn(move || {
+        let r = match op {
+            "auth" => call("_connectors/authUrl", serde_json::json!({ "sessionId": sid, "name": name })).map(|r| {
+                if let Some(u) = r["url"].as_str().filter(|u| safe_link(u)) {
+                    unsafe {
+                        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+                        windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &windows::core::HSTRING::from(u), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+                    }
+                }
+                serde_json::Value::Null
+            }),
+            "connect" => call("_connectors/connect", serde_json::json!({ "sessionId": sid, "name": name })),
+            "on" | "off" => call("_connectors/toggle", serde_json::json!({ "sessionId": sid, "name": name, "disabled": op == "off" })),
+            _ => call("_connectors/refresh", serde_json::json!({ "sessionId": sid, "names": [name] })),
+        };
+        match r {
+            Ok(v) if v["connectors"].is_array() => *CLOUD.lock().unwrap() = Some((sid, v)),
+            Ok(_) => {}
+            Err(e) => LOG.lock().unwrap().push(Entry::new(Kind::Info, format!("Connector {name}: {e}"))),
+        }
+        notify();
+    });
+}
+
+unsafe fn new_loop(hwnd: HWND) {
+    let Some(sid) = live_session() else {
+        crate::dialog::ask(Some(hwnd), "Scheduled loops", "Loops run inside a session: open one, or send a first message, then add the loop.", &["OK"], 0);
+        return;
+    };
+    let Some(interval) = crate::dialog::ask_text(Some(hwnd), "New loop", "How often it runs: e.g. 10m, 1h, 30s.", "10m", "Next").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else { return };
+    let Some(prompt) = crate::dialog::ask_text(Some(hwnd), "New loop", "What Mistral does each time (it runs in this session).", "", "Start").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else { return };
+    std::thread::spawn(move || {
+        if let Err(e) = call("_loops/create", serde_json::json!({ "sessionId": sid, "interval": interval, "prompt": prompt })) {
+            LOG.lock().unwrap().push(Entry::new(Kind::Info, format!("Couldn't start the loop: {e}")));
+        }
+        fetch_abilities(true);
+    });
+}
+
+/// New skill: a SKILL.md template in ~/.vibe/skills/<name>, opened to fill in.
+unsafe fn new_skill(hwnd: HWND) {
+    let Some(title) = crate::dialog::ask_text(Some(hwnd), "New skill", "Its name, e.g. \"release notes\". It becomes /release-notes.", "", "Next").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else { return };
+    let name = slug(&title);
+    let dir = vibe_home().join("skills").join(&name);
+    if dir.join("SKILL.md").exists() {
+        open_file(&dir.join("SKILL.md").display().to_string());
+        return;
+    }
+    let Some(desc) = crate::dialog::ask_text(Some(hwnd), "New skill", "When Mistral should use it, in one line.", "", "Create") else { return };
+    let text = format!("---\nname: {name}\ndescription: {}\n---\n\n# {title}\n\nSteps Mistral follows when this skill is used:\n\n1. \n", desc.trim());
+    let _ = std::fs::create_dir_all(&dir);
+    if std::fs::write(dir.join("SKILL.md"), text).is_ok() {
+        open_file(&dir.join("SKILL.md").display().to_string());
+        LOG.lock().unwrap().push(Entry::new(Kind::Info, format!("Created the /{name} skill. Fill in its steps in your editor; new sessions can use it.")));
+        notify();
+    }
+}
+
+/// Do what a page's button or row says.
+unsafe fn page_act(hwnd: HWND, a: PageAct) {
+    let say = |t: String| {
+        LOG.lock().unwrap().push(Entry::new(Kind::Info, t));
+        notify();
+    };
+    match a {
+        PageAct::Open(f) => open_file(&f),
+        PageAct::NewSkill => new_skill(hwnd),
+        PageAct::NewAgent => new_agent(hwnd),
+        PageAct::RunAgent(n) => run_agent(hwnd, &n),
+        PageAct::DeleteAgent(f) => {
+            let name = std::path::Path::new(&f).file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            if crate::dialog::ask(Some(hwnd), "Delete agent?", &format!("The {name} agent's file goes to the Recycle Bin."), &["Delete", "Cancel"], 1) == Some(0) {
+                use windows::Win32::UI::Shell::*;
+                let mut from: Vec<u16> = f.encode_utf16().collect();
+                from.extend([0, 0]);
+                let mut op = SHFILEOPSTRUCTW { hwnd, wFunc: FO_DELETE, pFrom: PCWSTR(from.as_ptr()), fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT).0 as u16, ..Default::default() };
+                let _ = SHFileOperationW(&mut op);
+            }
+        }
+        PageAct::AddMcp => add_mcp(hwnd),
+        PageAct::RemoveMcp(n) => {
+            if crate::dialog::ask(Some(hwnd), "Remove MCP server?", &format!("{n} is taken out of Vibe's config.toml (a copy of the old file is kept as config.toml.bak-mistral-code) and Vibe restarts."), &["Remove", "Cancel"], 1) == Some(0) {
+                if let Err(e) = edit_config(|t| mcp_remove(t, &n)) {
+                    say(format!("Couldn't remove {n}: {e}"));
+                }
+            }
+        }
+        PageAct::ToggleMcp(n, off) => {
+            if let Err(e) = edit_config(|t| mcp_set_disabled(t, &n, off)) {
+                say(format!("Couldn't change {n}: {e}"));
+            }
+        }
+        PageAct::Cloud(n, op) => cloud_act(n, op),
+        PageAct::CloudRefresh => fetch_abilities(true),
+        PageAct::NewLoop => new_loop(hwnd),
+        PageAct::DeleteLoop(id) => {
+            if let Some(sid) = live_session() {
+                std::thread::spawn(move || {
+                    if let Err(e) = call("_loops/delete", serde_json::json!({ "sessionId": sid, "loopId": id })) {
+                        LOG.lock().unwrap().push(Entry::new(Kind::Info, format!("Couldn't stop the loop: {e}")));
+                    }
+                    fetch_abilities(true);
+                });
+            }
+        }
+        PageAct::RestartVibe => restart_vibe(),
+    }
+}
+
+/// The Skills and connectors page (2) or the Agents and loops page (3), over `area`.
+unsafe fn draw_page(rt: &ID2D1RenderTarget, g: &Gfx, page: u8, area: D2D_RECT_F, cw: f32, hits: &mut Vec<(D2D_RECT_F, Act)>, hover: Option<Act>) -> windows::core::Result<()> {
     let b = |c: u32| rt.CreateSolidColorBrush(&rgb(c), None);
-    let (white, soft, dim) = (b(0xF0F0F0)?, b(0xC8C8C8)?, b(C_DIM)?);
+    let (white, soft, dim, red, green, amber) = (b(0xF0F0F0)?, b(0xC8C8C8)?, b(C_DIM)?, b(0xF0806F)?, b(0x6CCB8E)?, b(0xE8A33D)?);
     let txt = |s: &str, f: &IDWriteTextFormat, r: D2D_RECT_F, br: &ID2D1SolidColorBrush| rt.DrawText(&utf16(s), f, &r, br, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
     rt.FillRectangle(&area, &b(C_MAIN)?);
     hits.push((area, Act::PageBg));
     let folder = settings().folder;
-    let skills = skills(&folder);
-    let servers = folder_connectors(&folder);
-    let agents = agents(&folder);
-    let failed = MCP_FAILED.lock().unwrap().clone();
     let w = (area.right - area.left - 64.0).min(860.0);
     let x0 = ((area.left + cw) / 2.0 - w / 2.0).min(area.right - w - 16.0);
-    // everything's height, so the scroll stops at the end
-    let content = 110.0 + 44.0 + skills.len().max(1) as f32 * 52.0 + 30.0 + 44.0 + servers.len().max(1) as f32 * 40.0 + 30.0 + if agents.is_empty() { 0.0 } else { 44.0 + agents.len() as f32 * 40.0 };
     let scroll = {
         let mut s = PAGE_SCROLL.lock().unwrap();
-        *s = s.clamp(0.0, (content - (area.bottom - area.top) + 40.0).max(0.0));
+        *s = s.clamp(0.0, (*PAGE_H.lock().unwrap() - (area.bottom - area.top) + 40.0).max(0.0));
         *s
     };
     rt.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED);
-    let mut y = area.top + 54.0 - scroll;
+    let top0 = area.top + 48.0 - scroll;
+    let mut y = top0;
+    let mut acts: Vec<PageAct> = Vec::new();
+    let visible = |y: f32, h: f32| y + h > area.top && y < area.bottom;
+    // a button whose right edge is at `right`; returns its left edge
+    let mut button = |right: f32, y: f32, label: &str, primary: bool, a: PageAct, hits: &mut Vec<(D2D_RECT_F, Act)>, acts: &mut Vec<PageAct>| -> windows::core::Result<f32> {
+        let bw = measure(g, label) + 22.0;
+        let r = rect(right - bw, y, right, y + 28.0);
+        let act = Act::PageItem(acts.len());
+        acts.push(a);
+        if visible(r.top, 28.0) {
+            let hot = hover == Some(act);
+            rt.FillRoundedRectangle(&rrect(r, 7.0), &b(match (primary, hot) { (true, true) => 0xFFFFFF, (true, false) => 0xE8E8E8, (false, true) => 0x3A3A3A, (false, false) => 0x2C2C2C })?);
+            txt(label, &g.small, rect(r.left + 11.0, r.top, r.right, r.bottom), &if primary { b(0x141414)? } else { white.clone() });
+            hits.push((r, act));
+        }
+        Ok(r.left - 8.0)
+    };
+    // a section heading with its buttons at the right, and a hairline under it
     let title = g.dw.CreateTextFormat(w!("Georgia"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 25.0, w!("en-us"))?;
-    txt("Skills and connectors", &title, rect(x0, y, x0 + w, y + 36.0), &white);
-    txt(&format!("What Vibe can use in {}", folder), &g.small, rect(x0, y + 38.0, x0 + w, y + 58.0), &dim);
-    y += 86.0;
-    let mut files = Vec::new();
-    let row = |y: f32, h: f32, name: &str, sub: &str, right: &str, right_red: bool, act: Act, hits: &mut Vec<(D2D_RECT_F, Act)>| -> windows::core::Result<()> {
+    let (heading, sub) = if page == 3 { ("Agents and loops", "Agents Mistral can delegate to, and work it repeats on a schedule") } else { ("Skills and connectors", "What Mistral can use in this folder") };
+    txt(heading, &title, rect(x0, y, x0 + w, y + 36.0), &white);
+    txt(sub, &g.small, rect(x0, y + 38.0, x0 + w, y + 58.0), &dim);
+    y += 84.0;
+    let section = |y: &mut f32, name: &str, note: &str| -> windows::core::Result<()> {
+        txt(name, &g.head, rect(x0, *y + 2.0, x0 + w * 0.6, *y + 26.0), &white);
+        if !note.is_empty() {
+            txt(note, &g.small, rect(x0 + measure_side(g, name) + 16.0, *y + 2.0, x0 + w - 260.0, *y + 26.0), &dim);
+        }
+        *y += 36.0;
+        rt.FillRectangle(&rect(x0, *y - 4.0, x0 + w, *y - 3.0), &b(C_LINE)?);
+        *y += 4.0;
+        Ok(())
+    };
+    // a row: name, a line under it, a status at the right; clicking the row does `a`
+    let row = |y: f32, h: f32, name: &str, line: &str, status: &str, colour: &ID2D1SolidColorBrush, right_room: f32, a: Option<PageAct>, hits: &mut Vec<(D2D_RECT_F, Act)>, acts: &mut Vec<PageAct>| -> windows::core::Result<()> {
+        if !visible(y, h) {
+            if let Some(a) = a { acts.push(a); }
+            return Ok(());
+        }
         let r = rect(x0 - 10.0, y, x0 + w + 10.0, y + h - 4.0);
-        if hover == Some(act) {
-            rt.FillRoundedRectangle(&rrect(r, 8.0), &b(0x262626)?);
+        if let Some(a) = a {
+            let act = Act::PageItem(acts.len());
+            acts.push(a);
+            if hover == Some(act) {
+                rt.FillRoundedRectangle(&rrect(r, 8.0), &b(0x232323)?);
+            }
+            hits.push((r, act));
         }
-        hits.push((r, act));
-        txt(name, &g.side, rect(x0, y + 4.0, x0 + w - 120.0, y + 26.0), &white);
-        if !sub.is_empty() {
-            txt(sub, &g.small, rect(x0, y + 26.0, x0 + w - 120.0, y + 46.0), &soft);
+        let text_right = x0 + w - right_room;
+        // a row without a second line has its name in the middle
+        let ny = if line.is_empty() { y + (h - 4.0 - 22.0) / 2.0 } else { y + 5.0 };
+        txt(name, &g.side, rect(x0, ny, text_right, ny + 22.0), &white);
+        if !line.is_empty() {
+            txt(line, &g.small, rect(x0, y + 27.0, text_right, y + 47.0), &soft);
         }
-        if !right.is_empty() {
-            let rw = measure(g, right) + 4.0;
-            txt(right, &g.small, rect(x0 + w - rw, y + 4.0, x0 + w + 4.0, y + 26.0), &if right_red { b(0xF0806F)? } else { dim.clone() });
+        if !status.is_empty() {
+            let sw = measure(g, status) + 4.0;
+            txt(status, &g.small, rect(text_right - sw - 8.0, ny + 1.0, text_right, ny + 21.0), colour);
         }
         Ok(())
     };
-    // Skills
-    txt(&format!("Skills  {}", skills.len()), &g.head, rect(x0, y, x0 + w, y + 24.0), &white);
-    txt("Type / in the message box to use one", &g.small, rect(x0 + w - 260.0, y, x0 + w, y + 24.0), &dim);
-    y += 36.0;
-    rt.FillRectangle(&rect(x0, y - 6.0, x0 + w, y - 5.0), &b(C_LINE)?);
-    if skills.is_empty() {
-        txt("No skills yet. Put a folder with a SKILL.md in ~/.vibe/skills.", &g.small, rect(x0, y + 8.0, x0 + w, y + 30.0), &dim);
-        y += 52.0;
-    }
-    for (name, desc, file) in &skills {
-        let act = Act::PageItem(files.len());
-        files.push(file.clone());
-        if y > area.top - 60.0 && y < area.bottom {
-            row(y, 52.0, name, desc, "", false, act, hits)?;
-        }
-        y += 52.0;
-    }
-    y += 30.0;
-    // MCP servers
-    txt(&format!("Connectors (MCP servers)  {}", servers.len()), &g.head, rect(x0, y, x0 + w, y + 24.0), &white);
-    y += 36.0;
-    rt.FillRectangle(&rect(x0, y - 6.0, x0 + w, y - 5.0), &b(C_LINE)?);
-    let config = vibe_home().join("config.toml").display().to_string();
-    if servers.is_empty() {
-        txt("None set up. Add [[mcp_servers]] entries to Vibe's config.toml.", &g.small, rect(x0, y + 8.0, x0 + w, y + 30.0), &dim);
-        y += 40.0;
-    }
-    for (name, kind) in &servers {
-        let bad = failed.contains(name);
-        let act = Act::PageItem(files.len());
-        files.push(config.clone());
-        if y > area.top - 60.0 && y < area.bottom {
-            row(y, 40.0, name, "", if bad { "Failed to connect" } else { kind }, bad, act, hits)?;
-        }
-        y += 40.0;
-    }
-    y += 30.0;
-    if !agents.is_empty() {
-        txt(&format!("Custom agents  {}", agents.len()), &g.head, rect(x0, y, x0 + w, y + 24.0), &white);
-        y += 36.0;
-        rt.FillRectangle(&rect(x0, y - 6.0, x0 + w, y - 5.0), &b(C_LINE)?);
-        for (name, file) in &agents {
-            let act = Act::PageItem(files.len());
-            files.push(file.clone());
-            if y > area.top - 60.0 && y < area.bottom {
-                row(y, 40.0, name, "", "", false, act, hits)?;
+    if page == 3 {
+        // ---- agents ----
+        let list = agent_list(&folder);
+        let bl = button(x0 + w, y, "New agent", true, PageAct::NewAgent, hits, &mut acts)?;
+        let _ = bl;
+        section(&mut y, "Subagents", "Mistral hands them a task with its task tool")?;
+        for a in list.iter().filter(|a| a.sub) {
+            let mut right = x0 + w;
+            if visible(y, 52.0) {
+                if !a.file.is_empty() {
+                    right = button(right, y + 12.0, "Delete", false, PageAct::DeleteAgent(a.file.clone()), hits, &mut acts)?;
+                }
+                right = button(right, y + 12.0, "Run", true, PageAct::RunAgent(a.name.clone()), hits, &mut acts)?;
             }
+            row(y, 54.0, &a.title, &a.desc, if a.file.is_empty() { "Built in" } else { "" }, &dim, x0 + w - right, (!a.file.is_empty()).then(|| PageAct::Open(a.file.clone())), hits, &mut acts)?;
+            y += 54.0;
+        }
+        y += 24.0;
+        section(&mut y, "Modes", "Agents you switch to in the Mode picker")?;
+        let modes: Vec<&AgentInfo> = list.iter().filter(|a| !a.sub).collect();
+        if modes.is_empty() {
+            txt("None of your own yet. New agent > Mode makes one.", &g.small, rect(x0, y + 6.0, x0 + w, y + 28.0), &dim);
             y += 40.0;
+        }
+        for a in modes {
+            let mut right = x0 + w;
+            if visible(y, 52.0) {
+                right = button(right, y + 12.0, "Delete", false, PageAct::DeleteAgent(a.file.clone()), hits, &mut acts)?;
+            }
+            row(y, 54.0, &a.title, &a.desc, "", &dim, x0 + w - right, Some(PageAct::Open(a.file.clone())), hits, &mut acts)?;
+            y += 54.0;
+        }
+        y += 24.0;
+        // ---- loops ----
+        fetch_abilities(false);
+        let _ = button(x0 + w, y, "New loop", true, PageAct::NewLoop, hits, &mut acts)?;
+        section(&mut y, "Scheduled loops", "Mistral repeats a prompt in this session on a timer")?;
+        match (live_session(), LOOPS.lock().unwrap().clone()) {
+            (None, _) => {
+                txt("Open a session (or send a first message) to see and add its loops.", &g.small, rect(x0, y + 6.0, x0 + w, y + 28.0), &dim);
+                y += 40.0;
+            }
+            (Some(_), Some((_, l))) if !l.is_empty() => {
+                for (id, prompt, secs) in l {
+                    let right = if visible(y, 52.0) { button(x0 + w, y + 12.0, "Stop", false, PageAct::DeleteLoop(id.clone()), hits, &mut acts)? } else { x0 + w };
+                    row(y, 54.0, &prompt, &every(secs), "", &dim, x0 + w - right, None, hits, &mut acts)?;
+                    y += 54.0;
+                }
+            }
+            _ => {
+                txt("No loops in this session.", &g.small, rect(x0, y + 6.0, x0 + w, y + 28.0), &dim);
+                y += 40.0;
+            }
+        }
+    } else {
+        // ---- skills ----
+        let skills = skills(&folder);
+        let _ = button(x0 + w, y, "New skill", true, PageAct::NewSkill, hits, &mut acts)?;
+        section(&mut y, &format!("Skills  {}", skills.len()), "Type / in the message box to use one")?;
+        for (name, desc, file) in &skills {
+            row(y, 54.0, name, desc, "", &dim, 0.0, Some(PageAct::Open(file.clone())), hits, &mut acts)?;
+            y += 54.0;
+        }
+        y += 24.0;
+        // ---- cloud connectors ----
+        fetch_abilities(false);
+        let _ = button(x0 + w, y, "Check again", false, PageAct::CloudRefresh, hits, &mut acts)?;
+        section(&mut y, "Connectors", "Mistral's hosted integrations for your account")?;
+        let cloud = CLOUD.lock().unwrap().clone().filter(|c| Some(&c.0) == live_session().as_ref()).map(|c| c.1);
+        match (live_session(), cloud) {
+            (None, _) => {
+                txt("Open a session (or send a first message) to see your connectors.", &g.small, rect(x0, y + 6.0, x0 + w, y + 28.0), &dim);
+                y += 40.0;
+            }
+            (Some(_), Some(c)) if c["loading"] == true => {
+                txt("Reading your connectors\u{2026}", &g.small, rect(x0, y + 6.0, x0 + w, y + 28.0), &dim);
+                y += 40.0;
+            }
+            (Some(_), Some(c)) => {
+                if let Some(e) = c["error"].as_str() {
+                    txt(&format!("Vibe couldn't list connectors: {e}"), &g.small, rect(x0, y + 6.0, x0 + w, y + 28.0), &red);
+                    y += 40.0;
+                }
+                let list = c["connectors"].as_array().cloned().unwrap_or_default();
+                if list.is_empty() && c["error"].is_null() {
+                    txt("No connectors on your Mistral account.", &g.small, rect(x0, y + 6.0, x0 + w, y + 28.0), &dim);
+                    y += 40.0;
+                }
+                for k in list {
+                    let name = k["name"].as_str().unwrap_or("").to_string();
+                    let state = reach_label(&k);
+                    let tools = k["tools"].as_array().map_or(0, |t| t.len());
+                    let line = k["error"].as_str().map(String::from).unwrap_or_else(|| if tools > 0 { format!("{tools} tools") } else { String::new() });
+                    let rh = if line.is_empty() { 44.0 } else { 54.0 };
+                    let mut right = x0 + w;
+                    if visible(y, rh) {
+                        let (label, op) = match k["reachability"].as_str().unwrap_or("") {
+                            _ if k["enabled"] == false => ("Turn on", "on"),
+                            "needs_auth" => ("Sign in", "auth"),
+                            "needs_connect" => ("Connect", "connect"),
+                            _ => ("Turn off", "off"),
+                        };
+                        right = button(right, y + (rh - 32.0) / 2.0, label, label != "Turn off", PageAct::Cloud(name.clone(), op), hits, &mut acts)?;
+                    }
+                    let colour = match state { "Connected" => &green, "Off" | "Checking\u{2026}" => &dim, "Unavailable" => &red, _ => &amber };
+                    row(y, rh, &pretty(&name), &line, state, colour, x0 + w - right, Some(PageAct::Cloud(name.clone(), "refresh")), hits, &mut acts)?;
+                    y += rh;
+                }
+            }
+            (Some(_), None) => y += 40.0,
+        }
+        y += 24.0;
+        // ---- local MCP servers ----
+        let servers = folder_connectors(&folder);
+        let off = mcp_disabled(&std::fs::read_to_string(vibe_home().join("config.toml")).unwrap_or_default());
+        let failed = MCP_FAILED.lock().unwrap().clone();
+        let bl = button(x0 + w, y, "Add server", true, PageAct::AddMcp, hits, &mut acts)?;
+        let _ = button(bl, y, "Restart Vibe", false, PageAct::RestartVibe, hits, &mut acts)?;
+        section(&mut y, &format!("MCP servers  {}", servers.len()), "Programs on this PC that give Mistral tools")?;
+        for (name, kind) in &servers {
+            let is_off = off.contains(name);
+            let mut right = x0 + w;
+            if visible(y, 52.0) {
+                right = button(right, y + 12.0, "Remove", false, PageAct::RemoveMcp(name.clone()), hits, &mut acts)?;
+                right = button(right, y + 12.0, if is_off { "Turn on" } else { "Turn off" }, false, PageAct::ToggleMcp(name.clone(), !is_off), hits, &mut acts)?;
+            }
+            let (state, colour) = if is_off { ("Off", &dim) } else if failed.contains(name) { ("Failed to start", &red) } else { ("On", &green) };
+            row(y, 54.0, name, kind, state, colour, x0 + w - right, Some(PageAct::Open(vibe_home().join("config.toml").display().to_string())), hits, &mut acts)?;
+            y += 54.0;
         }
     }
     rt.PopAxisAlignedClip();
-    *PAGE_FILES.lock().unwrap() = files;
+    *PAGE_H.lock().unwrap() = y - top0 + 40.0;
+    *PAGE_ACTS.lock().unwrap() = acts;
     Ok(())
 }
 
@@ -5009,7 +6037,8 @@ unsafe fn gear_menu(hwnd: HWND) {
         7 => new_window(),
         8 => {
             crate::term::set_powershell(!crate::term::uses_powershell());
-            *CONSOLE.lock().unwrap() = None; // the next keystroke in the pane starts the chosen shell
+            CONSOLE.lock().unwrap().clear(); // the next keystroke in the pane starts the chosen shell
+            TERM_TAB.store(0, Relaxed);
         }
         9 => say("Keyboard shortcuts", "Enter  send\nShift+Enter  new line\nCtrl+Enter  queue while Mistral is working\nEsc  stop the reply (or turn down a waiting card)\n1-9  answer a waiting card\nUp (empty box)  edit your last message\nShift+Tab  switch mode\n/  commands and skills\n@  mention a file\nCtrl+F  find in the conversation\nCtrl+K  search sessions\nCtrl+N  new session\nCtrl+Up / Ctrl+Down  previous / next session\nCtrl+Shift+N  new window\nCtrl+,  settings\nCtrl+= / Ctrl+- / Ctrl+0  zoom\nRight-click a session  pin, rename, fork, archive\nRight-click a message  copy, edit, ask again"),
         10 => {
@@ -5233,6 +6262,7 @@ unsafe fn click_inner(hwnd: HWND, act: Act) {
                 Item::new(2, 0xE8B7, "Add folder"),
                 Item::new(3, 0xE943, "Slash commands"),
                 Item::new(4, 0xEA86, "Skills and connectors"),
+                Item::new(5, 0xE99A, "Run an agent..."),
             ];
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
@@ -5252,6 +6282,7 @@ unsafe fn click_inner(hwnd: HWND, act: Act) {
                     SendMessageW(e, WM_CHAR, Some(WPARAM('/' as usize)), Some(LPARAM(0)));
                 }
                 Some(4) => PAGE.store(2, Relaxed),
+                Some(5) => pick_agent_to_run(hwnd),
                 _ => {}
             }
         }
@@ -5265,17 +6296,19 @@ unsafe fn click_inner(hwnd: HWND, act: Act) {
                 notify();
                 return;
             };
-            let short = |d: &str| if d.chars().count() > 64 { format!("{}\u{2026}", d.chars().take(63).collect::<String>()) } else { d.to_string() };
             let mut items: Vec<Item> = Vec::new();
-            if id == "mode" {
-                items.push(Item { enabled: false, ..Item::new(999, 0, "Mode") });
-            }
-            items.extend(opts.iter().enumerate().map(|(k, (v, n, d))| Item::new(k as u32 + 1, 0, &if d.is_empty() { n.clone() } else { format!("{n}\t{}", short(d)) }).checked(*v == cur)));
+            let head = |t: &str| Item { enabled: false, ..Item::new(999, 0, t) };
+            items.push(head(match id { "model" => "Model", "thinking" => "Thinking", _ => "Mode" }));
+            // names only (Vibe's model descriptions are API ids); modes get one short line each
+            items.extend(opts.iter().enumerate().map(|(k, (v, n, _))| {
+                let label = if id == "mode" { format!("{n}\t{}", mode_help(v)) } else { n.clone() };
+                Item::new(k as u32 + 1, 0, label.trim_end_matches('\t')).checked(*v == cur)
+            }));
             let thinking = if id == "model" { config_of(&cfg, "thinking") } else { None };
             if let Some((tc, topts)) = &thinking {
-                let tname = topts.iter().find(|o| &o.0 == tc).map(|o| o.1.clone()).unwrap_or_default();
                 items.push(Item::sep());
-                items.push(Item { sub: topts.iter().enumerate().map(|(k, (v, n, _))| Item::new(100 + k as u32, 0, n).checked(v == tc)).collect(), ..Item::new(99, 0, &format!("Thinking\t{tname}")) });
+                items.push(head("Thinking"));
+                items.extend(topts.iter().enumerate().map(|(k, (v, n, _))| Item::new(100 + k as u32, 0, n).checked(v == tc)));
             }
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
@@ -5350,6 +6383,12 @@ unsafe fn click_inner(hwnd: HWND, act: Act) {
             }
         }
         Act::MemFold => _ = MEM_OPEN.fetch_xor(true, Relaxed),
+        // the Context rows that list their parts: Skills opens the Skills page, Memory files its list
+        Act::CtxPart(0) => {
+            *PAGE_SCROLL.lock().unwrap() = 0.0;
+            PAGE.store(2, Relaxed);
+        }
+        Act::CtxPart(1) => _ = MEM_OPEN.fetch_xor(true, Relaxed),
         Act::CtxPart(_) => {}
         Act::MemFile(k) => {
             if let Some(f) = MEM_LIST.lock().unwrap().get(k).cloned() {
@@ -5438,19 +6477,64 @@ unsafe fn click_inner(hwnd: HWND, act: Act) {
             session_menu(hwnd, i, false, cur.x - 8, cur.y + 14);
         }
         Act::SideToggle => {
-            SIDE_HIDDEN.fetch_xor(true, Relaxed);
+            // the sidebar slides away or back
+            let from = side();
+            let hidden = !SIDE_HIDDEN.fetch_xor(true, Relaxed);
+            *SIDE_ANIM.lock().unwrap() = Some((std::time::Instant::now(), from, if hidden { 0.0 } else { side_full() }));
+            animate(220);
             UI.with(|u| u.borrow_mut().items_key = None); // the conversation is laid out for the new width
             let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        Act::Suggest(k) => take_suggestion(k),
+        Act::Split(_) => {}
+        Act::Starter(k) => {
+            if let Some((_, _, text)) = STARTERS.get(k as usize) {
+                let e = HWND(EDIT.load(Relaxed) as *mut c_void);
+                let _ = SetWindowTextW(e, &windows::core::HSTRING::from(*text));
+                let n = text.encode_utf16().count();
+                SendMessageW(e, EM_SETSEL, Some(WPARAM(n)), Some(LPARAM(n as isize)));
+                let _ = SetFocus(Some(e));
+            }
         }
         Act::Skills => {
             *PAGE_SCROLL.lock().unwrap() = 0.0;
             PAGE.store(if PAGE.load(Relaxed) == 2 { 0 } else { 2 }, Relaxed);
         }
         Act::PageItem(k) => {
-            // a skill opens its SKILL.md, a connector Vibe's config, an agent its file
-            if let Some(f) = PAGE_FILES.lock().unwrap().get(k).cloned().filter(|f| !f.is_empty()) {
-                open_file(&f);
+            if let Some(a) = PAGE_ACTS.lock().unwrap().get(k).cloned() {
+                page_act(hwnd, a);
             }
+        }
+        Act::TermTab(k) => {
+            TERM_TAB.store(k, Relaxed);
+            UI.with(|u| u.borrow_mut().pane_scroll = f32::MAX);
+            let _ = SetFocus(Some(HWND(TEDIT.load(Relaxed) as *mut c_void)));
+        }
+        Act::TermNew => {
+            let n = CONSOLE.lock().unwrap().len();
+            TERM_TAB.store(n, Relaxed);
+            *TERM_DIR.lock().unwrap() = settings().folder;
+            term_send("");
+            UI.with(|u| u.borrow_mut().pane_scroll = f32::MAX);
+            let _ = SetFocus(Some(HWND(TEDIT.load(Relaxed) as *mut c_void)));
+        }
+        Act::TermClear => term_send(if crate::term::uses_powershell() { "Clear-Host\r" } else { "cls\r" }),
+        Act::TermCopy => crate::settings::copy_text(&term_text()),
+        Act::TermKill => {
+            let mut c = CONSOLE.lock().unwrap();
+            let k = TERM_TAB.load(Relaxed);
+            if k < c.len() {
+                c.remove(k); // its Drop ends the shell
+            }
+            TERM_TAB.store(k.min(c.len().saturating_sub(1)), Relaxed);
+            if c.is_empty() {
+                drop(c);
+                UI.with(|u| u.borrow_mut().pane = None);
+            }
+        }
+        Act::Agents => {
+            *PAGE_SCROLL.lock().unwrap() = 0.0;
+            PAGE.store(if PAGE.load(Relaxed) == 3 { 0 } else { 3 }, Relaxed);
         }
         Act::PageBg => {}
         Act::Tool(k) => {
@@ -5469,7 +6553,7 @@ unsafe fn click_inner(hwnd: HWND, act: Act) {
                         u.pane.is_some()
                     });
                     if open && k == 0 {
-                        if CONSOLE.lock().unwrap().is_none() {
+                        if CONSOLE.lock().unwrap().is_empty() {
                             *TERM_DIR.lock().unwrap() = folder.clone();
                             term_send(""); // start it so the prompt shows
                         }
@@ -5708,12 +6792,17 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 thread_local! { static BRT: HBRUSH = unsafe { CreateSolidBrush(COLORREF(0x1A1A1A)) }; }
                 return LRESULT(BRT.with(|b| b.0 as isize));
             }
-            SetBkColor(dc, COLORREF(C_LINE));
-            thread_local! { static BR: HBRUSH = unsafe { CreateSolidBrush(COLORREF(0x303030)) }; }
+            SetBkColor(dc, COLORREF(C_COMPOSER));
+            thread_local! { static BR: HBRUSH = unsafe { CreateSolidBrush(COLORREF(C_COMPOSER)) }; }
             return LRESULT(BR.with(|b| b.0 as isize));
         }
         WM_CC_DATA => {
             take_scanned(hwnd);
+            if let Some(t) = REFILL.lock().unwrap().take() {
+                let e = HWND(EDIT.load(Relaxed) as *mut c_void);
+                let _ = SetWindowTextW(e, &windows::core::HSTRING::from(t.replace('\n', "\r\n")));
+                let _ = SetFocus(Some(e));
+            }
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
         WM_MOUSEWHEEL => {
@@ -5746,6 +6835,54 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             SetTimer(Some(hwnd), T_GLIDE, 8, None);
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
+        WM_LBUTTONDOWN => {
+            let (x, y) = dips(lp);
+            if let Some(Act::Split(k)) = hit(x, y) {
+                DRAG.store(k as i32, Relaxed);
+                SetCapture(hwnd);
+            }
+        }
+        WM_SETCURSOR if (lp.0 & 0xFFFF) as u32 == HTCLIENT => {
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let _ = ScreenToClient(hwnd, &mut pt);
+            if DRAG.load(Relaxed) >= 0 || matches!(hit(pt.x as f32 / s, pt.y as f32 / s), Some(Act::Split(_))) {
+                SetCursor(LoadCursorW(None, IDC_SIZEWE).ok());
+                return LRESULT(1);
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        WM_TIMER if wp.0 == T_FRAME => {
+            if ANIM_UNTIL.lock().unwrap().is_none_or(|t| std::time::Instant::now() > t) {
+                *ANIM_UNTIL.lock().unwrap() = None;
+                let _ = KillTimer(Some(hwnd), T_FRAME);
+                *SIDE_ANIM.lock().unwrap() = None;
+                UI.with(|u| u.borrow_mut().items_key = None);
+            }
+            if SIDE_ANIM.lock().unwrap().is_some() {
+                UI.with(|u| u.borrow_mut().items_key = None);
+            }
+            place_edit(hwnd);
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        WM_MOUSEMOVE if DRAG.load(Relaxed) >= 0 => {
+            let (x, _) = dips(lp);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let k = DRAG.load(Relaxed);
+            let v = drag_to(k, x, rc.right as f32 / s);
+            match k {
+                0 => SIDE_PX.store(v.to_bits(), Relaxed),
+                1 => RIGHT_PX.store(v.to_bits(), Relaxed),
+                _ => {
+                    PANE_FULL.store(false, Relaxed);
+                    PANE_FRAC.store(v.to_bits(), Relaxed);
+                }
+            }
+            UI.with(|u| u.borrow_mut().items_key = None);
+            place_edit(hwnd);
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
         WM_MOUSEMOVE => {
             let (x, y) = dips(lp);
             let h = hit(x, y);
@@ -5772,6 +6909,12 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             UI.with(|u| u.borrow_mut().hover = None);
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
+        WM_LBUTTONUP if DRAG.load(Relaxed) >= 0 => {
+            DRAG.store(-1, Relaxed);
+            let _ = ReleaseCapture();
+            save_layout();
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
         WM_LBUTTONUP => {
             let (x, y) = dips(lp);
             match hit(x, y) {
@@ -5791,7 +6934,15 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 let _ = InvalidateRect(Some(hwnd), None, false);
             } else if let Some(text) = UI.with(|u| u.borrow().msgs.iter().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).map(|(_, t)| t.clone())) {
                 // right-click on a message: copy it, put it back in the box to change and send, or ask again
-                match menu(hwnd, &[("Copy", "copy"), ("Edit in message box", "edit"), ("Ask again", "again")], "").as_deref() {
+                // your own message, as Vibe knows it: it can be rewound to
+                let mid = LOG.lock().unwrap().iter().rev().find(|e| e.kind == Kind::User && e.text == text && !e.request_id.is_empty()).map(|e| e.request_id.clone());
+                let mut items = vec![("Copy", "copy"), ("Edit in message box", "edit"), ("Ask again", "again")];
+                if mid.is_some() && settings().session.is_some() && !BUSY.load(Relaxed) {
+                    items.push(("", ""));
+                    items.push(("Rewind to here\tUndo this message, what came after, and its file changes", "rewind"));
+                }
+                match menu(hwnd, &items, "").as_deref() {
+                    Some("rewind") => rewind(hwnd, mid.unwrap_or_default()),
                     Some("copy") => crate::settings::copy_text(&text),
                     Some("edit") => {
                         let e = HWND(EDIT.load(Relaxed) as *mut c_void);
@@ -5849,7 +7000,7 @@ fn place_file() -> std::path::PathBuf {
 pub unsafe fn show(inst: HINSTANCE) {
     let mut h = HWND(WIN.load(Relaxed) as *mut c_void);
     if h.is_invalid() {
-        let icon = LoadIconW(Some(inst), PCWSTR(1 as *const u16)).unwrap_or_default();
+        let icon = logo_icon(32).unwrap_or_default();
         let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst, lpszClassName: w!("shellbits_mistral"), hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), hIcon: icon, ..Default::default() };
         RegisterClassW(&wc);
         let Ok(w_) = CreateWindowExW(WINDOW_EX_STYLE(0), w!("shellbits_mistral"), w!("Mistral Code"), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 1400, 900, None, None, Some(inst), None) else { return };
@@ -5864,6 +7015,13 @@ pub unsafe fn show(inst: HINSTANCE) {
         let _ = DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const c_void, 4);
         let _ = DwmExtendFrameIntoClientArea(h, &MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 1, cyBottomHeight: 0 });
         let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+        // the mark in the title bar, taskbar and Alt+Tab
+        if let Some(i) = logo_icon(GetSystemMetrics(SM_CXSMICON).max(16) as u32) {
+            SendMessageW(h, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(i.0 as isize)));
+        }
+        if let Some(i) = logo_icon(48) {
+            SendMessageW(h, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(i.0 as isize)));
+        }
         place_edit(h);
     }
     crate::flyout::show_painted(h, SW_SHOW); // painted before it appears: never an empty frame
@@ -5899,6 +7057,7 @@ pub unsafe fn run(folder: Option<String>) -> windows::core::Result<()> {
     let f = start_folder(folder.as_deref(), cwd.as_deref(), exe_dir.as_deref(), saved.as_deref(), &home);
     set_settings(|s| s.folder = f);
     load_saved_config();
+    load_layout();
     if let Some(v) = std::fs::read_to_string(state_file("mistral-sessions.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) {
         *SESSIONS.lock().unwrap() = sessions_from_json(&v);
     }
@@ -5934,7 +7093,7 @@ pub unsafe fn snapshot(path: &str) -> windows::core::Result<()> {
     let want = std::env::var("MISTRAL_SESSION").unwrap_or_default().to_lowercase();
     let pick = sessions.iter().position(|s| !want.is_empty() && s.title.to_lowercase().contains(&want)).unwrap_or(0);
     *SESSIONS.lock().unwrap() = sessions.clone();
-    if let Some(first) = sessions.get(pick).cloned() {
+    if let Some(first) = sessions.get(pick).cloned().filter(|_| want != "none") {
         set_settings(|s| {
             s.folder = first.cwd.clone();
             s.session = Some(first.id.clone());
@@ -6144,6 +7303,78 @@ mod tests {
         let l = vec![SessionInfo { id: "a".into(), title: "T \"q\"".into(), cwd: "C:\\x".into(), modified: 5 }];
         let back = sessions_from_json(&serde_json::from_str(&sessions_json(&l).to_string()).unwrap());
         assert_eq!((back[0].id.as_str(), back[0].title.as_str(), back[0].cwd.as_str(), back[0].modified), ("a", "T \"q\"", "C:\\x", 5));
+    }
+
+    #[test]
+    fn suggestion_list_filters_as_you_type() {
+        let cmds: Vec<(String, String)> = [("clear", "New"), ("compact", "Shrink"), ("code-review", "Review"), ("debug", "Fix")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        let files = vec!["src/".to_string(), "src/main.rs".to_string(), "my notes.md".to_string()];
+        let (tok, v) = suggestions("/co", &cmds, &files).unwrap();
+        assert_eq!((tok.as_str(), v.iter().map(|x| x.0.as_str()).collect::<Vec<_>>()), ("/co", vec!["/compact", "/code-review"]));
+        assert!(suggestions("/co x", &cmds, &files).is_none()); // past the command: no list
+        assert!(suggestions("hello", &cmds, &files).is_none());
+        let (tok, v) = suggestions("look at @main", &cmds, &files).unwrap();
+        assert_eq!((tok.as_str(), v[0].0.as_str()), ("@main", "@src/main.rs"));
+        assert_eq!(complete("look at @main", "@main", "@src/main.rs"), "look at @src/main.rs ");
+        assert_eq!(complete("@my", "@my", "@my notes.md"), "@\"my notes.md\" ");
+        assert_eq!(complete("/co", "/co", "/compact"), "/compact ");
+    }
+
+    #[test]
+    fn mcp_servers_are_added_switched_and_removed_in_config() {
+        let base = "active_model = \"x\"\n\n[[mcp_servers]]\nname = \"fetch\"\ntransport = \"stdio\"\ncommand = \"uvx\"\nargs = [\"mcp-server-fetch\"]\n\n[tools.bash]\nallow = [\"echo\"]\n";
+        let added = mcp_add(base, "files", "npx -y @mcp/server-filesystem \"C:\\work\"");
+        assert!(added.contains("[[mcp_servers]]\nname = \"files\"\ntransport = \"stdio\"\ncommand = \"npx -y @mcp/server-filesystem \\\"C:\\\\work\\\"\"\n"));
+        assert_eq!(mcp_servers(&added).iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), ["fetch", "files"]);
+        let web = mcp_add(base, "web", "https://example.com/mcp");
+        assert!(web.contains("transport = \"streamable-http\"\nurl = \"https://example.com/mcp\""));
+        let off = mcp_set_disabled(&added, "fetch", true).unwrap();
+        assert_eq!(mcp_disabled(&off), vec!["fetch".to_string()]);
+        let on = mcp_set_disabled(&off, "fetch", false).unwrap();
+        assert!(mcp_disabled(&on).is_empty());
+        let gone = mcp_remove(&added, "fetch").unwrap();
+        assert!(!gone.contains("mcp-server-fetch") && gone.contains("[tools.bash]") && gone.contains("name = \"files\""));
+        assert!(mcp_remove(base, "nope").is_none());
+    }
+
+    #[test]
+    fn agent_files_round_trip() {
+        let t = agent_toml("Test writer", "Writes \"good\" tests", true, Some(&["read_file", "grep"]), "Be careful.");
+        let a = agent_from_toml("test-writer", &t, "f.toml");
+        assert_eq!((a.title.as_str(), a.desc.as_str(), a.sub), ("Test writer", "Writes \"good\" tests", true));
+        assert!(t.contains("enabled_tools = [\"read_file\", \"grep\"]") && t.contains("instructions = \"\"\"\nBe careful.\n\"\"\""));
+        assert!(!agent_from_toml("m", &agent_toml("M", "d", false, None, "x"), "").sub);
+        assert_eq!(slug("  Test Writer!! v2 "), "test-writer-v2");
+        assert_eq!((every(600), every(7200), every(45)), ("every 10 min".to_string(), "every 2 h".to_string(), "every 45 s".to_string()));
+        assert_eq!(reach_label(&json!({ "enabled": true, "reachability": "needs_auth" })), "Needs sign-in");
+        assert_eq!(reach_label(&json!({ "enabled": false, "reachability": "unknown" })), "Off");
+        assert_eq!(loops_of(&json!({ "loops": [{ "id": "l1", "prompt": "check CI", "interval_seconds": 600 }] })), vec![("l1".to_string(), "check CI".to_string(), 600)]);
+    }
+
+    #[test]
+    fn subagent_steps_carry_agent_task_and_answer() {
+        let mut log = Vec::new();
+        apply_update(&json!({ "sessionUpdate": "tool_call", "toolCallId": "t", "title": "task", "kind": "other", "status": "in_progress", "_meta": { "tool_name": "task", "agent": "explore", "task": "Find the config loader" } }), &mut log, false);
+        assert_eq!((log[0].agent.as_str(), log[0].task.as_str(), log[0].status.as_str()), ("explore", "Find the config loader", "in_progress"));
+        apply_update(&json!({ "sessionUpdate": "tool_call_update", "toolCallId": "t", "status": "completed", "_meta": { "agent": "explore", "turn_count": 4, "response": "It is in src/config.rs." } }), &mut log, false);
+        assert_eq!((log[0].status.as_str(), log[0].turns, log[0].result.as_str()), ("completed", 4, "It is in src/config.rs."));
+    }
+
+    #[test]
+    fn your_sent_message_learns_its_id_for_rewind() {
+        let mut log = vec![Entry::new(Kind::User, "hi")];
+        apply_update(&json!({ "sessionUpdate": "user_message_chunk", "messageId": "m1", "content": { "type": "text", "text": "hi" } }), &mut log, false);
+        assert_eq!((log.len(), log[0].request_id.as_str()), (1, "m1"));
+    }
+
+    #[test]
+    fn dividers_stay_within_reason() {
+        assert_eq!(drag_to(0, 120.0, 1400.0), 200.0);
+        assert_eq!(drag_to(0, 300.0, 1400.0), 300.0);
+        assert_eq!(drag_to(1, 1000.0, 1400.0), 400.0);
+        assert_eq!(drag_to(1, 1300.0, 1400.0), 260.0);
+        assert!((drag_to(2, 700.0, 1400.0) - 0.5).abs() < 1e-6);
+        assert_eq!(pretty("github_app"), "Github app");
     }
 
     #[test]
