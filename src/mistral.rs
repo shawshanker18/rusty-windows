@@ -651,9 +651,12 @@ pub fn apply_update(u: &serde_json::Value, log: &mut Vec<Entry>, replay: bool) -
                 STREAM_CHARS.fetch_add(t.len(), Relaxed);
             }
             let id = u["messageId"].as_str().unwrap_or("");
-            let same = log.last().is_some_and(|e| e.request_id == id && if thought { e.kind == Kind::Tool && e.tool == "Thinking" } else { e.kind == Kind::Assistant });
-            if same {
-                log.last_mut().unwrap().text.push_str(&t);
+            let mine = |e: &Entry| e.request_id == id && if thought { e.kind == Kind::Tool && e.tool == "Thinking" } else { e.kind == Kind::Assistant };
+            // a message keeps growing where it started, even when a note came in between (text that
+            // arrives just after Stop); without an id, only the last entry continues
+            let at = if id.is_empty() { log.last().filter(|e| mine(e)).map(|_| log.len() - 1) } else { log.iter().rposition(mine) };
+            if let Some(i) = at {
+                log[i].text.push_str(&t);
             } else {
                 let mut e = if thought { Entry { tool: "Thinking".into(), ..Entry::new(Kind::Tool, t) } } else { Entry::new(Kind::Assistant, t) };
                 e.request_id = id.to_string();
@@ -857,6 +860,20 @@ pub fn elicit_answer(p: &serde_json::Value, picks: &[String]) -> serde_json::Val
 
 // ======================= sessions =======================
 
+/// The session list as kept between runs (shown at once on the next start, then refreshed from Vibe).
+pub fn sessions_json(list: &[SessionInfo]) -> serde_json::Value {
+    serde_json::json!({ "sessions": list.iter().map(|s| serde_json::json!({ "sessionId": s.id, "title": s.title, "cwd": s.cwd, "updated": s.modified })).collect::<Vec<_>>() })
+}
+
+pub fn sessions_from_json(v: &serde_json::Value) -> Vec<SessionInfo> {
+    v["sessions"].as_array().into_iter().flatten().filter_map(|s| Some(SessionInfo {
+        id: s["sessionId"].as_str()?.to_string(),
+        title: s["title"].as_str().unwrap_or("").to_string(),
+        cwd: s["cwd"].as_str().unwrap_or("").to_string(),
+        modified: s["updated"].as_u64().unwrap_or(0),
+    })).collect()
+}
+
 /// session/list's answer -> the sidebar's sessions.
 pub fn sessions_of(r: &serde_json::Value) -> Vec<SessionInfo> {
     r["sessions"].as_array().into_iter().flatten().filter_map(|s| Some(SessionInfo {
@@ -918,6 +935,15 @@ fn load_session(id: &str, folder: &str, show: bool) -> Result<(), String> {
         took_session(&r);
     }
     Ok(())
+}
+
+/// A session Vibe has open (fork and delete need that), opened quietly when it is not.
+fn ready(id: &str, cwd: &str) -> Result<(), String> {
+    ensure_acp()?;
+    if LOADED.lock().unwrap().iter().any(|x| x == id) {
+        return Ok(());
+    }
+    load_session(id, cwd, false)
 }
 
 /// The open session, ready for a message: started now if new, opened again if Vibe restarted.
@@ -1012,7 +1038,7 @@ pub enum Pane {
 /// the sidebar.
 static PANE_FULL: AtomicBool = AtomicBool::new(false);
 fn pane_target(cw: f32) -> f32 {
-    if PANE_FULL.load(Relaxed) { (cw - side() - 1.0).max(300.0) } else { (cw * 0.5).round().max(300.0) }
+    if PANE_FULL.load(Relaxed) { (cw - side() - 381.0).max((cw * 0.5).round()).max(300.0) } else { (cw * 0.5).round().max(300.0) }
 }
 fn pane_w(cw: f32) -> f32 {
     let w = pane_target(cw);
@@ -1946,6 +1972,7 @@ fn send(text: String) {
         let mut sid = None;
         let r = ensure_session().and_then(|id| {
             sid = Some(id.clone());
+            PROMPTED.lock().unwrap().push(id.clone());
             request("session/prompt", serde_json::json!({ "sessionId": id, "prompt": content }))
         });
         BUSY.store(false, Relaxed);
@@ -1957,6 +1984,7 @@ fn send(text: String) {
                     "max_tokens" => Some("The reply reached its length limit.".to_string()),
                     "max_turn_requests" => Some("Stopped after the most steps one reply may take. Say \"continue\" to go on.".to_string()),
                     "refusal" => Some("Mistral declined to answer that.".to_string()),
+                    "cancelled" => Some("Interrupted. Tell Mistral what to do instead.".to_string()),
                     _ => None,
                 },
                 Err(e) => Some(format!("Vibe couldn't answer: {e}")),
@@ -2072,8 +2100,7 @@ fn interrupt() {
     for i in waiting {
         answer(i, false);
     }
-    LOG.lock().unwrap().push(Entry::new(Kind::Info, "Interrupted. Tell Mistral what to do instead."));
-    notify();
+    notify(); // the note comes when Vibe ends the turn, after whatever it was still writing
 }
 // ======================= UI state =======================
 
@@ -2235,8 +2262,11 @@ unsafe fn make_gfx(hwnd: Option<HWND>) -> windows::core::Result<Gfx> {
         }
     };
     let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+    // as Chromium draws text (the Claude app's look): ClearType at the system's gamma and pixel layout,
+    // natural symmetric rendering, with stronger contrast so thin stems stay solid at 100% scaling
     if let Ok(sys) = dw.CreateRenderingParams() {
-        rt.SetTextRenderingParams(&sys);
+        let p = dw.CreateCustomRenderingParams(sys.GetGamma(), sys.GetEnhancedContrast().max(1.0), sys.GetClearTypeLevel(), sys.GetPixelGeometry(), DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC);
+        if let Ok(p) = p { rt.SetTextRenderingParams(&p) } else { rt.SetTextRenderingParams(&sys) }
     }
     rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE); // opaque target: Windows' own ClearType
     let fmt = |name: PCWSTR, size: f32, weight: DWRITE_FONT_WEIGHT, wrap: bool| -> windows::core::Result<IDWriteTextFormat> {
@@ -2249,7 +2279,7 @@ unsafe fn make_gfx(hwnd: Option<HWND>) -> windows::core::Result<Gfx> {
         }
         Ok(t)
     };
-    let ui = w!("Segoe UI Variable Text"); // Windows 11's own UI font (DirectWrite falls back to Segoe UI)
+    let ui = w!("Segoe UI"); // what Chromium's system-ui is on Windows
     let n = DWRITE_FONT_WEIGHT_NORMAL;
     let icon = fmt(w!("Segoe Fluent Icons"), 16.0, n, false)?;
     icon.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
@@ -2860,15 +2890,13 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     // ---- sidebar ----
     rt.FillRectangle(&rect(0.0, 0.0, side(), ch), &b(C_SIDE)?);
     rt.FillRectangle(&rect(side(), 0.0, side() + 1.0, ch), &b(C_LINE)?);
-    for (k, name) in ["align-left", "panel-left", "chevron-left", "chevron-right"].iter().enumerate() {
-        let r = rect(12.0 + k as f32 * 30.0, 4.0, 40.0 + k as f32 * 30.0, 32.0);
-        if k == 1 {
-            if hov(Act::SideToggle) {
-                rt.FillRoundedRectangle(&rrect(r, 5.0), &b(C_HOVER)?);
-            }
-            hits.push((r, Act::SideToggle));
+    {
+        let r = rect(12.0, 4.0, 40.0, 32.0);
+        if hov(Act::SideToggle) {
+            rt.FillRoundedRectangle(&rrect(r, 5.0), &b(C_HOVER)?);
         }
-        lucide(rt, name, r, 18.0, if k == 3 { &dim } else { &white }); // the app's are white and 18 px
+        hits.push((r, Act::SideToggle));
+        lucide(rt, "panel-left", r, 18.0, &white);
     }
     // hidden sidebar: everything below its buttons is clipped away (and its click zones dropped below)
     let hits_before_side = hits.len();
@@ -2934,7 +2962,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             let unseen = seen_at(&sessions[i].id).is_some_and(|s| sessions[i].modified > s + 5);
             let dot = if now_s.saturating_sub(sessions[i].modified) < 90 { Some(0x8A8A8A) } else if unseen { Some(0x257DE0) } else { None };
             let tx = if name == "Pinned" {
-                lucide(rt, "code-xml", rect(18.0, y, 36.0, y + 32.0), 15.0, &soft);
+                lucide(rt, "message-circle", rect(18.0, y, 36.0, y + 32.0), 15.0, &soft);
                 44.0
             } else {
                 18.0
@@ -3016,6 +3044,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         rt.FillRoundedRectangle(&rrect(gear, 4.0), &b(0x2A2A2A)?);
     }
     lucide(rt, "settings", rect(226.0, fy - 14.0, 254.0, fy + 14.0), 19.0, &white);
+    hits.push((rect(8.0, fy - 16.0, gear.left - 4.0, fy + 16.0), Act::Gear));
     hits.push((gear, Act::Gear));
 
     rt.PopAxisAlignedClip();
@@ -3105,18 +3134,10 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             Pane::Diff if !DIFF_FILES.lock().unwrap().is_empty() => format!("{}  \u{2192}  working tree", DIFF_REPO.lock().unwrap().1),
             Pane::Diff => "Changes".to_string(),
             Pane::Terminal => "Terminal".to_string(),
-            Pane::Preview => "Preview".to_string(),
+            Pane::Preview => "Local servers".to_string(),
             Pane::Settings => "Settings".to_string(),
         };
-        if matches!(pane, Pane::Terminal | Pane::Preview) {
-            // the app shows these as a tab strip: the tab's name, then +
-            let tab = if pane == Pane::Terminal { "Terminal" } else { "New tab" };
-            let tw = measure_side(g, tab);
-            txt(tab, &g.side, rect(x + 20.0, TOP + 8.0, cw - 48.0, TOP + 36.0), &white);
-            lucide(rt, "plus", rect(x + 32.0 + tw, TOP + 12.0, x + 52.0 + tw, TOP + 32.0), 16.0, &white);
-        } else {
-            txt(&title, &g.side, rect(x + 17.0, TOP + 8.0, cw - 48.0, TOP + 36.0), &white);
-        }
+        txt(&title, &g.side, rect(x + 17.0, TOP + 8.0, cw - 80.0, TOP + 36.0), &white);
         let close = rect(cw - 40.0, TOP + 8.0, cw - 12.0, TOP + 36.0);
         if hov(Act::PaneClose) {
             rt.FillRoundedRectangle(&rrect(close, 5.0), &b(C_HOVER)?);
@@ -3284,15 +3305,17 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             Pane::Preview => {
                 // the app previews a running dev server; here: the local servers, click opens one
                 let servers = if DETECTED.load(Relaxed) { SERVERS.lock().unwrap().clone() } else { Vec::new() };
-                // the app's address row: back, forward, reload, the address box
-                lucide(rt, "chevron-left", rect(x + 12.0, top, x + 30.0, top + 30.0), 15.0, &dim);
-                lucide(rt, "chevron-right", rect(x + 36.0, top, x + 54.0, top + 30.0), 15.0, &dim);
-                lucide(rt, "rotate-cw", rect(x + 60.0, top, x + 78.0, top + 30.0), 14.0, &soft);
-                rt.FillRoundedRectangle(&rrect(rect(x + 86.0, top + 2.0, cw - 44.0, top + 28.0), 6.0), &b(0x2A2A2A)?);
-                txt("Type a URL", &g.small, rect(x + 98.0, top + 2.0, cw - 50.0, top + 28.0), &dim);
-                rt.FillRectangle(&rect(x + 1.0, top + 36.0, cw, top + 37.0), &b(C_LINE)?);
-                let top = top + 44.0;
-                if servers.is_empty() {
+                // servers listening on this PC; a row opens it in your browser
+                txt("Click one to open it in your browser.", &g.small, rect(x + 17.0, top, cw - 120.0, top + 28.0), &soft);
+                let rr = rect(cw - 104.0, top + 1.0, cw - 14.0, top + 27.0);
+                rt.FillRoundedRectangle(&rrect(rr, 6.0), &b(if hov(Act::PaneUp) { 0x3A3A3A } else { 0x2A2A2A })?);
+                lucide(rt, "rotate-cw", rect(rr.left + 6.0, rr.top, rr.left + 24.0, rr.bottom), 13.0, &soft);
+                txt("Refresh", &g.small, rect(rr.left + 28.0, rr.top, rr.right, rr.bottom), &white);
+                hits.push((rr, Act::PaneUp));
+                let top = top - 8.0;
+                if servers.is_empty() && DETECTED.load(Relaxed) {
+                    txt("Nothing is listening yet. Start your app's dev server, then Refresh.", &g.small, rect(x + 17.0, top + 52.0, cw - 16.0, top + 76.0), &dim);
+                } else if servers.is_empty() {
                     // the app's empty page
                     let cx = (x + cw) / 2.0;
                     let my = (top + bot) / 2.0 + 120.0;
@@ -3486,6 +3509,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             // the app's heading: "Connectors >", and how many need signing in again at the right
             let hw = measure(g, "Connectors");
             lucide(rt, "chevron-right", rect(x + 21.0 + hw, py + 13.0, x + 35.0 + hw, py + 33.0), 12.0, &white);
+            hits.push((rect(x + 12.0, py + 10.0, x + 40.0 + hw, py + 36.0), Act::Skills));
             if redo > 0 {
                 let t = format!("{redo} failed");
                 txt(&t, &g.small, rect(cw - 16.0 - measure(g, &t) - 2.0, py + 12.0, cw - 8.0, py + 34.0), &soft);
@@ -4519,7 +4543,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             return LRESULT(0);
         }
     }
-    if msg == WM_KEYDOWN && wp.0 == VK_ESCAPE.0 as usize && !BUSY.load(Relaxed) {
+    if msg == WM_KEYDOWN && wp.0 == VK_ESCAPE.0 as usize {
         if let Some(i) = waiting() {
             answer(i, false);
             return LRESULT(0);
@@ -4880,8 +4904,10 @@ unsafe fn session_menu(hwnd: HWND, i: usize, title: bool, x: i32, y: i32) {
         }
         5 => {
             // a copy of the conversation under a new id, opened here
+            LOG.lock().unwrap().push(Entry::new(Kind::Info, format!("Forking \u{201c}{}\u{201d}\u{2026}", s.title)));
+            notify();
             std::thread::spawn(move || {
-                match call("session/fork", serde_json::json!({ "sessionId": s.id, "cwd": s.cwd, "mcpServers": [] })) {
+                match ready(&s.id, &s.cwd).and_then(|_| call("session/fork", serde_json::json!({ "sessionId": s.id, "cwd": s.cwd, "mcpServers": [] }))) {
                     Ok(r) => {
                         let Some(new) = r["sessionId"].as_str().map(String::from) else { return };
                         let title = format!("{} (fork)", s.title);
@@ -4901,7 +4927,7 @@ unsafe fn session_menu(hwnd: HWND, i: usize, title: bool, x: i32, y: i32) {
         }
         8 => {
             if crate::dialog::ask(Some(hwnd), "Delete session?", &format!("\u{201c}{}\u{201d} is deleted from Vibe, with its history. This can't be undone.", s.title), &["Delete", "Cancel"], 1) == Some(0) {
-                std::thread::spawn(move || match call("_session/delete", serde_json::json!({ "sessionId": s.id })) {
+                std::thread::spawn(move || match ready(&s.id, &s.cwd).and_then(|_| call("_session/delete", serde_json::json!({ "sessionId": s.id }))) {
                     Ok(_) => {
                         if settings().session.as_deref() == Some(s.id.as_str()) {
                             new_session(None);
@@ -5043,9 +5069,28 @@ fn new_session(folder: Option<String>) {
     notify();
 }
 
+/// Sessions that had a message sent from this window since the list was last read.
+static PROMPTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// A fresh list in the order the shown one had: Vibe moves a session's time when it is only opened,
+/// which made rows jump under the pointer. Only sessions given a message here (or new ones) move up.
+pub fn stable_order(old: &[SessionInfo], mut new: Vec<SessionInfo>, prompted: &[String]) -> Vec<SessionInfo> {
+    if !old.is_empty() {
+        for s in new.iter_mut() {
+            if let Some(o) = old.iter().find(|o| o.id == s.id).filter(|_| !prompted.contains(&s.id)) {
+                s.modified = o.modified;
+            }
+        }
+    }
+    new.sort_by(|a, b| b.modified.cmp(&a.modified));
+    new
+}
+
 /// A session list read in the background replaces the shown one here, on the window's thread.
 unsafe fn take_scanned(hwnd: HWND) {
     if let Some(list) = SCANNED.lock().unwrap().take() {
+        let list = stable_order(&SESSIONS.lock().unwrap(), list, &std::mem::take(&mut *PROMPTED.lock().unwrap()));
+        let _ = std::fs::write(state_file("mistral-sessions.json"), sessions_json(&list).to_string());
         *SESSIONS.lock().unwrap() = list;
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
@@ -5092,11 +5137,13 @@ unsafe fn click_inner(hwnd: HWND, act: Act) {
             }
         }
         Act::Search => {
-            // type in the box, then click Search to filter the sessions (empty box clears it)
-            let e = HWND(EDIT.load(Relaxed) as *mut c_void);
-            let q = edit_text(e);
-            let _ = SetWindowTextW(e, w!(""));
-            UI.with(|u| u.borrow_mut().filter = q);
+            // a filter on: Search clears it; else it asks what to look for (session titles)
+            if UI.with(|u| !u.borrow().filter.is_empty()) {
+                UI.with(|u| u.borrow_mut().filter.clear());
+            } else if let Some(q) = crate::dialog::ask_text(Some(hwnd), "Search sessions", "Shows the sessions whose title has this. Click Search again to show all.", "", "Search") {
+                UI.with(|u| u.borrow_mut().filter = q.trim().to_string());
+                UI.with(|u| u.borrow_mut().side_scroll = 0.0);
+            }
         }
         Act::Session(i) => {
             let Some(info) = SESSIONS.lock().unwrap().get(i).cloned() else { return };
@@ -5432,7 +5479,7 @@ unsafe fn click_inner(hwnd: HWND, act: Act) {
                         place_edit(hwnd);
                     }
                     if open && k == 2 {
-                        DETECTED.store(false, Relaxed);
+                        DETECTED.store(true, Relaxed);
                         load_servers();
                     }
                 }
@@ -5463,7 +5510,7 @@ unsafe fn click_inner(hwnd: HWND, act: Act) {
                     let plan = config_value("mode") == "planner";
                     let items = vec![
                         Item::new(2, 0xE9D5, "Plan first (read-only)").checked(plan),
-                        Item::new(6, 0xE73E, "Trust this folder	Load its AGENTS.md, skills, config").checked(!UNTRUSTED.load(Relaxed) && settings().session.is_some()),
+                        Item { enabled: settings().session.is_some(), ..Item::new(6, 0xE73E, "Trust this folder	Load its AGENTS.md, skills, config") },
                         Item::sep(),
                         Item::new(3, 0xE7E8, "Keep computer awake\tOnly for this session").checked(awake),
                         Item::sep(),
@@ -5483,7 +5530,7 @@ unsafe fn click_inner(hwnd: HWND, act: Act) {
                             let _ = windows::Win32::System::Power::SetThreadExecutionState(flags);
                         }
                         Some(4) => refresh_sessions(),
-                        Some(6) if UNTRUSTED.load(Relaxed) => click_inner(hwnd, Act::Trust(0)),
+                        Some(6) => click_inner(hwnd, Act::Trust(0)),
                         Some(5) => restart_vibe(),
                         _ => {}
                     }
@@ -5655,6 +5702,11 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 SetBkColor(dc, COLORREF(0x232323));
                 thread_local! { static BRF: HBRUSH = unsafe { CreateSolidBrush(COLORREF(0x232323)) }; }
                 return LRESULT(BRF.with(|b| b.0 as isize));
+            }
+            if lp.0 == TEDIT.load(Relaxed) {
+                SetBkColor(dc, COLORREF(0x1A1A1A));
+                thread_local! { static BRT: HBRUSH = unsafe { CreateSolidBrush(COLORREF(0x1A1A1A)) }; }
+                return LRESULT(BRT.with(|b| b.0 as isize));
             }
             SetBkColor(dc, COLORREF(C_LINE));
             thread_local! { static BR: HBRUSH = unsafe { CreateSolidBrush(COLORREF(0x303030)) }; }
@@ -5830,7 +5882,7 @@ pub fn start_folder(arg: Option<&str>, cwd: Option<&str>, exe_dir: Option<&str>,
     if let Some(a) = arg.filter(|a| std::path::Path::new(a).is_dir()) {
         return std::path::absolute(a).map(|p| p.display().to_string()).unwrap_or_else(|_| a.to_string());
     }
-    cwd.filter(usable).or(saved.map(str::trim).filter(|s| std::path::Path::new(s).is_dir())).unwrap_or(home).to_string()
+    cwd.filter(usable).filter(|c| !c.eq_ignore_ascii_case(home)).or(saved.map(str::trim).filter(|s| std::path::Path::new(s).is_dir())).unwrap_or(home).to_string()
 }
 
 /// `shellbits --mistral [folder]`, or this program renamed mistral-code.exe: the window on its own
@@ -5847,6 +5899,9 @@ pub unsafe fn run(folder: Option<String>) -> windows::core::Result<()> {
     let f = start_folder(folder.as_deref(), cwd.as_deref(), exe_dir.as_deref(), saved.as_deref(), &home);
     set_settings(|s| s.folder = f);
     load_saved_config();
+    if let Some(v) = std::fs::read_to_string(state_file("mistral-sessions.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) {
+        *SESSIONS.lock().unwrap() = sessions_from_json(&v);
+    }
     if config_value("mode") == "auto-approve" {
         set_current(&mut CONFIG.lock().unwrap(), "mode", "accept-edits"); // never unasked
     }
@@ -5968,6 +6023,16 @@ mod tests {
     }
 
     #[test]
+    fn text_after_stop_joins_its_message() {
+        let mut log = Vec::new();
+        let up = |t: &str| json!({ "sessionUpdate": "agent_message_chunk", "messageId": "a1", "content": { "type": "text", "text": t } });
+        apply_update(&up("The keeper"), &mut log, false);
+        log.push(Entry::new(Kind::Info, "a note"));
+        apply_update(&up(" slept."), &mut log, false);
+        assert_eq!((log.len(), log[0].text.as_str()), (2, "The keeper slept."));
+    }
+
+    #[test]
     fn your_message_comes_from_history_only() {
         let mut log = Vec::new();
         let u = json!({ "sessionUpdate": "user_message_chunk", "messageId": "u1", "content": { "type": "text", "text": "hi" } });
@@ -6064,8 +6129,27 @@ mod tests {
     }
 
     #[test]
+    fn opening_a_session_does_not_reorder_the_list() {
+        let s = |id: &str, m: u64| SessionInfo { id: id.into(), title: id.into(), cwd: String::new(), modified: m };
+        let ids = |v: Vec<SessionInfo>| v.into_iter().map(|x| x.id).collect::<Vec<_>>();
+        let old = vec![s("a", 20), s("b", 10)];
+        // Vibe moved b's time because it was opened: the order stays
+        assert_eq!(ids(stable_order(&old, vec![s("a", 20), s("b", 30)], &[])), ["a", "b"]);
+        // b had a message here: it moves up; a new session comes in by its own time
+        assert_eq!(ids(stable_order(&old, vec![s("a", 20), s("b", 30), s("c", 25)], &["b".into()])), ["b", "c", "a"]);
+    }
+
+    #[test]
+    fn session_cache_round_trips() {
+        let l = vec![SessionInfo { id: "a".into(), title: "T \"q\"".into(), cwd: "C:\\x".into(), modified: 5 }];
+        let back = sessions_from_json(&serde_json::from_str(&sessions_json(&l).to_string()).unwrap());
+        assert_eq!((back[0].id.as_str(), back[0].title.as_str(), back[0].cwd.as_str(), back[0].modified), ("a", "T \"q\"", "C:\\x", 5));
+    }
+
+    #[test]
     fn start_folder_order() {
         let home = std::env::temp_dir().display().to_string();
+        assert_eq!(start_folder(None, Some(&home), None, Some("C:\\Windows"), &home), "C:\\Windows"); // from the shortcut
         assert_eq!(start_folder(None, Some("C:\\Windows\\System32"), None, None, &home), home);
         assert_eq!(start_folder(None, Some("C:\\Windows"), None, None, &home), "C:\\Windows");
         assert_eq!(start_folder(None, Some("C:\\Windows"), Some("c:\\windows"), Some("C:\\"), &home), "C:\\");
