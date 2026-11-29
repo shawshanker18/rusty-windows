@@ -614,6 +614,7 @@ fn restart_vibe() {
         stop_acp();
         BUSY.store(false, Relaxed);
         MCP_FAILED.lock().unwrap().clear();
+        *MCP_LIVE.lock().unwrap() = None;
         let r = ensure_acp();
         if let Some(id) = settings().session {
             let _ = load_session(&id, &settings().folder, false);
@@ -1857,6 +1858,157 @@ fn folder_connectors(folder: &str) -> Vec<(String, String)> {
         }
     }
     v
+}
+
+/// How each local MCP server's start went, by name: (0 starting, 1 answered, 2 failed; why).
+/// The app starts each one the way Vibe does and sends MCP's `initialize`: Vibe only speaks up
+/// about a server when it fails, and only once a session loads its tools.
+static MCP_LIVE: Mutex<Option<(String, std::collections::HashMap<String, (u8, String)>)>> = Mutex::new(None);
+
+/// The way Vibe starts each stdio server in a config.toml: (name, program and arguments, seconds it may take).
+pub fn mcp_launch(toml: &str) -> Vec<(String, Vec<String>, u64)> {
+    // the strings in a TOML value: "basic" (with \\ \" \n \t escapes) and 'literal'
+    fn strings(v: &str) -> Vec<String> {
+        let (mut out, mut it) = (Vec::new(), v.chars().peekable());
+        while let Some(c) = it.next() {
+            if c == '#' { break; }
+            if c != '"' && c != '\'' { continue; }
+            let mut t = String::new();
+            while let Some(d) = it.next() {
+                match d {
+                    _ if d == c => break,
+                    '\\' if c == '"' => match it.next() {
+                        Some('n') => t.push('\n'),
+                        Some('t') => t.push('\t'),
+                        Some(e) => t.push(e),
+                        None => {}
+                    },
+                    _ => t.push(d),
+                }
+            }
+            out.push(t);
+        }
+        out
+    }
+    let mut v: Vec<(String, Vec<String>, Vec<String>, String, u64)> = Vec::new(); // name, command, args, transport, timeout
+    let (mut inside, mut key, mut val) = (false, String::new(), String::new());
+    let mut lines = toml.lines().map(str::trim).peekable();
+    while let Some(l) = lines.next() {
+        if l.starts_with('[') && key.is_empty() {
+            inside = l == "[[mcp_servers]]";
+            if inside { v.push((String::new(), Vec::new(), Vec::new(), "stdio".into(), 60)); }
+            continue;
+        }
+        if !inside { continue; }
+        if key.is_empty() {
+            let Some((k, rest)) = l.split_once('=') else { continue };
+            (key, val) = (k.trim().to_string(), rest.trim().to_string());
+        } else {
+            val.push(' ');
+            val.push_str(l);
+        }
+        // an array may run over several lines: wait for its closing bracket
+        if val.starts_with('[') && val.matches('[').count() > val.matches(']').count() && lines.peek().is_some() { continue; }
+        let e = v.last_mut().unwrap();
+        match key.as_str() {
+            "name" => e.0 = strings(&val).concat(),
+            "command" => e.1 = strings(&val),
+            "args" => e.2 = strings(&val),
+            "transport" => e.3 = strings(&val).concat(),
+            "startup_timeout_sec" => e.4 = val.split('#').next().unwrap_or("").trim().parse::<f64>().map_or(60, |x| x.ceil() as u64),
+            _ => {}
+        }
+        key.clear();
+    }
+    v.into_iter().filter(|e| !e.0.is_empty() && !e.1.is_empty() && e.3 == "stdio").map(|(n, mut c, a, _, t)| { c.extend(a); (n, c, t.clamp(5, 120)) }).collect()
+}
+
+/// Start one server and wait for its answer to `initialize`. Ok(()) or why it did not answer.
+fn mcp_answers(argv: &[String], secs: u64) -> Result<(), String> {
+    use std::io::{BufRead, Write};
+    use std::os::windows::process::CommandExt;
+    let mut child = std::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .map_err(|e| format!("{} could not start: {e}", argv[0]))?;
+    let hello = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"mistral-code","version":"1"}}}"#;
+    let _ = child.stdin.as_mut().map(|i| writeln!(i, "{hello}"));
+    let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    let out = child.stdout.take();
+    let t = tx.clone();
+    std::thread::spawn(move || {
+        for l in std::io::BufReader::new(out.unwrap()).lines().map_while(|r| r.ok()) {
+            if serde_json::from_str::<serde_json::Value>(&l).is_ok_and(|m| m["id"] == 1 && m.get("result").is_some()) {
+                let _ = t.send(Ok(()));
+                return;
+            }
+        }
+        let _ = t.send(Err(String::new())); // its output ended: it exited
+    });
+    let err = child.stderr.take();
+    let tail = std::sync::Arc::new(Mutex::new(String::new()));
+    let tl = tail.clone();
+    std::thread::spawn(move || {
+        for l in std::io::BufReader::new(err.unwrap()).lines().map_while(|r| r.ok()) {
+            if !l.trim().is_empty() { *tl.lock().unwrap() = l.trim().to_string(); }
+        }
+    });
+    let r = rx.recv_timeout(std::time::Duration::from_secs(secs));
+    let _ = child.kill();
+    let _ = child.wait();
+    std::thread::sleep(std::time::Duration::from_millis(100)); // its last error line
+    let why = tail.lock().unwrap().clone();
+    match r {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(if why.is_empty() { "It stopped without answering.".into() } else { why }),
+        Err(_) => Err(format!("No answer in {secs} s.{}", if why.is_empty() { String::new() } else { format!(" {why}") })),
+    }
+}
+
+/// Check every server of this folder in the background (once per folder; again after Vibe restarts).
+fn check_mcp(folder: &str) {
+    let mut g = MCP_LIVE.lock().unwrap();
+    if g.as_ref().is_some_and(|x| x.0 == folder) { return; }
+    let mut list = mcp_launch(&std::fs::read_to_string(vibe_home().join("config.toml")).unwrap_or_default());
+    for x in mcp_launch(&std::fs::read_to_string(std::path::Path::new(folder).join(".vibe").join("config.toml")).unwrap_or_default()) {
+        if !list.iter().any(|y| y.0 == x.0) { list.push(x); }
+    }
+    let off = mcp_disabled(&std::fs::read_to_string(vibe_home().join("config.toml")).unwrap_or_default());
+    list.retain(|x| !off.contains(&x.0));
+    *g = Some((folder.to_string(), list.iter().map(|x| (x.0.clone(), (0u8, String::new()))).collect()));
+    drop(g);
+    for (name, argv, secs) in list {
+        let folder = folder.to_string();
+        std::thread::spawn(move || {
+            let r = mcp_answers(&argv, secs);
+            if let Some((f, m)) = MCP_LIVE.lock().unwrap().as_mut() {
+                if *f == folder {
+                    m.insert(name, match r { Ok(()) => (1, String::new()), Err(e) => (2, e) });
+                }
+            }
+            notify();
+        });
+    }
+}
+
+/// A server's state for the panel: Off, Failed (Vibe said so, or it did not answer the app), On, Starting.
+fn mcp_state(name: &str, off: bool) -> (&'static str, u32, String) {
+    if off {
+        return ("Off", C_DIM, String::new());
+    }
+    let live = MCP_LIVE.lock().unwrap().as_ref().and_then(|x| x.1.get(name).cloned());
+    if MCP_FAILED.lock().unwrap().iter().any(|f| f == name) {
+        return ("Failed", 0xF0806F, live.map(|l| l.1).filter(|w| !w.is_empty()).unwrap_or_else(|| "Vibe could not connect to it.".into()));
+    }
+    match live {
+        Some((1, _)) => ("On", 0x6CCB8E, String::new()),
+        Some((2, why)) => ("Failed", 0xF0806F, why),
+        _ => ("Starting\u{2026}", C_DIM, String::new()),
+    }
 }
 
 pub fn tokens(n: f64) -> String {
@@ -3889,8 +4041,10 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             let list = c.as_ref().map(|x| x.1.clone()).unwrap_or_default();
             drop(c);
             // the ones Vibe said failed to start are marked
-            let failed = MCP_FAILED.lock().unwrap().clone();
-            let redo = list.iter().filter(|x| failed.contains(&x.0)).count();
+            check_mcp(&set.folder);
+            let off = mcp_disabled(&std::fs::read_to_string(vibe_home().join("config.toml")).unwrap_or_default());
+            let states: Vec<_> = list.iter().map(|x| mcp_state(&x.0, off.contains(&x.0))).collect();
+            let redo = states.iter().filter(|s| s.0 == "Failed").count();
             rt.FillRectangle(&rect(x + 16.0, py, cw - 16.0, py + 1.0), &b(C_LINE)?);
             txt("Connectors", &g.small, rect(x + 17.0, py + 12.0, cw - 16.0, py + 34.0), &white);
             // the app's heading: "Connectors >", and how many need signing in again at the right
@@ -3906,11 +4060,9 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                 txt("None set up for this folder", &g.small, rect(x + 17.0, py, cw - 16.0, py + 24.0), &soft);
                 py += 24.0;
             }
-            let off = mcp_disabled(&std::fs::read_to_string(vibe_home().join("config.toml")).unwrap_or_default());
             for (k, (name, _)) in list.iter().enumerate() {
-                let bad = failed.contains(name);
                 let is_off = off.contains(name);
-                let (state, colour) = if is_off { ("Off", C_DIM) } else if bad { ("Failed", 0xF0806F) } else { ("On", 0x6CCB8E) };
+                let (state, colour, _) = states[k].clone();
                 let rr = rect(x + 8.0, py, cw - 8.0, py + 26.0);
                 if hov(Act::Conn(k)) {
                     rt.FillRoundedRectangle(&rrect(rr, 5.0), &b(C_HOVER)?);
@@ -5841,11 +5993,16 @@ unsafe fn connector_menu(hwnd: HWND, k: usize) {
     let list = folder_connectors(&settings().folder);
     let Some((name, kind)) = list.get(k).cloned() else { return };
     let off = mcp_disabled(&std::fs::read_to_string(vibe_home().join("config.toml")).unwrap_or_default()).contains(&name);
-    let failed = MCP_FAILED.lock().unwrap().contains(&name);
-    let mut items = vec![Item { enabled: false, ..Item::new(99, 0, &format!("{name}  \u{00B7}  {kind}")) }];
+    let (state, _, why) = mcp_state(&name, off);
+    let failed = state == "Failed";
+    let mut items = vec![Item { enabled: false, ..Item::new(99, 0, &format!("{name}  \u{00B7}  {kind}  \u{00B7}  {state}")) }];
+    if !why.is_empty() {
+        let short: String = why.chars().take(90).collect();
+        items.push(Item { enabled: false, ..Item::new(98, 0, &short) });
+    }
     items.push(Item::new(1, 0, if off { "Turn on" } else { "Turn off" }));
     if failed {
-        items.push(Item::new(2, 0, "Restart Vibe to try again"));
+        items.push(Item::new(2, 0, "Restart Vibe and try again"));
     }
     items.push(Item::new(3, 0, "Edit in Vibe's config file"));
     items.push(Item::new(4, 0, "All skills and connectors..."));
@@ -6210,7 +6367,7 @@ unsafe fn draw_page(rt: &ID2D1RenderTarget, g: &Gfx, page: u8, area: D2D_RECT_F,
         // ---- local MCP servers ----
         let servers = folder_connectors(&folder);
         let off = mcp_disabled(&std::fs::read_to_string(vibe_home().join("config.toml")).unwrap_or_default());
-        let failed = MCP_FAILED.lock().unwrap().clone();
+        check_mcp(&folder);
         let bl = button(x0 + w, y, "Add server", true, PageAct::AddMcp, hits, &mut acts)?;
         let _ = button(bl, y, "Restart Vibe", false, PageAct::RestartVibe, hits, &mut acts)?;
         section(&mut y, &format!("MCP servers  {}", servers.len()), "Programs on this PC that give Mistral tools")?;
@@ -6221,8 +6378,11 @@ unsafe fn draw_page(rt: &ID2D1RenderTarget, g: &Gfx, page: u8, area: D2D_RECT_F,
                 right = button(right, y + 12.0, "Remove", false, PageAct::RemoveMcp(name.clone()), hits, &mut acts)?;
                 right = button(right, y + 12.0, if is_off { "Turn on" } else { "Turn off" }, false, PageAct::ToggleMcp(name.clone(), !is_off), hits, &mut acts)?;
             }
-            let (state, colour) = if is_off { ("Off", &dim) } else if failed.contains(name) { ("Failed to start", &red) } else { ("On", &green) };
-            row(y, 54.0, name, kind, state, colour, x0 + w - right, Some(PageAct::Open(vibe_home().join("config.toml").display().to_string())), hits, &mut acts)?;
+            // a server that failed says why under its name
+            let (state, _, why) = mcp_state(name, is_off);
+            let colour = match state { "On" => &green, "Failed" => &red, _ => &dim };
+            let sub = if why.is_empty() { kind.clone() } else { why };
+            row(y, 54.0, name, &sub, state, colour, x0 + w - right, Some(PageAct::Open(vibe_home().join("config.toml").display().to_string())), hits, &mut acts)?;
             y += 54.0;
         }
     }
@@ -6380,7 +6540,8 @@ fn vibe_settings(folder: &str) -> Vec<(String, String)> {
     let plan = PLAN_LABEL.lock().unwrap().clone();
     let version = VIBE_VERSION.lock().unwrap().clone();
     let servers = folder_connectors(folder);
-    let failed = MCP_FAILED.lock().unwrap().iter().filter(|f| servers.iter().any(|s| &s.0 == *f)).count();
+    let off = mcp_disabled(&std::fs::read_to_string(vibe_home().join("config.toml")).unwrap_or_default());
+    let failed = servers.iter().filter(|s| mcp_state(&s.0, off.contains(&s.0)).0 == "Failed").count();
     let or = |s: String, d: &str| if s.is_empty() { d.to_string() } else { s };
     vec![
         ("Mistral account".into(), plan.map(|p| format!("Signed in \u{00B7} {p} plan")).unwrap_or_else(|| "Not signed in - use Sign in below".into())),
@@ -7518,6 +7679,14 @@ pub unsafe fn snapshot(path: &str) -> windows::core::Result<()> {
         }
     }
     std::thread::sleep(std::time::Duration::from_millis(300)); // the plan label and git counts
+    if std::env::var_os("MISTRAL_WAIT_MCP").is_some() {
+        // render the connectors once every server has answered or failed (up to 2 minutes)
+        check_mcp(&settings().folder);
+        for _ in 0..1200 {
+            if MCP_LIVE.lock().unwrap().as_ref().is_none_or(|x| x.1.values().all(|v| v.0 != 0)) { break; }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
     let r = UI.with(|u| -> windows::core::Result<()> {
         let mut ui = u.borrow_mut();
         ui.gfx = Some(make_gfx(None)?);
@@ -7751,6 +7920,39 @@ mod tests {
         assert_eq!(complete("look at @main", "@main", "@src/main.rs"), "look at @src/main.rs ");
         assert_eq!(complete("@my", "@my", "@my notes.md"), "@\"my notes.md\" ");
         assert_eq!(complete("/co", "/co", "/compact"), "/compact ");
+    }
+
+    #[test]
+    fn mcp_servers_start_as_vibe_starts_them() {
+        let toml = r#"active_model = "x"
+[[mcp_servers]]
+name = "desktop"
+transport = "stdio"
+command = "C:\\Program Files\\nodejs\\node.exe"
+args = [
+    "C:\\a b\\index.js",
+    '--flag=[1]',
+]
+startup_timeout_sec = 90
+
+[[mcp_servers]]
+name = "web"
+transport = "http"
+url = "https://example.com/mcp"
+
+[[mcp_servers]]
+name = "computer"
+command = ["C:\\x\\mistral-code.exe", "--computer-mcp"] # the app itself
+[tools.bash]
+shell = "bash"
+"#;
+        let l = mcp_launch(toml);
+        assert_eq!(l.len(), 2, "{l:?}"); // the http one is not started
+        assert_eq!(l[0], ("desktop".to_string(), vec![r"C:\Program Files\nodejs\node.exe".to_string(), r"C:\a b\index.js".into(), "--flag=[1]".into()], 90));
+        assert_eq!(l[1], ("computer".to_string(), vec![r"C:\x\mistral-code.exe".to_string(), "--computer-mcp".into()], 60));
+        // a program that is not there, or one that exits with an error, fails with the reason
+        assert!(mcp_answers(&["C:\\no\\such\\program.exe".into()], 5).unwrap_err().contains("could not start"));
+        assert!(mcp_answers(&["cmd.exe".into(), "/c".into(), "echo broken 1>&2".into()], 5).unwrap_err().contains("broken"));
     }
 
     #[test]
