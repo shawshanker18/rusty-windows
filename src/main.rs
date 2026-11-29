@@ -12,6 +12,7 @@ mod calc;
 mod calctools;
 mod claude;
 mod mistral;
+mod computer;
 mod term;
 mod tex;
 mod desktop;
@@ -387,6 +388,10 @@ fn main() -> windows::core::Result<()> {
         flyout::dark_menus();
         // test mode: render the Start menu to an image, touch nothing on screen
         let args: Vec<String> = std::env::args().collect();
+        // the mouse-and-keyboard tool server Vibe starts for Mistral (MCP over stdio)
+        if args.get(1).map(String::as_str) == Some("--computer-mcp") {
+            return computer::serve();
+        }
         // Mistral Code on its own (no shell): `--mistral [folder]`, or this program named mistral-code.exe
         let named_mistral = std::env::current_exe().ok().and_then(|p| p.file_stem().map(|s| s.to_string_lossy().eq_ignore_ascii_case("mistral-code"))).unwrap_or(false);
         if named_mistral || args.get(1).map(String::as_str) == Some("--mistral") {
