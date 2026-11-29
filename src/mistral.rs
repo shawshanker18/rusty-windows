@@ -1195,11 +1195,25 @@ fn open_session(info: SessionInfo) {
         LOADING.store(false, Relaxed);
         if let Err(e) = r {
             if settings().session.as_deref() == Some(info.id.as_str()) {
-                LOG.lock().unwrap().push(Entry::new(Kind::Info, format!("Couldn't open this session: {e}")));
+                open_failed(&info.id, &e);
             }
         }
         notify();
     });
+}
+
+/// Say why a session did not open. When another Vibe (its app, or vibe in a terminal) holds it,
+/// show what that one last saved, and how to carry on here.
+fn open_failed(id: &str, e: &str) {
+    let mut log = LOG.lock().unwrap();
+    if e.contains("Session is already open") {
+        if log.is_empty() {
+            *log = saved_log(id);
+        }
+        log.push(Entry::new(Kind::Info, "This session is open in another Vibe window (the Vibe app or vibe in a terminal), so this is what it last saved. Close it there, then click it here again to carry on."));
+    } else {
+        log.push(Entry::new(Kind::Info, format!("Couldn't open this session: {e}")));
+    }
 }
 
 fn clear_conversation() {
@@ -1852,7 +1866,7 @@ pub fn mcp_servers(toml: &str) -> Vec<(String, String)> {
 /// The MCP servers Vibe starts for a folder: yours (~/.vibe/config.toml), then the folder's own.
 fn folder_connectors(folder: &str) -> Vec<(String, String)> {
     let mut v = mcp_servers(&std::fs::read_to_string(vibe_home().join("config.toml")).unwrap_or_default());
-    for x in mcp_servers(&std::fs::read_to_string(std::path::Path::new(folder).join(".vibe").join("config.toml")).unwrap_or_default()) {
+    for x in mcp_servers(&folder_config(folder)) {
         if !v.iter().any(|y| y.0 == x.0) {
             v.push(x);
         }
@@ -1860,13 +1874,108 @@ fn folder_connectors(folder: &str) -> Vec<(String, String)> {
     v
 }
 
+/// Whether Vibe trusts a folder (trusted_folders.toml): the closest folder up the path with a
+/// decision wins, and none means not trusted.
+pub fn folder_trusted(trust_toml: &str, folder: &str) -> bool {
+    let list = |key: &str| -> Vec<String> {
+        let mut it = trust_toml.lines().map(str::trim).skip_while(|l| !l.starts_with(key) || !l[key.len()..].trim_start().starts_with('='));
+        let mut val = it.next().map(|l| l.split_once('=').map_or("", |x| x.1).to_string()).unwrap_or_default();
+        for l in it {
+            if val.matches('[').count() <= val.matches(']').count() { break; }
+            val.push_str(l);
+        }
+        // 'literal' paths keep backslashes; "basic" ones escape them
+        let mut out = Vec::new();
+        let mut rest = val.as_str();
+        while let Some(i) = rest.find(['\'', '"']) {
+            let q = rest.as_bytes()[i] as char;
+            let Some(j) = rest[i + 1..].find(q) else { break };
+            let s = &rest[i + 1..i + 1 + j];
+            out.push(if q == '"' { s.replace("\\\\", "\\") } else { s.to_string() });
+            rest = &rest[i + 2 + j..];
+        }
+        out
+    };
+    let norm = |p: &str| p.replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    let (yes, no): (Vec<String>, Vec<String>) = (list("trusted").iter().map(|p| norm(p)).collect(), list("untrusted").iter().map(|p| norm(p)).collect());
+    let mut cur = norm(folder);
+    loop {
+        if yes.contains(&cur) { return true; }
+        if no.contains(&cur) { return false; }
+        match cur.rfind('\\') {
+            Some(i) => cur.truncate(i),
+            None => return false,
+        }
+    }
+}
+
+/// A folder's own .vibe/config.toml, when Vibe trusts the folder (it ignores the file otherwise).
+fn folder_config(folder: &str) -> String {
+    if !folder_trusted(&std::fs::read_to_string(vibe_home().join("trusted_folders.toml")).unwrap_or_default(), folder) {
+        return String::new();
+    }
+    std::fs::read_to_string(std::path::Path::new(folder).join(".vibe").join("config.toml")).unwrap_or_default()
+}
+
 /// How each local MCP server's start went, by name: (0 starting, 1 answered, 2 failed; why).
 /// The app starts each one the way Vibe does and sends MCP's `initialize`: Vibe only speaks up
 /// about a server when it fails, and only once a session loads its tools.
 static MCP_LIVE: Mutex<Option<(String, std::collections::HashMap<String, (u8, String)>)>> = Mutex::new(None);
 
-/// The way Vibe starts each stdio server in a config.toml: (name, program and arguments, seconds it may take).
-pub fn mcp_launch(toml: &str) -> Vec<(String, Vec<String>, u64)> {
+/// One stdio server as Vibe starts it: program and arguments, extra environment, folder, seconds it may take.
+#[derive(Debug, PartialEq, Default)]
+pub struct McpRun {
+    pub name: String,
+    pub argv: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub cwd: Option<String>,
+    pub secs: u64,
+}
+
+/// A command line split as Vibe splits it on Windows: quotes group, backslashes stay literal.
+pub fn split_command(c: &str) -> Vec<String> {
+    let (mut out, mut cur, mut q, mut any) = (Vec::new(), String::new(), None::<char>, false);
+    for ch in c.chars() {
+        match q {
+            Some(o) if ch == o => q = None,
+            Some(_) => cur.push(ch),
+            None if ch == '"' || ch == '\'' => (q, any) = (Some(ch), true),
+            None if ch.is_whitespace() => {
+                if any {
+                    out.push(std::mem::take(&mut cur));
+                }
+                any = false;
+            }
+            None => {
+                cur.push(ch);
+                any = true;
+            }
+        }
+    }
+    if any {
+        out.push(cur);
+    }
+    out
+}
+
+/// A program found the way Windows finds it: on PATH, trying .exe, .cmd and the rest.
+fn find_program(p: &str) -> Option<String> {
+    let path = std::path::Path::new(p);
+    let exts: Vec<String> = std::env::var("PATHEXT").unwrap_or(".COM;.EXE;.BAT;.CMD".into()).split(';').filter(|e| !e.is_empty()).map(str::to_string).collect();
+    let try_in = |base: &std::path::Path| -> Option<String> {
+        if base.extension().is_some() && base.is_file() {
+            return Some(base.display().to_string());
+        }
+        exts.iter().map(|e| std::path::PathBuf::from(format!("{}{e}", base.display()))).find(|c| c.is_file()).map(|c| c.display().to_string())
+    };
+    if path.components().count() > 1 || path.is_absolute() {
+        return try_in(path);
+    }
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).find_map(|d| try_in(&d.join(p)))
+}
+
+/// Every stdio server in a config.toml, as Vibe starts it.
+pub fn mcp_launch(toml: &str) -> Vec<McpRun> {
     // the strings in a TOML value: "basic" (with \\ \" \n \t escapes) and 'literal'
     fn strings(v: &str) -> Vec<String> {
         let (mut out, mut it) = (Vec::new(), v.chars().peekable());
@@ -1890,19 +1999,47 @@ pub fn mcp_launch(toml: &str) -> Vec<(String, Vec<String>, u64)> {
         }
         out
     }
-    let mut v: Vec<(String, Vec<String>, Vec<String>, String, u64)> = Vec::new(); // name, command, args, transport, timeout
-    let (mut inside, mut key, mut val) = (false, String::new(), String::new());
+    // a key: bare or quoted
+    let key_of = |k: &str| strings(k).into_iter().next().unwrap_or_else(|| k.trim().to_string());
+    // `{ A = "x", "B" = 'y' }`: split at commas outside quotes
+    let table = |v: &str| -> Vec<(String, String)> {
+        let inner = v.trim().trim_start_matches('{').trim_end().trim_end_matches('}');
+        let (mut parts, mut cur, mut q) = (Vec::new(), String::new(), None::<char>);
+        for ch in inner.chars() {
+            match q {
+                Some(o) if ch == o => q = None,
+                None if ch == '"' || ch == '\'' => q = Some(ch),
+                None if ch == ',' => {
+                    parts.push(std::mem::take(&mut cur));
+                    continue;
+                }
+                _ => {}
+            }
+            cur.push(ch);
+        }
+        parts.push(cur);
+        parts.iter().filter_map(|p| p.split_once('=')).map(|(k, v)| (key_of(k), strings(v).concat())).filter(|(k, _)| !k.is_empty()).collect()
+    };
+    let mut v: Vec<(McpRun, Vec<String>, String)> = Vec::new(); // server, args, transport
+    // 0 outside, 1 in a server's table, 2 in its [mcp_servers.env]
+    let (mut mode, mut key, mut val) = (0, String::new(), String::new());
     let mut lines = toml.lines().map(str::trim).peekable();
     while let Some(l) = lines.next() {
         if l.starts_with('[') && key.is_empty() {
-            inside = l == "[[mcp_servers]]";
-            if inside { v.push((String::new(), Vec::new(), Vec::new(), "stdio".into(), 60)); }
+            mode = match l {
+                "[[mcp_servers]]" => {
+                    v.push((McpRun { secs: 60, ..Default::default() }, Vec::new(), "stdio".into()));
+                    1
+                }
+                "[mcp_servers.env]" if !v.is_empty() => 2,
+                _ => 0,
+            };
             continue;
         }
-        if !inside { continue; }
+        if mode == 0 { continue; }
         if key.is_empty() {
             let Some((k, rest)) = l.split_once('=') else { continue };
-            (key, val) = (k.trim().to_string(), rest.trim().to_string());
+            (key, val) = (key_of(k), rest.trim().to_string());
         } else {
             val.push(' ');
             val.push_str(l);
@@ -1910,25 +2047,46 @@ pub fn mcp_launch(toml: &str) -> Vec<(String, Vec<String>, u64)> {
         // an array may run over several lines: wait for its closing bracket
         if val.starts_with('[') && val.matches('[').count() > val.matches(']').count() && lines.peek().is_some() { continue; }
         let e = v.last_mut().unwrap();
+        if mode == 2 {
+            e.0.env.push((std::mem::take(&mut key), strings(&val).concat()));
+            continue;
+        }
         match key.as_str() {
-            "name" => e.0 = strings(&val).concat(),
-            "command" => e.1 = strings(&val),
-            "args" => e.2 = strings(&val),
-            "transport" => e.3 = strings(&val).concat(),
-            "startup_timeout_sec" => e.4 = val.split('#').next().unwrap_or("").trim().parse::<f64>().map_or(60, |x| x.ceil() as u64),
+            "name" => e.0.name = strings(&val).concat(),
+            // a string is a whole command line, an array is already split
+            "command" if val.starts_with('[') => e.0.argv = strings(&val),
+            "command" => e.0.argv = split_command(&strings(&val).concat()),
+            "args" => e.1 = strings(&val),
+            "transport" => e.2 = strings(&val).concat(),
+            "env" => e.0.env = table(&val),
+            "cwd" => e.0.cwd = strings(&val).into_iter().next().filter(|c| !c.is_empty()),
+            "startup_timeout_sec" => e.0.secs = val.split('#').next().unwrap_or("").trim().parse::<f64>().map_or(60, |x| x.ceil() as u64),
             _ => {}
         }
         key.clear();
     }
-    v.into_iter().filter(|e| !e.0.is_empty() && !e.1.is_empty() && e.3 == "stdio").map(|(n, mut c, a, _, t)| { c.extend(a); (n, c, t.clamp(5, 120)) }).collect()
+    v.into_iter()
+        .filter(|(r, _, t)| !r.name.is_empty() && !r.argv.is_empty() && t == "stdio")
+        .map(|(mut r, a, _)| {
+            r.argv.extend(a);
+            r.secs = r.secs.clamp(5, 120);
+            r
+        })
+        .collect()
 }
 
 /// Start one server and wait for its answer to `initialize`. Ok(()) or why it did not answer.
-fn mcp_answers(argv: &[String], secs: u64) -> Result<(), String> {
+fn mcp_answers(run: &McpRun, folder: &str) -> Result<(), String> {
     use std::io::{BufRead, Write};
     use std::os::windows::process::CommandExt;
-    let mut child = std::process::Command::new(&argv[0])
-        .args(&argv[1..])
+    let (argv, secs) = (&run.argv, run.secs);
+    // Vibe splits `C:\Program Files\x.exe` at the space and Windows joins it back while it looks
+    // for the program: the first run of words that names a file is the program
+    let (prog, rest) = (1..=argv.len()).find_map(|k| find_program(&argv[..k].join(" ")).map(|p| (p, &argv[k..]))).unwrap_or((argv[0].clone(), &argv[1..]));
+    let mut child = std::process::Command::new(&prog)
+        .args(rest)
+        .envs(run.env.iter().map(|(k, v)| (k, v)))
+        .current_dir(run.cwd.as_deref().filter(|c| std::path::Path::new(c).is_dir()).unwrap_or(folder))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -1974,20 +2132,20 @@ fn check_mcp(folder: &str) {
     let mut g = MCP_LIVE.lock().unwrap();
     if g.as_ref().is_some_and(|x| x.0 == folder) { return; }
     let mut list = mcp_launch(&std::fs::read_to_string(vibe_home().join("config.toml")).unwrap_or_default());
-    for x in mcp_launch(&std::fs::read_to_string(std::path::Path::new(folder).join(".vibe").join("config.toml")).unwrap_or_default()) {
-        if !list.iter().any(|y| y.0 == x.0) { list.push(x); }
+    for x in mcp_launch(&folder_config(folder)) {
+        if !list.iter().any(|y| y.name == x.name) { list.push(x); }
     }
     let off = mcp_disabled(&std::fs::read_to_string(vibe_home().join("config.toml")).unwrap_or_default());
-    list.retain(|x| !off.contains(&x.0));
-    *g = Some((folder.to_string(), list.iter().map(|x| (x.0.clone(), (0u8, String::new()))).collect()));
+    list.retain(|x| !off.contains(&x.name));
+    *g = Some((folder.to_string(), list.iter().map(|x| (x.name.clone(), (0u8, String::new()))).collect()));
     drop(g);
-    for (name, argv, secs) in list {
+    for run in list {
         let folder = folder.to_string();
         std::thread::spawn(move || {
-            let r = mcp_answers(&argv, secs);
+            let r = mcp_answers(&run, &folder);
             if let Some((f, m)) = MCP_LIVE.lock().unwrap().as_mut() {
                 if *f == folder {
-                    m.insert(name, match r { Ok(()) => (1, String::new()), Err(e) => (2, e) });
+                    m.insert(run.name, match r { Ok(()) => (1, String::new()), Err(e) => (2, e) });
                 }
             }
             notify();
@@ -3765,7 +3923,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                     yy += 50.0;
                 }
                 yy += 6.0;
-                for (k, label) in ["Sign in to Mistral\u{2026}", "Open Vibe's config file", "Restart Vibe"].iter().enumerate() {
+                for (k, label) in [sign_in_label(), "Open Vibe's config file", "Restart Vibe"].iter().enumerate() {
                     let r = rect(x + 14.0, yy, cw - 14.0, yy + 34.0);
                     rt.FillRoundedRectangle(&rrect(r, 7.0), &b(if hov(Act::SettingsAct(k)) { 0x3A3A3A } else { 0x2C2C2C })?);
                     txt(label, &g.side, rect(r.left + 14.0, r.top, r.right, r.bottom), &white);
@@ -4821,6 +4979,19 @@ fn session_entries(id: &str) -> Option<Vec<serde_json::Value>> {
         }
     }
     Some(out)
+}
+
+/// A session's conversation as Vibe last saved it on disk, for reading when it cannot be opened.
+fn saved_log(id: &str) -> Vec<Entry> {
+    let lines = session_entries(id).map(|e| work_lines(&e)).unwrap_or_default();
+    lines
+        .into_iter()
+        .map(|(k, t)| match k {
+            0 => Entry::new(Kind::User, t),
+            2 => Entry::new(Kind::Assistant, t),
+            _ => Entry { tool: "execute".into(), status: if k == 3 { "failed" } else { "completed" }.into(), failed: k == 3, ..Entry::new(Kind::Tool, t) },
+        })
+        .collect()
 }
 
 /// What a session did, as lines: (0 asked, 1 a step, 2 a reply, 3 a failed step, text).
@@ -6535,6 +6706,11 @@ unsafe fn session_menu(hwnd: HWND, i: usize, title: bool, x: i32, y: i32) {
     let _ = InvalidateRect(Some(hwnd), None, false);
 }
 
+/// The account button: signing in, or switching account once signed in (Vibe's setup does both).
+fn sign_in_label() -> &'static str {
+    if PLAN_LABEL.lock().unwrap().is_some() { "Switch Mistral account\u{2026}" } else { "Sign in to Mistral\u{2026}" }
+}
+
 /// The Settings pane's lines (label, value): your Mistral account, Vibe, and what new sessions start with.
 fn vibe_settings(folder: &str) -> Vec<(String, String)> {
     let plan = PLAN_LABEL.lock().unwrap().clone();
@@ -6544,7 +6720,7 @@ fn vibe_settings(folder: &str) -> Vec<(String, String)> {
     let failed = servers.iter().filter(|s| mcp_state(&s.0, off.contains(&s.0)).0 == "Failed").count();
     let or = |s: String, d: &str| if s.is_empty() { d.to_string() } else { s };
     vec![
-        ("Mistral account".into(), plan.map(|p| format!("Signed in \u{00B7} {p} plan")).unwrap_or_else(|| "Not signed in - use Sign in below".into())),
+        ("Mistral account".into(), plan.map(|p| format!("Signed in \u{00B7} {p} plan")).unwrap_or_else(|| "Not signed in: use Sign in below".into())),
         ("Mistral Vibe".into(), if version.is_empty() { VIBE_ERR.lock().unwrap().clone().unwrap_or_else(|| "Starting\u{2026}".into()) } else { format!("Version {version}") }),
         ("Model".into(), or(config_name("model"), "Vibe's default")),
         ("Mode".into(), or(config_name("mode"), "Vibe's default")),
@@ -6564,7 +6740,7 @@ unsafe fn gear_menu(hwnd: HWND) {
     use crate::menu::Item;
     let items = vec![
         Item::new(1, 0xE713, "Settings\tCtrl+,"),
-        Item::new(2, 0xE77B, "Sign in to Mistral..."),
+        Item::new(2, 0xE77B, sign_in_label()),
         Item::new(3, 0xE72C, "Restart Vibe"),
         Item::sep(),
         Item::new(4, 0xE8A5, "Open Vibe's config file"),
@@ -7662,7 +7838,7 @@ pub unsafe fn snapshot(path: &str) -> windows::core::Result<()> {
             s.session = Some(first.id.clone());
         });
         if let Err(e) = load_session(&first.id, &first.cwd, true) {
-            LOG.lock().unwrap().push(Entry::new(Kind::Info, format!("Couldn't open this session: {e}")));
+            open_failed(&first.id, &e);
         }
         match std::env::var("MISTRAL_PANE").unwrap_or_default().as_str() {
             "files" => UI.with(|u| {
@@ -7923,6 +8099,17 @@ mod tests {
     }
 
     #[test]
+    fn folder_servers_count_only_in_trusted_folders() {
+        let t = "trusted = ['C:\\Users\\me\\Projects', \"D:\\\\work\"]\nuntrusted = [\n  'C:\\Users\\me\\Projects\\odd',\n]\n";
+        assert!(folder_trusted(t, r"C:\Users\me\Projects\app"));
+        assert!(folder_trusted(t, r"c:/users/me/projects/"));
+        assert!(folder_trusted(t, r"D:\work\x\y"));
+        assert!(!folder_trusted(t, r"C:\Users\me\Projects\odd\deeper")); // the closest decision wins
+        assert!(!folder_trusted(t, r"C:\Users\me\Downloads"));
+        assert!(!folder_trusted("", r"C:\a"));
+    }
+
+    #[test]
     fn mcp_servers_start_as_vibe_starts_them() {
         let toml = r#"active_model = "x"
 [[mcp_servers]]
@@ -7943,16 +8130,45 @@ url = "https://example.com/mcp"
 [[mcp_servers]]
 name = "computer"
 command = ["C:\\x\\mistral-code.exe", "--computer-mcp"] # the app itself
+
+[[mcp_servers]]
+name = "files"
+transport = "stdio"
+command = "npx -y @mcp/server-filesystem \"C:\\my work\""
+env = { API_KEY = "a,b", "MODE" = 'x' }
+cwd = 'C:\w'
+
+[[mcp_servers]]
+name = "gh"
+command = "gh-mcp"
+[mcp_servers.env]
+TOKEN = "t"
 [tools.bash]
 shell = "bash"
 "#;
         let l = mcp_launch(toml);
-        assert_eq!(l.len(), 2, "{l:?}"); // the http one is not started
-        assert_eq!(l[0], ("desktop".to_string(), vec![r"C:\Program Files\nodejs\node.exe".to_string(), r"C:\a b\index.js".into(), "--flag=[1]".into()], 90));
-        assert_eq!(l[1], ("computer".to_string(), vec![r"C:\x\mistral-code.exe".to_string(), "--computer-mcp".into()], 60));
+        assert_eq!(l.len(), 4, "{l:?}"); // the http one is not started
+        assert_eq!((l[0].name.as_str(), &l[0].argv, l[0].secs), ("desktop", &vec![r"C:\Program".to_string(), r"Files\nodejs\node.exe".into(), r"C:\a b\index.js".into(), "--flag=[1]".into()], 90));
+        assert_eq!((l[1].name.as_str(), &l[1].argv, l[1].secs), ("computer", &vec![r"C:\x\mistral-code.exe".to_string(), "--computer-mcp".into()], 60));
+        // a command line written as one string (as "Add server" saves it) is split as Vibe splits it
+        assert_eq!(l[2].argv, vec!["npx", "-y", "@mcp/server-filesystem", r"C:\my work"]);
+        assert_eq!(l[2].env, vec![("API_KEY".to_string(), "a,b".to_string()), ("MODE".into(), "x".into())]);
+        assert_eq!(l[2].cwd.as_deref(), Some(r"C:\w"));
+        assert_eq!(l[3].env, vec![("TOKEN".to_string(), "t".to_string())]);
+        assert_eq!(split_command(r#"a  "b c" d'e f'g """#), vec!["a", "b c", "de fg", ""]);
         // a program that is not there, or one that exits with an error, fails with the reason
-        assert!(mcp_answers(&["C:\\no\\such\\program.exe".into()], 5).unwrap_err().contains("could not start"));
-        assert!(mcp_answers(&["cmd.exe".into(), "/c".into(), "echo broken 1>&2".into()], 5).unwrap_err().contains("broken"));
+        let run = |argv: &[&str], env: &[(&str, &str)]| McpRun { argv: argv.iter().map(|s| s.to_string()).collect(), env: env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), secs: 5, ..Default::default() };
+        let tmp = std::env::temp_dir().display().to_string();
+        assert!(mcp_answers(&run(&["C:\\no\\such\\program.exe"], &[]), &tmp).unwrap_err().contains("could not start"));
+        assert!(mcp_answers(&run(&["cmd.exe", "/c", "echo broken 1>&2"], &[]), &tmp).unwrap_err().contains("broken"));
+        // its environment reaches it, and a bare name is found on PATH ("cmd" is cmd.exe)
+        assert!(mcp_answers(&run(&["cmd", "/c", "echo %MCP_TEST_VAR% 1>&2"], &[("MCP_TEST_VAR", "seen-it")]), &tmp).unwrap_err().contains("seen-it"));
+        // a path split at its space is joined back, as Windows does for Vibe
+        let node = std::env::var("ProgramFiles").unwrap_or_default() + r"\nodejs\node.exe";
+        if node.contains(' ') && std::path::Path::new(&node).is_file() {
+            let words: Vec<&str> = node.split(' ').chain(["-e", "console.error('joined')"]).collect();
+            assert!(mcp_answers(&run(&words, &[]), &tmp).unwrap_err().contains("joined"));
+        }
     }
 
     #[test]
