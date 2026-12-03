@@ -2639,6 +2639,7 @@ pub fn highlight(code: &str, lang: &str) -> Vec<(u32, u32, Tok)> {
             while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '.' || chars[i] == '_') { i += 1; }
             out.push((pos16[start], pos16[i] - pos16[start], Tok::Number));
         } else if c.is_alphabetic() || c == '_' || c == '$' {
+            i += 1; // the first character is part of the word: a '$' the loop below would not step over
             while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '-' && lang.starts_with("p")) { i += 1; }
             let word: String = chars[start..i].iter().collect();
             if kw.contains(&word.as_str()) || (matches!(lang, "powershell" | "ps1" | "pwsh" | "ps") && word.starts_with('$')) {

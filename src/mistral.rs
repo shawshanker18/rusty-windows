@@ -2944,6 +2944,7 @@ pub fn highlight(code: &str, lang: &str) -> Vec<(u32, u32, Tok)> {
             while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '.' || chars[i] == '_') { i += 1; }
             out.push((pos16[start], pos16[i] - pos16[start], Tok::Number));
         } else if c.is_alphabetic() || c == '_' || c == '$' {
+            i += 1; // the first character is part of the word: a '$' the loop below would not step over
             while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '-' && lang.starts_with("p")) { i += 1; }
             let word: String = chars[start..i].iter().collect();
             if kw.contains(&word.as_str()) || (matches!(lang, "powershell" | "ps1" | "pwsh" | "ps") && word.starts_with('$')) {
@@ -8280,5 +8281,13 @@ shell = "bash"
         assert_eq!(start_folder(None, Some("C:\\Windows\\System32"), None, None, &home), home);
         assert_eq!(start_folder(None, Some("C:\\Windows"), None, None, &home), "C:\\Windows");
         assert_eq!(start_folder(None, Some("C:\\Windows"), Some("c:\\windows"), Some("C:\\"), &home), "C:\\");
+    }
+    #[test]
+    fn highlight_ends_on_a_dollar_sign() {
+        // "C:\$Recycle.Bin" once never returned: '$' starts a word but was not stepped over
+        assert!(highlight("C:\\$Recycle.Bin\\$RYTAQZS.mkv 13.1 GB\n$ $$ a$b", "").iter().all(|t| t.2 == Tok::Number));
+        let ps = highlight("$name = 1", "powershell");
+        assert_eq!((ps[0].0, ps[0].1, ps[0].2), (0, 5, Tok::Keyword));
+        assert!(crate::claude::highlight("$Recycle $", "").is_empty());
     }
 }
