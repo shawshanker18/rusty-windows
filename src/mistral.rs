@@ -3367,6 +3367,8 @@ unsafe fn build(g: &Gfx, log: &[Entry], from: usize, width: f32, ui: &Ui, spans:
                     }
                     i += 1;
                 }
+                // a result that belongs to a subagent matches neither loop: step over it, or this never ends
+                i = i.max(start + 1);
                 let open = ui.expanded.contains(&start);
                 let mut ls = Vec::new();
                 let mut h = 22.0;
@@ -5359,7 +5361,8 @@ pub fn suggestions(text: &str, commands: &[(String, String)], files: &[String]) 
 /// The text with its token replaced by a picked suggestion (and a space after it).
 pub fn complete(text: &str, token: &str, label: &str) -> String {
     let label = match label.strip_prefix('@') { Some(p) if p.contains(' ') => format!("@\"{p}\""), _ => label.to_string() };
-    format!("{}{label} ", &text[..text.len() - token.len()])
+    // the text may have changed since the list was made: then there is no token to replace, only to add after
+    format!("{}{label} ", text.strip_suffix(token).unwrap_or(text))
 }
 
 /// The commands and skills, and the folder's files, the list picks from (files read once per folder).
@@ -8097,6 +8100,7 @@ mod tests {
         assert_eq!(complete("look at @main", "@main", "@src/main.rs"), "look at @src/main.rs ");
         assert_eq!(complete("@my", "@my", "@my notes.md"), "@\"my notes.md\" ");
         assert_eq!(complete("/co", "/co", "/compact"), "/compact ");
+        assert_eq!(complete(" ", "@a", "@b"), " @b "); // once a crash: the text no longer ends with the token
     }
 
     #[test]
