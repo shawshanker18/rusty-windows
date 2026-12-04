@@ -3815,7 +3815,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     let fy = ch - 22.0;
     let plan = PLAN_LABEL.lock().unwrap().clone();
     rt.FillEllipse(&D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: 26.0, Y: fy }, radiusX: 10.0, radiusY: 10.0 }, &b(if plan.is_some() { C_ACCENT } else { 0x3A3A3A })?);
-    let name = crate::launcher::display_name();
+    let name = shown_name();
     let initial = name.chars().next().unwrap_or('?').to_uppercase().to_string();
     let iw = measure(g, &initial);
     txt(&initial, &g.small, rect(26.0 - iw / 2.0 - 1.0, fy - 11.0, 40.0, fy + 11.0), &white);
@@ -6849,7 +6849,7 @@ unsafe fn session_menu(hwnd: HWND, i: usize, title: bool, x: i32, y: i32) {
     items.push(Item::new(5, 0, if title { "Fork" } else { "Fork\tF" }));
     if title {
         items.push(Item::sep());
-        items.push(Item { sub: vec![Item::new(13, 0xE792, "Export to Markdown..."), Item::new(14, 0xE8C8, "Copy session ID")], ..Item::new(6, 0, "Transcript") });
+        items.push(Item { sub: vec![Item::new(15, 0xE8C8, "Copy as Markdown"), Item::new(13, 0xE792, "Export to Markdown..."), Item::new(14, 0xE8C8, "Copy session ID")], ..Item::new(6, 0, "Transcript") });
     } else {
         items.push(Item::new(14, 0, "Copy session ID"));
     }
@@ -6905,6 +6905,7 @@ unsafe fn session_menu(hwnd: HWND, i: usize, title: bool, x: i32, y: i32) {
             });
         }
         13 => export_markdown(hwnd),
+        15 => crate::settings::copy_text(&conversation_markdown(&LOG.lock().unwrap())),
         14 => crate::settings::copy_text(&s.id),
         7 => {
             archive(&s.id);
@@ -6958,6 +6959,20 @@ unsafe fn sign_in() {
     windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), w!("cmd.exe"), &windows::core::HSTRING::from(format!("/k {vibe} --setup")), PCWSTR::null(), SW_SHOWNORMAL);
 }
 
+/// The name in the footer: the one chosen in the settings menu (kept in mistral-name.txt), else the
+/// Windows account's.
+fn shown_name() -> String {
+    let chosen = CHOSEN_NAME.lock().unwrap().get_or_insert_with(|| std::fs::read_to_string(state_file("mistral-name.txt")).unwrap_or_default().trim().to_string()).clone();
+    if chosen.is_empty() { crate::launcher::display_name() } else { chosen }
+}
+static CHOSEN_NAME: Mutex<Option<String>> = Mutex::new(None);
+
+/// Keep `name` as the footer's name; "" goes back to the Windows account's. At most 40 characters,
+/// on one line.
+pub fn clean_name(name: &str) -> String {
+    name.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(40).collect()
+}
+
 unsafe fn gear_menu(hwnd: HWND) {
     use crate::menu::Item;
     let items = vec![
@@ -6972,6 +6987,7 @@ unsafe fn gear_menu(hwnd: HWND) {
         Item::new(7, 0xE78B, "New window\tCtrl+Shift+N"),
         Item::new(8, 0xE756, if crate::term::uses_powershell() { "Terminal pane: use Command Prompt" } else { "Terminal pane: use PowerShell" }),
         Item::sep(),
+        Item::new(12, 0xE77B, "Change display name\u{2026}"),
         Item::new(9, 0xE765, "Keyboard shortcuts"),
         Item::new(10, 0xE736, "Mistral documentation\t\u{2197}"),
         Item::new(11, 0xE946, "About"),
@@ -6998,6 +7014,13 @@ unsafe fn gear_menu(hwnd: HWND) {
             UI.with(|u| u.borrow_mut().items_key = None);
         }
         7 => new_window(),
+        12 => {
+            if let Some(n) = crate::dialog::ask_text(Some(hwnd), "Display name", "Shown at the bottom of the sidebar. Leave it empty to use your Windows account's name.", &shown_name(), "Save") {
+                let n = clean_name(&n);
+                let _ = std::fs::write(state_file("mistral-name.txt"), &n);
+                *CHOSEN_NAME.lock().unwrap() = Some(n);
+            }
+        }
         8 => {
             crate::term::set_powershell(!crate::term::uses_powershell());
             CONSOLE.lock().unwrap().clear(); // the next keystroke in the pane starts the chosen shell
@@ -7902,7 +7925,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 // right-click on a message: copy it, put it back in the box to change and send, or ask again
                 // your own message, as Vibe knows it: it can be rewound to
                 let mid = LOG.lock().unwrap().iter().rev().find(|e| e.kind == Kind::User && e.text == text && !e.request_id.is_empty()).map(|e| e.request_id.clone());
-                let mut items = vec![("Copy", "copy"), ("Edit in message box", "edit"), ("Ask again", "again")];
+                let mut items = vec![("Copy", "copy"), ("Copy whole chat as Markdown", "md"), ("Edit in message box", "edit"), ("Ask again", "again")];
                 if mid.is_some() && settings().session.is_some() && !BUSY.load(Relaxed) {
                     items.push(("", ""));
                     items.push(("Rewind to here\tUndo this message, what came after, and its file changes", "rewind"));
@@ -7910,6 +7933,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 match menu(hwnd, &items, "").as_deref() {
                     Some("rewind") => rewind(hwnd, mid.unwrap_or_default()),
                     Some("copy") => crate::settings::copy_text(&text),
+                    Some("md") => crate::settings::copy_text(&conversation_markdown(&LOG.lock().unwrap())),
                     Some("edit") => {
                         let e = HWND(EDIT.load(Relaxed) as *mut c_void);
                         let _ = SetWindowTextW(e, &windows::core::HSTRING::from(text.replace('\n', "\r\n")));
@@ -7923,6 +7947,13 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                             send(t);
                         }
                     }
+                    _ => {}
+                }
+            } else if hit(x, y).is_none() && x > side() && PAGE.load(Relaxed) == 0 && !LOG.lock().unwrap().is_empty() {
+                // right-click on the conversation itself (not a message, a button or a pane): the whole chat
+                match menu(hwnd, &[("Copy chat as Markdown", "md"), ("Export to Markdown...", "file")], "").as_deref() {
+                    Some("md") => crate::settings::copy_text(&conversation_markdown(&LOG.lock().unwrap())),
+                    Some("file") => export_markdown(hwnd),
                     _ => {}
                 }
             }
@@ -8524,6 +8555,13 @@ shell = "bash"
         assert_eq!((reset_day("2026-12-31T23:00:00Z"), reset_day("soon"), reset_day("2026-13-01")), ("31 Dec".to_string(), String::new(), String::new()));
         assert_eq!(work_config(""), ("https://chat.mistral.ai/chat".to_string(), None, None));
         assert_eq!(work_config("port = 8765\nbridge=C:\\x\\start.vbs\n# note\nurl=\n"), ("https://chat.mistral.ai/chat".to_string(), Some("C:\\x\\start.vbs".to_string()), Some(8765)));
+    }
+
+    #[test]
+    fn a_chosen_name_is_one_short_line() {
+        assert_eq!(clean_name("  Shash \n the\tBuilder  "), "Shash the Builder");
+        assert_eq!(clean_name(""), "");
+        assert_eq!(clean_name(&"x".repeat(90)).chars().count(), 40);
     }
 
     #[test]
