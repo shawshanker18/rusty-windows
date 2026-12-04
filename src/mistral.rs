@@ -44,8 +44,8 @@ static ZOOM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(10
 unsafe fn refont(main: HWND) {
     static FONTS: std::sync::Mutex<(isize, isize)> = std::sync::Mutex::new((0, 0));
     let s = eff_dpi(main) / 96.0;
-    let font = CreateFontW(-(15.0 * s) as i32, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI Variable Text"));
-    let mono = CreateFontW(-(13.0 * s) as i32, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Cascadia Mono"));
+    let font = CreateFontW(-(15.0 * s) as i32, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, 0, w!("Segoe UI Variable Text"));
+    let mono = CreateFontW(-(13.0 * s) as i32, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, 0, w!("Cascadia Mono"));
     SendMessageW(HWND(EDIT.load(Relaxed) as *mut _), WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
     SendMessageW(HWND(TEDIT.load(Relaxed) as *mut _), WM_SETFONT, Some(WPARAM(mono.0 as usize)), Some(LPARAM(1)));
     let old = std::mem::replace(&mut *FONTS.lock().unwrap(), (font.0 as isize, mono.0 as isize));
@@ -1508,7 +1508,7 @@ unsafe fn open_find(main: HWND) {
         let inst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).map(|m| HINSTANCE(m.0)).ok();
         f = CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), w!(""), WS_CHILD | WINDOW_STYLE(ES_AUTOHSCROLL as u32), 0, 0, 10, 10, Some(main), None, inst, None).unwrap_or_default();
         let s = eff_dpi(main) / 96.0;
-        let font = CreateFontW(-(14.0 * s) as i32, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI Variable Text"));
+        let font = CreateFontW(-(14.0 * s) as i32, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, 0, w!("Segoe UI Variable Text"));
         SendMessageW(f, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
         FIND_PROC.store(SetWindowLongPtrW(f, GWLP_WNDPROC, find_proc as *const () as usize as isize), Relaxed);
         FEDIT.store(f.0 as isize, Relaxed);
@@ -3049,13 +3049,15 @@ unsafe fn make_gfx(hwnd: Option<HWND>) -> windows::core::Result<Gfx> {
         }
     };
     let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-    // as Chromium draws text (the Claude app's look): ClearType at the system's gamma and pixel layout,
-    // natural symmetric rendering, with stronger contrast so thin stems stay solid at 100% scaling
+    // text at the system's gamma, natural symmetric rendering, with stronger contrast so thin stems stay
+    // solid at 100% scaling
     if let Ok(sys) = dw.CreateRenderingParams() {
-        let p = dw.CreateCustomRenderingParams(sys.GetGamma(), sys.GetEnhancedContrast().max(1.0), sys.GetClearTypeLevel(), sys.GetPixelGeometry(), DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC);
+        // no subpixel colour (ClearType level 0, flat pixel geometry): its coloured fringes show on scaled
+        // and non-RGB-stripe displays; greyscale smoothing is what current Windows apps and browsers draw
+        let p = dw.CreateCustomRenderingParams(sys.GetGamma(), sys.GetEnhancedContrast().max(1.0), 0.0, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC);
         if let Ok(p) = p { rt.SetTextRenderingParams(&p) } else { rt.SetTextRenderingParams(&sys) }
     }
-    rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE); // opaque target: Windows' own ClearType
+    rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE); // smooth, with no colour at the edges
     let fmt = |name: PCWSTR, size: f32, weight: DWRITE_FONT_WEIGHT, wrap: bool| -> windows::core::Result<IDWriteTextFormat> {
         let t = dw.CreateTextFormat(name, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"))?;
         t.SetWordWrapping(if wrap { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP })?;
@@ -5176,28 +5178,41 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     Ok(())
 }
 
-/// The app's mark: a ">_" prompt drawn in white on an orange rounded square with a soft top-to-bottom
-/// gradient, `s` DIPs across at (x, y).
+/// The app's mark, `s` DIPs across at (x, y): flat, two tones, no gradient. A bold prompt chevron
+/// and a solid cursor block in white on a warm orange squircle, with a darker facet under the
+/// diagonal so it reads at 16 px as well as at 256.
 unsafe fn draw_logo(rt: &ID2D1RenderTarget, x: f32, y: f32, s: f32) -> windows::core::Result<()> {
     let v = |a: f32, b: f32| windows_numerics::Vector2 { X: x + a * s, Y: y + b * s };
-    let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: rgb(0xFF9B3D) }, D2D1_GRADIENT_STOP { position: 1.0, color: rgb(0xEC4A12) }];
-    let coll = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
-    let fill = rt.CreateLinearGradientBrush(&D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: v(0.0, 0.0), endPoint: v(0.0, 1.0) }, None, &coll)?;
-    rt.FillRoundedRectangle(&rrect(rect(x, y, x + s, y + s), s * 0.28), &fill);
     let f: ID2D1Factory = rt.GetFactory()?;
+    let tile = f.CreateRoundedRectangleGeometry(&rrect(rect(x, y, x + s, y + s), s * 0.25))?;
+    rt.FillGeometry(&tile, &rt.CreateSolidColorBrush(&rgb(0xFF7A1A), None)?, None);
+    // the facet: the tile's lower right half, a shade deeper
+    let half = f.CreatePathGeometry()?;
+    let sink = half.Open()?;
+    sink.BeginFigure(v(1.0, 0.0), D2D1_FIGURE_BEGIN_FILLED);
+    sink.AddLine(v(1.0, 1.0));
+    sink.AddLine(v(0.0, 1.0));
+    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+    sink.Close()?;
+    let facet = f.CreatePathGeometry()?;
+    let sink = facet.Open()?;
+    tile.CombineWithGeometry(&half, D2D1_COMBINE_MODE_INTERSECT, None, 0.05, &sink)?;
+    sink.Close()?;
+    rt.FillGeometry(&facet, &rt.CreateSolidColorBrush(&rgb(0xF05A0A), None)?, None);
+    // the chevron: one thick stroke with round ends and a round elbow
     let props = D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, ..Default::default() };
     let style = f.CreateStrokeStyle(&props, None)?;
-    let geo = f.CreatePathGeometry()?;
-    let sink = geo.Open()?;
-    sink.BeginFigure(v(0.27, 0.31), D2D1_FIGURE_BEGIN_HOLLOW);
+    let chevron = f.CreatePathGeometry()?;
+    let sink = chevron.Open()?;
+    sink.BeginFigure(v(0.25, 0.30), D2D1_FIGURE_BEGIN_HOLLOW);
     sink.AddLine(v(0.47, 0.50));
-    sink.AddLine(v(0.27, 0.69));
-    sink.EndFigure(D2D1_FIGURE_END_OPEN);
-    sink.BeginFigure(v(0.55, 0.69), D2D1_FIGURE_BEGIN_HOLLOW);
-    sink.AddLine(v(0.74, 0.69));
+    sink.AddLine(v(0.25, 0.70));
     sink.EndFigure(D2D1_FIGURE_END_OPEN);
     sink.Close()?;
-    rt.DrawGeometry(&geo, &rt.CreateSolidColorBrush(&rgb(0xFFFFFF), None)?, s * 0.105, Some(&style));
+    let white = rt.CreateSolidColorBrush(&rgb(0xFFFFFF), None)?;
+    rt.DrawGeometry(&chevron, &white, s * 0.125, Some(&style));
+    // the cursor: a solid block, as tall as the chevron's lower arm reaches
+    rt.FillRoundedRectangle(&rrect(rect(x + 0.58 * s, y + 0.58 * s, x + 0.77 * s, y + 0.765 * s), s * 0.035), &white);
     Ok(())
 }
 
