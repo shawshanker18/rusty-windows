@@ -5091,7 +5091,8 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     let mic = rect(sr.left - 40.0, row_y, sr.left - 8.0, row_y + 32.0);
     pill(mic, Act::Mic, &mut hits)?;
     lucide(rt, "mic", mic, 17.0, &soft);
-    let model = Some(config_name("model")).filter(|m| !m.is_empty()).unwrap_or_else(|| "Model".into());
+    // the model's name; its id when Vibe's list has no row for the one in use; "Model" before Vibe has said
+    let model = [config_name("model"), config_value("model")].into_iter().find(|m| !m.is_empty()).unwrap_or_else(|| "Model".into());
     let think = config_name("thinking");
     let label = if think.is_empty() { model } else { format!("{model}  \u{00B7}  {think}") };
     let lw = measure(g, &label);
