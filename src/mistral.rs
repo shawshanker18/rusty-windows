@@ -385,6 +385,32 @@ pub fn same_named(cfg: &serde_json::Value, id: &str, value: &str) -> Vec<String>
     all.into_iter().filter(|o| o.0 != value && name_key(&o.1, &o.0) == mine).map(|o| o.0).collect()
 }
 
+/// Loop is on: a reply that ends is followed by LOOP_SAYS, up to LOOP_CAP times in a row.
+static LOOP: AtomicBool = AtomicBool::new(false);
+static LOOP_ROUNDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// What Loop sends. The last line is how the loop learns the task is finished.
+pub const LOOP_SAYS: &str = "Carry on and keep working.\n\nWhen the whole task is finished and you have checked it, end your reply with this line on its own: TASK COMPLETE";
+pub const LOOP_DONE: &str = "TASK COMPLETE";
+/// Each round is a paid reply: the loop stops by itself after this many, and says so.
+pub const LOOP_CAP: usize = 25;
+
+#[derive(Debug, PartialEq)]
+pub enum LoopStep { Off, Again, Done, Capped }
+
+/// What Loop does when a reply ends. It goes again only after a reply that ended normally
+/// (`end_turn`) without the finished line; a stop, an error or a limit turns it off.
+pub fn loop_step(on: bool, stop_reason: Option<&str>, last_reply: &str, rounds: usize) -> LoopStep {
+    if !on || stop_reason != Some("end_turn") {
+        LoopStep::Off
+    } else if last_reply.lines().any(|l| l.trim().trim_matches(|c: char| c == '*' || c == '`' || c == '.') == LOOP_DONE) {
+        LoopStep::Done
+    } else if rounds >= LOOP_CAP {
+        LoopStep::Capped
+    } else {
+        LoopStep::Again
+    }
+}
+
 /// The plan's budget as Vibe reports it (`_account/read`): (plan title, percent used, reset day).
 static ACCOUNT: Mutex<Option<(String, f64, String)>> = Mutex::new(None);
 
@@ -2689,7 +2715,27 @@ fn send(text: String) {
             attention("Mistral finished replying.");
         }
         // the next queued message (Ctrl+Enter) goes now
-        let next = if r.is_ok() && here { let mut q = QUEUE.lock().unwrap(); (!q.is_empty()).then(|| q.remove(0)) } else { None };
+        let mut next = if r.is_ok() && here { let mut q = QUEUE.lock().unwrap(); (!q.is_empty()).then(|| q.remove(0)) } else { None };
+        if next.is_none() && LOOP.load(Relaxed) {
+            let reason = r.as_ref().ok().and_then(|v| v["stopReason"].as_str().map(String::from));
+            let last = LOG.lock().unwrap().iter().rev().find(|e| e.kind == Kind::Assistant).map(|e| e.text.clone()).unwrap_or_default();
+            let step = if here { loop_step(true, reason.as_deref(), &last, LOOP_ROUNDS.load(Relaxed)) } else { LoopStep::Off };
+            let note = match step {
+                LoopStep::Again => {
+                    LOOP_ROUNDS.fetch_add(1, Relaxed);
+                    next = Some(LOOP_SAYS.to_string());
+                    None
+                }
+                LoopStep::Done => Some("Loop: Mistral says the task is complete. Loop is off.".to_string()),
+                LoopStep::Capped => Some(format!("Loop stopped after {LOOP_CAP} rounds without Mistral saying the task is complete. Turn Loop on again to go on.")),
+                LoopStep::Off => Some("Loop is off: the reply did not end normally.".to_string()),
+            };
+            if let Some(n) = note {
+                LOOP.store(false, Relaxed);
+                LOOP_ROUNDS.store(0, Relaxed);
+                LOG.lock().unwrap().push(Entry::new(Kind::Info, n));
+            }
+        }
         notify();
         if let Some(t) = next {
             send(t);
@@ -2848,6 +2894,7 @@ enum Act {
     Effort,
     Mode,
     Work,  // the Work button beside the mode: open Mistral Work in the browser, start its connector
+    Loop,  // keep going: when a reply ends, send "Carry on and keep working." until the task is done
     Usage, // the plan's budget beside it: read it again
     Folder,
     Panel,
@@ -2918,6 +2965,7 @@ fn tip_for(a: Act) -> Option<&'static str> {
         Act::Mode => "Mode (Shift+Tab)",
         Act::Work => "Open Mistral Work in your browser, and start your connector if nothing answers on its port. The dot is lit while that port answers.",
         Act::Usage => "How much of your plan's budget Vibe reports as used. Click to read it again.",
+        Act::Loop => "Loop: when a reply ends, Mistral is told to carry on and keep working, until it says the task is complete, you press Stop, or 25 rounds have run.",
         Act::Send => "Send (Enter)",
         Act::Stop => "Stop (Esc)",
         Act::Min => "Minimize",
@@ -5077,6 +5125,20 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         rt.FillEllipse(&D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: wr.left + 13.0, Y: row_y + 16.0 }, radiusX: 3.5, radiusY: 3.5 }, &b(if on { C_ACCENT } else { 0x6A6A6A })?);
         txt("Work", &g.small, rect(wr.left + 23.0, wr.top, wr.right, wr.bottom), &b(if on { 0xFFB37A } else { 0xC8C8C8 })?);
         left_end = wr.right;
+    }
+    // Loop: lit while on, with the round it is in
+    let looping = LOOP.load(Relaxed);
+    let rounds = LOOP_ROUNDS.load(Relaxed);
+    let loop_label = if looping && rounds > 0 { format!("Loop  {rounds}/{LOOP_CAP}") } else { "Loop".to_string() };
+    let lr = rect(left_end + 4.0, row_y, left_end + 4.0 + measure(g, &loop_label) + 38.0, row_y + 32.0);
+    if lr.right < mdl.left - 30.0 {
+        if looping {
+            rt.FillRoundedRectangle(&rrect(lr, 9.0), &b(0x3A2A1C)?);
+        }
+        pill(lr, Act::Loop, &mut hits)?;
+        lucide(rt, "rotate-cw", rect(lr.left + 8.0, lr.top, lr.left + 26.0, lr.bottom), 14.0, &b(if looping { C_ACCENT } else { 0x9B9B9B })?);
+        txt(&loop_label, &g.small, rect(lr.left + 29.0, lr.top, lr.right, lr.bottom), &b(if looping { 0xFFB37A } else { 0xC8C8C8 })?);
+        left_end = lr.right;
     }
     // the plan's budget, between the two groups when there is room for it
     if let Some((_, pct, _)) = ACCOUNT.lock().unwrap().clone() {
@@ -7304,6 +7366,11 @@ unsafe fn click_inner(hwnd: HWND, act: Act) {
         }
         Act::Folder => folder_menu(hwnd),
         Act::Work => work_toggle(),
+        Act::Loop => {
+            let on = !LOOP.load(Relaxed);
+            LOOP.store(on, Relaxed);
+            LOOP_ROUNDS.store(0, Relaxed);
+        }
         Act::Usage => refresh_account(true),
         Act::Panel => {
             UI.with(|u| {
@@ -8555,6 +8622,20 @@ shell = "bash"
         assert_eq!((reset_day("2026-12-31T23:00:00Z"), reset_day("soon"), reset_day("2026-13-01")), ("31 Dec".to_string(), String::new(), String::new()));
         assert_eq!(work_config(""), ("https://chat.mistral.ai/chat".to_string(), None, None));
         assert_eq!(work_config("port = 8765\nbridge=C:\\x\\start.vbs\n# note\nurl=\n"), ("https://chat.mistral.ai/chat".to_string(), Some("C:\\x\\start.vbs".to_string()), Some(8765)));
+    }
+
+    #[test]
+    fn loop_goes_again_only_after_a_normal_unfinished_reply() {
+        assert_eq!(loop_step(true, Some("end_turn"), "Did step 2, moving on.", 0), LoopStep::Again);
+        assert_eq!(loop_step(true, Some("end_turn"), "All checked.\n\nTASK COMPLETE", 3), LoopStep::Done);
+        assert_eq!(loop_step(true, Some("end_turn"), "Done.\n**TASK COMPLETE.**\n", 3), LoopStep::Done);
+        assert_eq!(loop_step(true, Some("end_turn"), "I will write TASK COMPLETE when finished.", 3), LoopStep::Again); // not on its own line
+        assert_eq!(loop_step(true, Some("end_turn"), "still going", LOOP_CAP), LoopStep::Capped);
+        for reason in [Some("cancelled"), Some("refusal"), Some("max_tokens"), None] {
+            assert_eq!(loop_step(true, reason, "x", 0), LoopStep::Off); // Stop, an error or a limit ends the loop
+        }
+        assert_eq!(loop_step(false, Some("end_turn"), "x", 0), LoopStep::Off);
+        assert!(LOOP_SAYS.starts_with("Carry on and keep working.") && LOOP_SAYS.ends_with(LOOP_DONE));
     }
 
     #[test]
