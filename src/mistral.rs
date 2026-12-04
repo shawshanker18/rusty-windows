@@ -411,14 +411,27 @@ pub fn loop_step(on: bool, stop_reason: Option<&str>, last_reply: &str, rounds: 
     }
 }
 
-/// The plan's budget as Vibe reports it (`_account/read`): (plan title, percent used, reset day).
-static ACCOUNT: Mutex<Option<(String, f64, String)>> = Mutex::new(None);
+/// The account as Vibe reports it (`_account/read`): (plan title, percent of the budget used when
+/// there is one, reset day). Vibe gives a budget only while the model in use is one of Mistral's.
+static ACCOUNT: Mutex<Option<(String, Option<f64>, String)>> = Mutex::new(None);
 
-/// What `_account/read` answered, kept for the composer row and the Context panel. None when the
-/// account has no budget to report (an API key without the permission, or signed out).
-pub fn account_of(r: &serde_json::Value) -> Option<(String, f64, String)> {
-    let pct = r["budget"]["usagePercentage"].as_f64()?;
-    Some((r["plan"]["title"].as_str().unwrap_or("").to_string(), pct.clamp(0.0, 100.0), reset_day(r["budget"]["resetAt"].as_str().unwrap_or(""))))
+/// What `_account/read` answered, kept for the composer row and the Context panel. None when it
+/// names neither a plan nor a budget (signed out).
+pub fn account_of(r: &serde_json::Value) -> Option<(String, Option<f64>, String)> {
+    let plan = r["plan"]["title"].as_str().unwrap_or("").to_string();
+    let pct = r["budget"]["usagePercentage"].as_f64().map(|p| p.clamp(0.0, 100.0));
+    (!plan.is_empty() || pct.is_some()).then(|| (plan, pct, reset_day(r["budget"]["resetAt"].as_str().unwrap_or(""))))
+}
+
+/// What the message box row says about money, most telling first: the budget when Vibe reports
+/// one, else what this session has cost, else the plan. "" when none of them is known.
+pub fn usage_chip(pct: Option<f64>, cost: f64, plan: &str) -> String {
+    match pct {
+        Some(p) => usage_label(p),
+        None if cost >= 0.005 => format!("${cost:.2} this session"),
+        None if !plan.is_empty() => format!("{plan} plan"),
+        None => String::new(),
+    }
 }
 
 /// "2027-01-01T00:00:00Z" as "1 Jan"; "" when it is not a date.
@@ -2964,7 +2977,7 @@ fn tip_for(a: Act) -> Option<&'static str> {
         Act::Effort => "Thinking",
         Act::Mode => "Mode (Shift+Tab)",
         Act::Work => "Open Mistral Work in your browser, and start your connector if nothing answers on its port. The dot is lit while that port answers.",
-        Act::Usage => "How much of your plan's budget Vibe reports as used. Click to read it again.",
+        Act::Usage => "Your plan's budget as Vibe reports it; for a model it gives no budget for, what this session has cost, or your plan. Click to read it again.",
         Act::Loop => "Loop: when a reply ends, Mistral is told to carry on and keep working, until it says the task is complete, you press Stop, or 25 rounds have run.",
         Act::Send => "Send (Enter)",
         Act::Stop => "Stop (Esc)",
@@ -4426,8 +4439,11 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             }
             if let Some((plan, pct, reset)) = ACCOUNT.lock().unwrap().clone() {
                 let plan = if plan.is_empty() { "Plan".to_string() } else { format!("{plan} plan") };
-                let reset = if reset.is_empty() { String::new() } else { format!(", resets {reset}") };
-                txt(&format!("{plan} budget: {}{reset}", usage_label(pct).replace("  \u{00B7}  ", ", ")), &g.small, rect(x + 17.0, py, cw - 16.0, py + 22.0), &soft);
+                let line = match pct {
+                    Some(p) => format!("{plan} budget: {}{}", usage_label(p).replace("  \u{00B7}  ", ", "), if reset.is_empty() { String::new() } else { format!(", resets {reset}") }),
+                    None => format!("{plan}: Vibe reports no budget for this model"),
+                };
+                txt(&line, &g.small, rect(x + 17.0, py, cw - 16.0, py + 22.0), &soft);
                 py += 24.0;
             }
         }
@@ -5143,9 +5159,14 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         txt(&loop_label, &g.small, rect(lr.left + 29.0, lr.top, lr.right, lr.bottom), &b(if looping { 0xFFFFFF } else { 0xC8C8C8 })?);
         left_end = lr.right;
     }
-    // the plan's budget, between the two groups when there is room for it
-    if let Some((_, pct, _)) = ACCOUNT.lock().unwrap().clone() {
-        let label = usage_label(pct);
+    // money, between the two groups when there is room for it: the plan's budget, else this session's
+    // cost, else the plan (from Vibe's account, or its saved sign-in before a session is open)
+    let account = ACCOUNT.lock().unwrap().clone();
+    let pct = account.as_ref().and_then(|a| a.1);
+    let plan_name = account.as_ref().map(|a| a.0.clone()).filter(|p| !p.is_empty()).or_else(|| PLAN_LABEL.lock().unwrap().clone()).unwrap_or_default();
+    let label = usage_chip(pct, *COST.lock().unwrap(), &plan_name);
+    if !label.is_empty() {
+        let pct = pct.unwrap_or(0.0);
         let lw = measure(g, &label);
         let ur = rect(left_end + 6.0, row_y, left_end + 6.0 + lw + 22.0, row_y + 32.0);
         if ur.right < mdl.left - 30.0 {
@@ -8257,7 +8278,8 @@ pub unsafe fn run(folder: Option<String>) -> windows::core::Result<()> {
     let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     BufferedPaintInit()?;
-    crate::dialog::set_theme(crate::dialog::MISTRAL); // this window's own dialogs: its orange, flat, animated
+    crate::dialog::set_theme(crate::dialog::MISTRAL); // this window's own dialogs: black and white, flat, animated
+    crate::menu::set_theme(0x151515, 0x262626, 0x2A2A2A); // and its menus: the same black surface
     let home = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\".into());
     let cwd = std::env::current_dir().ok().map(|d| d.display().to_string());
     let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.display().to_string()));
@@ -8760,8 +8782,12 @@ shell = "bash"
     #[test]
     fn the_plan_budget_and_work_settings_read_as_given() {
         let r = json!({ "plan": { "title": "Free" }, "budget": { "usagePercentage": 81.89942814, "resetAt": "2027-01-01T00:00:00Z", "paygEnabled": false } });
-        assert_eq!(account_of(&r), Some(("Free".to_string(), 81.89942814, "1 Jan".to_string())));
-        assert_eq!(account_of(&json!({ "plan": { "title": "Free" }, "budget": null })), None); // no budget: nothing is shown
+        assert_eq!(account_of(&r), Some(("Free".to_string(), Some(81.89942814), "1 Jan".to_string())));
+        // no budget (the model in use is not Mistral's): the plan is still known
+        assert_eq!(account_of(&json!({ "plan": { "title": "Free" }, "budget": null })), Some(("Free".to_string(), None, String::new())));
+        assert_eq!(account_of(&json!({ "status": "signed_out" })), None);
+        assert_eq!(usage_chip(Some(81.9), 0.5, "Free"), "82% used  \u{00B7}  18% left");
+        assert_eq!((usage_chip(None, 0.034, "Free"), usage_chip(None, 0.0, "Free"), usage_chip(None, 0.0, "")), ("$0.03 this session".to_string(), "Free plan".to_string(), String::new()));
         assert_eq!(usage_label(81.89942814), "82% used  \u{00B7}  18% left");
         assert_eq!((usage_label(0.0), usage_label(140.0)), ("0% used  \u{00B7}  100% left".to_string(), "100% used  \u{00B7}  0% left".to_string()));
         assert_eq!((reset_day("2026-12-31T23:00:00Z"), reset_day("soon"), reset_day("2026-13-01")), ("31 Dec".to_string(), String::new(), String::new()));

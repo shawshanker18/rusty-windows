@@ -140,10 +140,22 @@ fn with<R>(hwnd: HWND, f: impl FnOnce(&mut St) -> R) -> Option<R> {
     MENUS.with(|m| m.try_borrow_mut().ok().and_then(|mut m| m.iter_mut().find(|s| s.hwnd == hwnd.0 as isize).map(f)))
 }
 
+/// A menu's colours when a window has its own look: (surface, the row under the pointer, the
+/// separator line). None is the shell's own (Windows 11's menu grey on its backdrop).
+thread_local!(static THEME: std::cell::Cell<Option<(u32, u32, u32)>> = const { std::cell::Cell::new(None) });
+pub fn set_theme(surface: u32, hover: u32, line: u32) {
+    THEME.with(|t| t.set(Some((surface, hover, line))));
+}
+
 unsafe fn draw(st: &mut St, w: f32) -> windows::core::Result<()> {
     let rt = st.rt.clone().unwrap();
     let dw = st.dw.clone().unwrap();
-    rt.Clear(Some(&crate::flyout::base(rgb(0x2C2C2C))));
+    let theme = THEME.with(|t| t.get());
+    let (c_hover, c_line) = theme.map_or((0x383838, 0x3B3B3B), |t| (t.1, t.2));
+    match theme {
+        Some((surface, _, _)) => rt.Clear(Some(&rgb(surface))),
+        None => rt.Clear(Some(&crate::flyout::base(rgb(0x2C2C2C)))),
+    }
     let b = |c: u32| rt.CreateSolidColorBrush(&rgb(c), None);
     let fmt = |family: windows::core::PCWSTR, size: f32, align: DWRITE_TEXT_ALIGNMENT| -> windows::core::Result<IDWriteTextFormat> {
         let f = dw.CreateTextFormat(family, None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"))?;
@@ -161,11 +173,11 @@ unsafe fn draw(st: &mut St, w: f32) -> windows::core::Result<()> {
     let any_glyph = st.items.iter().any(|i| i.glyph != 0 || i.checked);
     for (k, (it, (y0, y1))) in st.items.iter().zip(rows).enumerate() {
         if it.id == 0 {
-            rt.FillRectangle(&rect(0.0, (y0 + y1) / 2.0, w, (y0 + y1) / 2.0 + 1.0), &b(0x3B3B3B)?);
+            rt.FillRectangle(&rect(0.0, (y0 + y1) / 2.0, w, (y0 + y1) / 2.0 + 1.0), &b(c_line)?);
             continue;
         }
         if (st.hover == Some(k) || (st.child && st.open == Some(k))) && it.enabled {
-            rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(PAD, y0, w - PAD, y1), radiusX: 4.0, radiusY: 4.0 }, &b(0x383838)?);
+            rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(PAD, y0, w - PAD, y1), radiusX: 4.0, radiusY: 4.0 }, &b(c_hover)?);
         }
         let fg = b(if it.enabled { 0xFFFFFF } else { 0x7A7A7A })?;
         if it.checked {
