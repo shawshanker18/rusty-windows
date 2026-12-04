@@ -8830,7 +8830,7 @@ shell = "bash"
 
     #[test]
     fn a_chosen_name_is_one_short_line() {
-        assert_eq!(clean_name("  Shash \n the\tBuilder  "), "Shash the Builder");
+        assert_eq!(clean_name("  Ada \n the\tBuilder  "), "Ada the Builder");
         assert_eq!(clean_name(""), "");
         assert_eq!(clean_name(&"x".repeat(90)).chars().count(), 40);
     }
