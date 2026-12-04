@@ -385,6 +385,108 @@ pub fn same_named(cfg: &serde_json::Value, id: &str, value: &str) -> Vec<String>
     all.into_iter().filter(|o| o.0 != value && name_key(&o.1, &o.0) == mine).map(|o| o.0).collect()
 }
 
+/// The plan's budget as Vibe reports it (`_account/read`): (plan title, percent used, reset day).
+static ACCOUNT: Mutex<Option<(String, f64, String)>> = Mutex::new(None);
+
+/// What `_account/read` answered, kept for the composer row and the Context panel. None when the
+/// account has no budget to report (an API key without the permission, or signed out).
+pub fn account_of(r: &serde_json::Value) -> Option<(String, f64, String)> {
+    let pct = r["budget"]["usagePercentage"].as_f64()?;
+    Some((r["plan"]["title"].as_str().unwrap_or("").to_string(), pct.clamp(0.0, 100.0), reset_day(r["budget"]["resetAt"].as_str().unwrap_or(""))))
+}
+
+/// "2027-01-01T00:00:00Z" as "1 Jan"; "" when it is not a date.
+pub fn reset_day(iso: &str) -> String {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let mut parts = iso.get(..10).unwrap_or("").split('-');
+    match (parts.next().and_then(|y| y.parse::<u32>().ok()), parts.next().and_then(|m| m.parse::<usize>().ok()), parts.next().and_then(|d| d.parse::<u32>().ok())) {
+        (Some(_), Some(m @ 1..=12), Some(d @ 1..=31)) => format!("{d} {}", MONTHS[m - 1]),
+        _ => String::new(),
+    }
+}
+
+/// "82% used  \u{00B7}  18% left".
+pub fn usage_label(pct: f64) -> String {
+    let used = pct.round().clamp(0.0, 100.0);
+    format!("{used:.0}% used  \u{00B7}  {:.0}% left", 100.0 - used)
+}
+
+/// Ask Vibe for the plan's budget, at most once a minute unless `now` (a click). In the background.
+fn refresh_account(now: bool) {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let Some(sid) = settings().session else { return };
+    {
+        let mut last = LAST.lock().unwrap();
+        if !now && last.is_some_and(|t| t.elapsed().as_secs() < 60) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    std::thread::spawn(move || {
+        if let Ok(r) = call("_account/read", serde_json::json!({ "sessionId": sid })) {
+            *ACCOUNT.lock().unwrap() = account_of(&r);
+            notify();
+        }
+    });
+}
+
+/// Whether the connector Work acts on this PC through is answering on its port right now
+/// (None: no port is set up). Asked at most every 3 s: this is read while drawing.
+fn work_ready() -> Option<bool> {
+    static SEEN: Mutex<Option<(std::time::Instant, Option<bool>)>> = Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap();
+    if let Some((at, v)) = *seen {
+        if at.elapsed().as_secs() < 3 {
+            return v;
+        }
+    }
+    let port = work_config(&std::fs::read_to_string(vibe_home().join("mistral-code-work.txt")).unwrap_or_default()).2;
+    let v = port.map(listening_on);
+    *seen = Some((std::time::Instant::now(), v));
+    v
+}
+
+fn listening_on(port: u16) -> bool {
+    std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port)), std::time::Duration::from_millis(200)).is_ok()
+}
+
+/// What `~/.vibe/mistral-code-work.txt` sets (key=value lines, all optional): `url` of Work,
+/// `bridge` (a script that starts the connector Work acts on this PC through) and its `port`.
+pub fn work_config(text: &str) -> (String, Option<String>, Option<u16>) {
+    let get = |k: &str| text.lines().filter_map(|l| l.trim().split_once('=')).find(|(key, _)| key.trim() == k).map(|(_, v)| v.trim().to_string()).filter(|v| !v.is_empty());
+    (get("url").unwrap_or_else(|| "https://chat.mistral.ai/chat".into()), get("bridge"), get("port").and_then(|p| p.parse().ok()))
+}
+
+/// The Work button: Mistral Work, in the browser the user is signed in to. Work is Mistral's own
+/// chat on its own free allowance; nothing typed in this window goes to it. It acts on this PC
+/// through the user's connector, which is started first when the settings file names its script.
+/// Runs in the background (starting the connector can take seconds) and says what happened.
+fn work_toggle() {
+    std::thread::spawn(|| {
+        let (url, bridge, port) = work_config(&std::fs::read_to_string(vibe_home().join("mistral-code-work.txt")).unwrap_or_default());
+        let connector = match (port, &bridge) {
+            (Some(p), _) if listening_on(p) => format!("Your connector is running (port {p}), so Work can act on this PC."),
+            (Some(p), Some(script)) => {
+                use std::os::windows::process::CommandExt;
+                let started = std::process::Command::new("cmd").args(["/c", "start", "", script]).creation_flags(0x0800_0000).spawn().is_ok();
+                if started && (0..60).any(|_| { std::thread::sleep(std::time::Duration::from_millis(250)); listening_on(p) }) {
+                    format!("Started your connector (port {p}), so Work can act on this PC.")
+                } else {
+                    format!("Your connector did not start (port {p} is not answering): Work can chat, but not act on this PC. Its script: {script}")
+                }
+            }
+            (Some(p), None) => format!("Your connector is not running (port {p}): Work can chat, but not act on this PC."),
+            (None, _) => "No connector is set up in ~/.vibe/mistral-code-work.txt (port=, bridge=), so Work can chat; whether it can act on this PC is not known here.".to_string(),
+        };
+        let opened = safe_link(&url) && unsafe {
+            windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &windows::core::HSTRING::from(url.as_str()), None, None, SW_SHOWNORMAL).0 as usize > 32
+        };
+        let note = if opened { format!("Opened Mistral Work in your browser. {connector} Messages typed here still go to Vibe Code.") } else { format!("Couldn't open Work at {url}. {connector}") };
+        LOG.lock().unwrap().push(Entry::new(Kind::Info, note));
+        notify();
+    });
+}
+
 /// One of Vibe's session options (mode, model, thinking): (current value, [(value, name, description)]).
 pub fn config_of(cfg: &serde_json::Value, id: &str) -> Option<(String, Vec<(String, String, String)>)> {
     let o = cfg.as_array()?.iter().find(|o| o["id"] == id)?;
@@ -432,6 +534,7 @@ fn load_saved_config() {
 
 /// What session/new, session/load and set_config_option answer with: the options, and the folder's trust.
 fn took_session(r: &serde_json::Value) {
+    refresh_account(false);
     if r["configOptions"].is_array() {
         *CONFIG.lock().unwrap() = r["configOptions"].clone();
         save_config();
@@ -2720,6 +2823,8 @@ enum Act {
     Model,
     Effort,
     Mode,
+    Work,  // the Work button beside the mode: Mistral Work in its own window, on or off
+    Usage, // the plan's budget beside it: read it again
     Folder,
     Panel,
     Link(usize), // a link in a reply (index into Ui::links)
@@ -2787,6 +2892,8 @@ fn tip_for(a: Act) -> Option<&'static str> {
         Act::Model => "Model",
         Act::Effort => "Thinking",
         Act::Mode => "Mode (Shift+Tab)",
+        Act::Work => "Open Mistral Work (free chat) in your browser and make sure the connector it acts on this PC through is running. The dot is lit while that connector answers.",
+        Act::Usage => "How much of this month's plan budget is used. Click to read it again.",
         Act::Send => "Send (Enter)",
         Act::Stop => "Stop (Esc)",
         Act::Min => "Minimize",
@@ -4241,6 +4348,12 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                 txt(&format!("Session cost so far: ${cost:.2}"), &g.small, rect(x + 17.0, py, cw - 16.0, py + 22.0), &soft);
                 py += 24.0;
             }
+            if let Some((plan, pct, reset)) = ACCOUNT.lock().unwrap().clone() {
+                let plan = if plan.is_empty() { "Plan".to_string() } else { format!("{plan} plan") };
+                let reset = if reset.is_empty() { String::new() } else { format!(", resets {reset}") };
+                txt(&format!("{plan} budget: {}{reset}", usage_label(pct).replace("  \u{00B7}  ", ", ")), &g.small, rect(x + 17.0, py, cw - 16.0, py + 22.0), &soft);
+                py += 24.0;
+            }
         }
         py += 14.0;
 
@@ -4884,6 +4997,16 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     pill(mr, Act::Mode, &mut hits)?;
     txt(&mode, &g.small, rect(mr.left + 11.0, mr.top, mr.right, mr.bottom), &b(if risky { 0xE8A33D } else { 0xC8C8C8 })?);
     lucide(rt, "chevron-down", rect(mr.right - 22.0, mr.top, mr.right - 8.0, mr.bottom), 12.0, &dim);
+    // Work: Mistral's free chat, in the browser; the dot is lit while its connector to this PC answers
+    let on = work_ready() == Some(true);
+    let wr = rect(mr.right + 4.0, row_y, mr.right + 4.0 + measure(g, "Work") + 34.0, row_y + 32.0);
+    if on {
+        rt.FillRoundedRectangle(&rrect(wr, 9.0), &b(0x3A2A1C)?);
+    }
+    pill(wr, Act::Work, &mut hits)?;
+    rt.FillEllipse(&D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: wr.left + 13.0, Y: row_y + 16.0 }, radiusX: 3.5, radiusY: 3.5 }, &b(if on { C_ACCENT } else { 0x6A6A6A })?);
+    txt("Work", &g.small, rect(wr.left + 23.0, wr.top, wr.right, wr.bottom), &b(if on { 0xFFB37A } else { 0xC8C8C8 })?);
+    let left_end = wr.right;
     // right: send (or stop), voice, the model and thinking, the context meter
     let busy = BUSY.load(Relaxed);
     let typed = GetWindowTextLengthW(HWND(EDIT.load(Relaxed) as *mut c_void)) > 0;
@@ -4924,6 +5047,16 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         sink.Close()?;
         rt.DrawGeometry(&geo, &b(if p > 90.0 { 0xF2B04D } else { 0x338CED })?, 2.0, None);
         hits.push((rect(c.X - 10.0, c.Y - 10.0, c.X + 10.0, c.Y + 10.0), Act::Panel));
+    }
+    // the plan's budget, between the two groups when there is room for it
+    if let Some((_, pct, _)) = ACCOUNT.lock().unwrap().clone() {
+        let label = usage_label(pct);
+        let lw = measure(g, &label);
+        let ur = rect(left_end + 6.0, row_y, left_end + 6.0 + lw + 22.0, row_y + 32.0);
+        if ur.right < mdl.left - 30.0 {
+            pill(ur, Act::Usage, &mut hits)?;
+            txt(&label, &g.small, rect(ur.left + 11.0, ur.top, ur.right, ur.bottom), &b(if pct >= 90.0 { 0xF2B04D } else { 0x9B9B9B })?);
+        }
     }
     let page = PAGE.load(Relaxed).max(std::env::var("SHELLBITS_PAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(0)); // the env var: renders only
     if page != 0 {
@@ -7117,6 +7250,8 @@ unsafe fn click_inner(hwnd: HWND, act: Act) {
             }
         }
         Act::Folder => folder_menu(hwnd),
+        Act::Work => work_toggle(),
+        Act::Usage => refresh_account(true),
         Act::Panel => {
             UI.with(|u| {
                 let mut u = u.borrow_mut();
@@ -8349,6 +8484,18 @@ shell = "bash"
         assert_eq!(start_folder(None, Some("C:\\Windows"), None, None, &home), "C:\\Windows");
         assert_eq!(start_folder(None, Some("C:\\Windows"), Some("c:\\windows"), Some("C:\\"), &home), "C:\\");
     }
+    #[test]
+    fn the_plan_budget_and_work_settings_read_as_given() {
+        let r = json!({ "plan": { "title": "Free" }, "budget": { "usagePercentage": 81.89942814, "resetAt": "2027-01-01T00:00:00Z", "paygEnabled": false } });
+        assert_eq!(account_of(&r), Some(("Free".to_string(), 81.89942814, "1 Jan".to_string())));
+        assert_eq!(account_of(&json!({ "plan": { "title": "Free" }, "budget": null })), None); // no budget: nothing is shown
+        assert_eq!(usage_label(81.89942814), "82% used  \u{00B7}  18% left");
+        assert_eq!((usage_label(0.0), usage_label(140.0)), ("0% used  \u{00B7}  100% left".to_string(), "100% used  \u{00B7}  0% left".to_string()));
+        assert_eq!((reset_day("2026-12-31T23:00:00Z"), reset_day("soon"), reset_day("2026-13-01")), ("31 Dec".to_string(), String::new(), String::new()));
+        assert_eq!(work_config(""), ("https://chat.mistral.ai/chat".to_string(), None, None));
+        assert_eq!(work_config("port = 8765\nbridge=C:\\x\\start.vbs\n# note\nurl=\n"), ("https://chat.mistral.ai/chat".to_string(), Some("C:\\x\\start.vbs".to_string()), Some(8765)));
+    }
+
     #[test]
     fn a_session_from_a_newer_vibe_says_so() {
         let e = "invalid session checkpoint JSON: unknown field `committed_token_usage`, expected one of `checkpoint_version`, `context` at line 1 column 47";
