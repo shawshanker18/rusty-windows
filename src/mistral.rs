@@ -368,6 +368,23 @@ pub fn clean_title(t: &str) -> String {
 
 // ======================= Vibe's session options =======================
 
+/// What two rows of an option list are compared by: the name's letters and digits ("GLM-5.3" and
+/// "GLM 5.3" are one model), or the value when there is no name.
+fn name_key(name: &str, value: &str) -> String {
+    let k: String = name.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
+    if k.is_empty() { value.to_string() } else { k }
+}
+
+/// The other values Vibe lists under the same name as `value`: what to try when it refuses `value`
+/// (it lists a catalog model's id that its own configuration then calls unknown).
+pub fn same_named(cfg: &serde_json::Value, id: &str, value: &str) -> Vec<String> {
+    let s = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
+    let all: Vec<(String, String)> = cfg.as_array().and_then(|a| a.iter().find(|o| o["id"] == id))
+        .and_then(|o| o["options"].as_array()).into_iter().flatten().map(|x| (s(&x["value"]), s(&x["name"]))).collect();
+    let Some(mine) = all.iter().find(|o| o.0 == value).map(|o| name_key(&o.1, &o.0)) else { return Vec::new() };
+    all.into_iter().filter(|o| o.0 != value && name_key(&o.1, &o.0) == mine).map(|o| o.0).collect()
+}
+
 /// One of Vibe's session options (mode, model, thinking): (current value, [(value, name, description)]).
 pub fn config_of(cfg: &serde_json::Value, id: &str) -> Option<(String, Vec<(String, String, String)>)> {
     let o = cfg.as_array()?.iter().find(|o| o["id"] == id)?;
@@ -376,10 +393,7 @@ pub fn config_of(cfg: &serde_json::Value, id: &str) -> Option<(String, Vec<(Stri
     // Vibe lists a model twice when both the local config and its catalog know it ("Mistral Large 4"
     // as mistral-large-4-0-3 and mistral-large-4-0, "GLM-5.3" and "GLM 5.3"): one row per name,
     // the current one if it is among them, else the catalog's (listed later).
-    let key = |name: &str, value: &str| -> String {
-        let k: String = name.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
-        if k.is_empty() { value.to_string() } else { k }
-    };
+    let key = name_key;
     let mut opts: Vec<(String, String, String)> = Vec::new();
     for x in o["options"].as_array().into_iter().flatten() {
         let opt = (s(&x["value"]), s(&x["name"]), s(&x["description"]));
@@ -429,6 +443,8 @@ fn took_session(r: &serde_json::Value) {
 
 /// A picker choice: sent to Vibe for the open session, or kept for the next session's start.
 fn choose(id: &str, value: String) {
+    let before = config_value(id);
+    let others = same_named(&CONFIG.lock().unwrap(), id, &value);
     set_current(&mut CONFIG.lock().unwrap(), id, &value);
     save_config();
     if settings().session.is_none() {
@@ -439,10 +455,20 @@ fn choose(id: &str, value: String) {
     }
     let id = id.to_string();
     std::thread::spawn(move || {
-        let r = ensure_session().and_then(|sid| call("session/set_config_option", serde_json::json!({ "sessionId": sid, "configId": id, "value": value })));
+        let set = |v: &str| ensure_session().and_then(|sid| call("session/set_config_option", serde_json::json!({ "sessionId": sid, "configId": id, "value": v })));
+        let mut r = set(&value);
+        for other in &others {
+            if r.is_ok() { break; }
+            if let Ok(ok) = set(other) { r = Ok(ok); }
+        }
         match r {
             Ok(r) => took_session(&r),
-            Err(e) => LOG.lock().unwrap().push(Entry::new(Kind::Info, format!("Couldn't change that setting: {e}"))),
+            Err(e) => {
+                // nothing was accepted: show what Vibe is really using, not the row that was clicked
+                set_current(&mut CONFIG.lock().unwrap(), &id, &before);
+                save_config();
+                LOG.lock().unwrap().push(Entry::new(Kind::Info, format!("Couldn't change that setting: {e}")));
+            }
         }
         notify();
     });
@@ -1130,6 +1156,19 @@ fn ensure_session() -> Result<String, String> {
     }
 }
 
+/// Why a session did not open, in words a person can act on. Vibe refuses a session whose saved
+/// state has a field its version does not know: that is another Vibe (the desktop app's, usually)
+/// having saved it since, not a damaged session.
+pub fn open_error(e: &str, vibe: &str) -> String {
+    if e.contains("invalid session checkpoint") && e.contains("unknown field") {
+        let v = if vibe.is_empty() { String::new() } else { format!(" {vibe}") };
+        return format!("This session was last saved by a newer Mistral Vibe than the one this app runs (Vibe{v}), so it can't be opened here yet. Nothing is lost: it still opens in the Vibe desktop app. To open it here, update the command-line Vibe to the desktop app's version (uv tool install --reinstall --force mistral-vibe==<version>), then open the session again.
+
+Vibe said: {e}");
+    }
+    format!("Couldn't open this session: {e}")
+}
+
 /// The last folder a session was started in: where the window opens next time.
 fn remember_folder(f: &str) {
     let _ = std::fs::write(state_file("mistral-folder.txt"), f);
@@ -1212,7 +1251,7 @@ fn open_failed(id: &str, e: &str) {
         }
         log.push(Entry::new(Kind::Info, "This session is open in another Vibe window (the Vibe app or vibe in a terminal), so this is what it last saved. Close it there, then click it here again to carry on."));
     } else {
-        log.push(Entry::new(Kind::Info, format!("Couldn't open this session: {e}")));
+        log.push(Entry::new(Kind::Info, open_error(&e, &VIBE_VERSION.lock().unwrap())));
     }
 }
 
@@ -1522,6 +1561,9 @@ fn term_runs() -> Vec<Vec<(String, u8)>> {
 }
 
 unsafe extern "system" fn term_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_SETFOCUS {
+        TERM_FOCUS.store(true, Relaxed);
+    }
     // Up / Down in an empty box: the console's own command history
     if msg == WM_KEYDOWN && (wp.0 == VK_UP.0 as usize || wp.0 == VK_DOWN.0 as usize) && GetWindowTextLengthW(hwnd) == 0 {
         term_send(if wp.0 == VK_UP.0 as usize { "\x1b[A" } else { "\x1b[B" });
@@ -1547,6 +1589,16 @@ unsafe extern "system" fn term_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     CallWindowProcW(prev, hwnd, msg, wp, lp)
 }
 static TERM_PROC: AtomicIsize = AtomicIsize::new(0);
+/// The terminal's command line had the keyboard last (not the message box): where it goes back to
+/// when the window is clicked in the terminal or comes to the front again.
+static TERM_FOCUS: AtomicBool = AtomicBool::new(false);
+
+/// The box the keyboard belongs in now: the terminal's while its pane is open and it was typed in
+/// last, the message box otherwise.
+unsafe fn focus_home() {
+    let term = TERM_FOCUS.load(Relaxed) && UI.with(|u| u.borrow().pane == Some(Pane::Terminal));
+    let _ = SetFocus(Some(HWND(if term { TEDIT.load(Relaxed) } else { EDIT.load(Relaxed) } as *mut c_void)));
+}
 
 /// Listening TCP ports from `netstat -ano -p tcp` that a browser could open (1024 and up), with the
 /// process id, each port once.
@@ -5544,6 +5596,9 @@ unsafe fn paste_picture(edit: HWND) -> bool {
 }
 
 unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_SETFOCUS {
+        TERM_FOCUS.store(false, Relaxed);
+    }
     // the suggestion list: Up / Down pick, Tab or Enter put it in, Esc puts the list away
     if msg == WM_KEYDOWN && matches!(VIRTUAL_KEY(wp.0 as u16), VK_UP | VK_DOWN | VK_TAB | VK_RETURN | VK_ESCAPE) && GetKeyState(VK_SHIFT.0 as i32) >= 0 {
         if let Some((_, list)) = current_suggestions() {
@@ -7661,7 +7716,12 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             match hit(x, y) {
                 Some(a) => click(hwnd, a),
                 None => {
-                    let _ = SetFocus(Some(HWND(EDIT.load(Relaxed) as *mut c_void)));
+                    // a click on the terminal's output is a click into the terminal
+                    let mut rc = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut rc);
+                    let cw = rc.right as f32 / s;
+                    TERM_FOCUS.store(UI.with(|u| u.borrow().pane == Some(Pane::Terminal)) && x >= cw - pane_w(cw), Relaxed);
+                    focus_home();
                 }
             }
         }
@@ -7712,9 +7772,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             });
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
-        WM_SETFOCUS => {
-            let _ = SetFocus(Some(HWND(EDIT.load(Relaxed) as *mut c_void)));
-        }
+        WM_SETFOCUS => focus_home(),
         WM_ERASEBKGND => return LRESULT(1),
         WM_PAINT => paint(hwnd),
         WM_CLOSE => {
@@ -8008,6 +8066,10 @@ mod tests {
             { "value": "l2", "name": "Mistral Large 4" }, { "value": "g2", "name": "GLM 5.3" }, { "value": "d", "name": "DeepSeek V4.1" }] }]);
         let v: Vec<String> = config_of(&dup, "model").unwrap().1.into_iter().map(|o| o.0).collect();
         assert_eq!(v, ["l2", "g1", "d"]);
+        // the same model's other id: what is tried when Vibe refuses the one shown
+        assert_eq!(same_named(&dup, "model", "l2"), ["l1"]);
+        assert_eq!(same_named(&dup, "model", "g1"), ["g2"]);
+        assert!(same_named(&dup, "model", "d").is_empty() && same_named(&dup, "model", "nope").is_empty() && same_named(&dup, "mode", "l2").is_empty());
         let modes: Vec<String> = ["ask", "accept-edits", "auto-approve", "planner"].iter().map(|s| s.to_string()).collect();
         assert_eq!(next_mode(&modes, "accept-edits").as_deref(), Some("planner")); // auto-approve is skipped
         assert_eq!(next_mode(&modes, "planner").as_deref(), Some("ask"));
@@ -8285,6 +8347,13 @@ shell = "bash"
         assert_eq!(start_folder(None, Some("C:\\Windows\\System32"), None, None, &home), home);
         assert_eq!(start_folder(None, Some("C:\\Windows"), None, None, &home), "C:\\Windows");
         assert_eq!(start_folder(None, Some("C:\\Windows"), Some("c:\\windows"), Some("C:\\"), &home), "C:\\");
+    }
+    #[test]
+    fn a_session_from_a_newer_vibe_says_so() {
+        let e = "invalid session checkpoint JSON: unknown field `committed_token_usage`, expected one of `checkpoint_version`, `context` at line 1 column 47";
+        let m = open_error(e, "3.1.5");
+        assert!(m.starts_with("This session was last saved by a newer Mistral Vibe") && m.contains("(Vibe 3.1.5)") && m.ends_with(e));
+        assert_eq!(open_error("no such session", ""), "Couldn't open this session: no such session");
     }
     #[test]
     fn highlight_ends_on_a_dollar_sign() {
