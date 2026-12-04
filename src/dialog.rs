@@ -126,6 +126,10 @@ unsafe fn draw(st: &St, h: f32) -> windows::core::Result<()> {
     let b = |c: u32| rt.CreateSolidColorBrush(&rgb(c), None);
     let th = theme();
     rt.Clear(Some(&rgb(th.bg)));
+    if th.compact {
+        // its own hairline edge, a step lighter than the surface
+        rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(0.5, 0.5, W - 0.5, h - 0.5), radiusX: 8.0, radiusY: 8.0 }, &b(0x3A3A3A)?, 1.0, None);
+    }
     if th.bar != th.bg {
         // the button bar is a shade darker, with a hairline above it
         rt.FillRectangle(&rect(0.0, h - BAR_H, W, h), &b(th.bar)?);
@@ -321,7 +325,9 @@ unsafe fn run(owner: Option<HWND>, title: &str, body: &str, buttons: &[&str], de
     let (pw, ph) = ((W * sc).round() as i32, (height(body_h, text.is_some()) * sc).round() as i32);
     let (x, y) = ((area.left + area.right - pw) / 2, (area.top + area.bottom - ph) / 2);
     let animate = theme().animate;
-    let ex = if owner.is_none() { WS_EX_TOPMOST | WS_EX_DLGMODALFRAME } else { WS_EX_DLGMODALFRAME } | if animate { WS_EX_LAYERED } else { WINDOW_EX_STYLE(0) };
+    // a themed dialog draws its own edge: the modal frame's pale line would show around it
+    let frame = if theme().compact { WINDOW_EX_STYLE(0) } else { WS_EX_DLGMODALFRAME };
+    let ex = if owner.is_none() { WS_EX_TOPMOST | frame } else { frame } | if animate { WS_EX_LAYERED } else { WINDOW_EX_STYLE(0) };
     let Ok(hwnd) = CreateWindowExW(ex, w!("shellbits_dialog"), &windows::core::HSTRING::from(title), WS_POPUP, x, y, pw, ph, owner, None, Some(inst.into()), None) else {
         ST.with(|s| *s.borrow_mut() = prev);
         return (None, None);

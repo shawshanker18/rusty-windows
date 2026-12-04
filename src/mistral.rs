@@ -5562,6 +5562,53 @@ pub fn clean_category(name: &str) -> Option<String> {
     (!n.is_empty() && !taken).then_some(n)
 }
 
+/// A session row being dragged: (its index, where the button went down, has it moved far enough to
+/// be a drag and not a click).
+static DRAG_SES: Mutex<Option<(usize, f32, f32, bool)>> = Mutex::new(None);
+
+#[derive(Debug, PartialEq)]
+pub enum Drop { Category(String), NoCategory, Pin, Nothing }
+
+/// What dropping a session on the group called `group` means: into that category, pinned, or (a
+/// time heading) back among the dated sessions with no category and no pin. Agent runs and
+/// Archived take nothing.
+pub fn drop_on(group: &str, categories: &[String]) -> Drop {
+    if let Some(c) = categories.iter().find(|c| c.eq_ignore_ascii_case(group)) {
+        Drop::Category(c.clone())
+    } else if group == "Pinned" {
+        Drop::Pin
+    } else if TIME_GROUPS.contains(&group) {
+        Drop::NoCategory
+    } else {
+        Drop::Nothing
+    }
+}
+
+/// Session `from` was dropped at (x, y): on a group's heading or on one of its sessions.
+unsafe fn drop_session(from: usize, x: f32, y: f32) {
+    let sessions = SESSIONS.lock().unwrap().clone();
+    let Some(id) = sessions.get(from).map(|s| s.id.clone()) else { return };
+    let group = match hit(x, y) {
+        Some(Act::Fold(k)) => UI.with(|u| u.borrow().group_names.get(k).cloned()),
+        Some(Act::Session(j) | Act::RowMenu(j)) if j != from => grouped(&sessions, &pins(), "").into_iter().find(|g| g.1.contains(&j)).map(|g| g.0),
+        _ => None,
+    };
+    let Some(group) = group else { return };
+    let pinned = pins().contains(&id);
+    match drop_on(&group, &category_names(&categories())) {
+        Drop::Category(c) => {
+            set_category(&id, Some(&c));
+            if pinned { toggle_pin(&id); } // a pinned session is listed under Pinned, not its category
+        }
+        Drop::NoCategory => {
+            set_category(&id, None);
+            if pinned { toggle_pin(&id); }
+        }
+        Drop::Pin => if !pinned { toggle_pin(&id) },
+        Drop::Nothing => {}
+    }
+}
+
 /// Sessions archived from this window (Vibe keeps them; they are only out of the list).
 static ARCHIVED: Mutex<Option<Vec<String>>> = Mutex::new(None);
 fn archived_file() -> std::path::PathBuf {
@@ -7978,6 +8025,10 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             if let Some(Act::Split(k)) = hit(x, y) {
                 DRAG.store(k as i32, Relaxed);
                 SetCapture(hwnd);
+            } else if let Some(Act::Session(i)) = hit(x, y) {
+                // perhaps the start of a drag to another group; a click if it does not move
+                *DRAG_SES.lock().unwrap() = Some((i, x, y, false));
+                SetCapture(hwnd);
             }
         }
         WM_SETCURSOR if (lp.0 & 0xFFFF) as u32 == HTCLIENT => {
@@ -7986,6 +8037,10 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let _ = ScreenToClient(hwnd, &mut pt);
             if DRAG.load(Relaxed) >= 0 || matches!(hit(pt.x as f32 / s, pt.y as f32 / s), Some(Act::Split(_))) {
                 SetCursor(LoadCursorW(None, IDC_SIZEWE).ok());
+                return LRESULT(1);
+            }
+            if DRAG_SES.lock().unwrap().is_some_and(|d| d.3) {
+                SetCursor(LoadCursorW(None, IDC_SIZEALL).ok()); // carrying a session
                 return LRESULT(1);
             }
             return DefWindowProcW(hwnd, msg, wp, lp);
@@ -8023,6 +8078,12 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_MOUSEMOVE => {
             let (x, y) = dips(lp);
+            if let Some(d) = DRAG_SES.lock().unwrap().as_mut() {
+                if !d.3 && ((x - d.1).abs() > 6.0 || (y - d.2).abs() > 6.0) {
+                    d.3 = true;
+                    SetCursor(LoadCursorW(None, IDC_SIZEALL).ok());
+                }
+            }
             let h = hit(x, y);
             let m = UI.with(|u| u.borrow().msgs.iter().position(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom + 28.0));
             if UI.with(|u| std::mem::replace(&mut u.borrow_mut().hover_msg, m) != m) {
@@ -8055,6 +8116,15 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_LBUTTONUP => {
             let (x, y) = dips(lp);
+            if let Some((from, _, _, moved)) = DRAG_SES.lock().unwrap().take() {
+                let _ = ReleaseCapture();
+                if moved {
+                    // a drag: the session goes where it was dropped, and nothing is clicked
+                    drop_session(from, x, y);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    return LRESULT(0);
+                }
+            }
             match hit(x, y) {
                 Some(a) => click(hwnd, a),
                 None => {
@@ -8726,6 +8796,15 @@ shell = "bash"
         assert_eq!(clean_category("  My \n games  "), Some("My games".to_string()));
         assert_eq!((clean_category(""), clean_category("today"), clean_category("PINNED"), clean_category("Agent Runs")), (None, None, None, None));
         assert_eq!(clean_category(&"x".repeat(80)).unwrap().chars().count(), 32);
+    }
+
+    #[test]
+    fn a_dropped_session_goes_where_the_group_says() {
+        let cats = vec!["Games".to_string(), "School".to_string()];
+        assert_eq!(drop_on("games", &cats), Drop::Category("Games".to_string()));
+        assert_eq!(drop_on("Pinned", &cats), Drop::Pin);
+        assert_eq!((drop_on("Today", &cats), drop_on("Earlier", &cats)), (Drop::NoCategory, Drop::NoCategory));
+        assert_eq!((drop_on(AGENT_RUNS, &cats), drop_on("Archived", &cats), drop_on("Nowhere", &cats)), (Drop::Nothing, Drop::Nothing, Drop::Nothing));
     }
 
     #[test]
