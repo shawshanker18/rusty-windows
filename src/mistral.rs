@@ -423,27 +423,33 @@ fn refresh_account(now: bool) {
         *last = Some(std::time::Instant::now());
     }
     std::thread::spawn(move || {
-        if let Ok(r) = call("_account/read", serde_json::json!({ "sessionId": sid })) {
-            *ACCOUNT.lock().unwrap() = account_of(&r);
-            notify();
-        }
+        // an error (signed out, another account, no permission) leaves nothing on screen, not the old figure
+        *ACCOUNT.lock().unwrap() = call("_account/read", serde_json::json!({ "sessionId": sid })).ok().and_then(|r| account_of(&r));
+        notify();
     });
 }
 
-/// Whether the connector Work acts on this PC through is answering on its port right now
-/// (None: no port is set up). Asked at most every 3 s: this is read while drawing.
+/// Whether something answers on the connector's port (None: no port is set up, or not asked yet).
+/// Read while drawing, so it only reads a number; the port is asked on another thread, at most
+/// every 3 s, and the window is drawn again when the answer changes.
 fn work_ready() -> Option<bool> {
-    static SEEN: Mutex<Option<(std::time::Instant, Option<bool>)>> = Mutex::new(None);
-    let mut seen = SEEN.lock().unwrap();
-    if let Some((at, v)) = *seen {
-        if at.elapsed().as_secs() < 3 {
-            return v;
-        }
+    use std::sync::atomic::AtomicU8;
+    static STATE: AtomicU8 = AtomicU8::new(0); // 0 not known / no port, 1 answering, 2 not answering
+    static ASKING: AtomicBool = AtomicBool::new(false);
+    static ASKED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let due = ASKED.lock().unwrap().is_none_or(|t| t.elapsed().as_secs() >= 3);
+    if due && !ASKING.swap(true, Relaxed) {
+        *ASKED.lock().unwrap() = Some(std::time::Instant::now());
+        std::thread::spawn(|| {
+            let port = work_config(&std::fs::read_to_string(vibe_home().join("mistral-code-work.txt")).unwrap_or_default()).2;
+            let now = match port.map(listening_on) { None => 0, Some(true) => 1, Some(false) => 2 };
+            if STATE.swap(now, Relaxed) != now {
+                notify();
+            }
+            ASKING.store(false, Relaxed);
+        });
     }
-    let port = work_config(&std::fs::read_to_string(vibe_home().join("mistral-code-work.txt")).unwrap_or_default()).2;
-    let v = port.map(listening_on);
-    *seen = Some((std::time::Instant::now(), v));
-    v
+    match STATE.load(Relaxed) { 1 => Some(true), 2 => Some(false), _ => None }
 }
 
 fn listening_on(port: u16) -> bool {
@@ -457,33 +463,42 @@ pub fn work_config(text: &str) -> (String, Option<String>, Option<u16>) {
     (get("url").unwrap_or_else(|| "https://chat.mistral.ai/chat".into()), get("bridge"), get("port").and_then(|p| p.parse().ok()))
 }
 
-/// The Work button: Mistral Work, in the browser the user is signed in to. Work is Mistral's own
-/// chat on its own free allowance; nothing typed in this window goes to it. It acts on this PC
-/// through the user's connector, which is started first when the settings file names its script.
-/// Runs in the background (starting the connector can take seconds) and says what happened.
+/// The Work button: the page in `url` (Mistral Work unless the settings file says otherwise), in
+/// the user's browser. Nothing typed in this window goes there. When the settings file names a
+/// connector port and its start script, the script is opened if nothing answers on the port.
+/// One run at a time; says what it is doing at once and what happened after, in the background.
 fn work_toggle() {
-    std::thread::spawn(|| {
-        let (url, bridge, port) = work_config(&std::fs::read_to_string(vibe_home().join("mistral-code-work.txt")).unwrap_or_default());
-        let connector = match (port, &bridge) {
-            (Some(p), _) if listening_on(p) => format!("Your connector is running (port {p}), so Work can act on this PC."),
-            (Some(p), Some(script)) => {
-                use std::os::windows::process::CommandExt;
-                let started = std::process::Command::new("cmd").args(["/c", "start", "", script]).creation_flags(0x0800_0000).spawn().is_ok();
-                if started && (0..60).any(|_| { std::thread::sleep(std::time::Duration::from_millis(250)); listening_on(p) }) {
-                    format!("Started your connector (port {p}), so Work can act on this PC.")
-                } else {
-                    format!("Your connector did not start (port {p} is not answering): Work can chat, but not act on this PC. Its script: {script}")
-                }
-            }
-            (Some(p), None) => format!("Your connector is not running (port {p}): Work can chat, but not act on this PC."),
-            (None, _) => "No connector is set up in ~/.vibe/mistral-code-work.txt (port=, bridge=), so Work can chat; whether it can act on this PC is not known here.".to_string(),
-        };
-        let opened = safe_link(&url) && unsafe {
-            windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &windows::core::HSTRING::from(url.as_str()), None, None, SW_SHOWNORMAL).0 as usize > 32
-        };
-        let note = if opened { format!("Opened Mistral Work in your browser. {connector} Messages typed here still go to Vibe Code.") } else { format!("Couldn't open Work at {url}. {connector}") };
-        LOG.lock().unwrap().push(Entry::new(Kind::Info, note));
+    static BUSY_WORK: AtomicBool = AtomicBool::new(false);
+    if BUSY_WORK.swap(true, Relaxed) {
+        return; // a click while the last one is still starting the connector
+    }
+    let say = |t: String| {
+        LOG.lock().unwrap().push(Entry::new(Kind::Info, t));
         notify();
+    };
+    std::thread::spawn(move || {
+        let (url, bridge, port) = work_config(&std::fs::read_to_string(vibe_home().join("mistral-code-work.txt")).unwrap_or_default());
+        let open = |target: &str| unsafe {
+            windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &windows::core::HSTRING::from(target), None, None, SW_SHOWNORMAL).0 as usize > 32
+        };
+        if safe_link(&url) && open(&url) {
+            say(format!("Opened {url} in your browser. Messages typed here still go to Vibe Code."));
+        } else {
+            say(format!("Couldn't open {url}."));
+        }
+        match (port, bridge) {
+            (Some(p), _) if listening_on(p) => say(format!("Something is answering on your connector's port ({p}), so it looks to be running.")),
+            (Some(p), Some(script)) if std::path::Path::new(&script).is_file() => {
+                say(format!("Nothing answers on port {p}. Starting your connector: {script}"));
+                // opened as a file by Windows, not through a command line: nothing in its name is run
+                let up = open(&script) && (0..60).any(|_| { std::thread::sleep(std::time::Duration::from_millis(250)); listening_on(p) });
+                say(if up { format!("Your connector now answers on port {p}.") } else { format!("Still nothing on port {p} after 15 s: the connector did not start. Work can chat, but will not reach this PC.") });
+            }
+            (Some(p), Some(script)) => say(format!("Nothing answers on port {p}, and its start script is not a file: {script}. Work can chat, but will not reach this PC.")),
+            (Some(p), None) => say(format!("Nothing answers on port {p} and no start script is set (bridge= in ~/.vibe/mistral-code-work.txt). Work can chat, but will not reach this PC.")),
+            (None, _) => {} // no connector set up: nothing to check, nothing to claim
+        }
+        BUSY_WORK.store(false, Relaxed);
     });
 }
 
@@ -544,10 +559,22 @@ fn took_session(r: &serde_json::Value) {
     }
 }
 
+/// Set one of a session's options, trying the other ids Vibe lists under the same name when it
+/// refuses the first (`via` is `call` or `request`). The first answer that is accepted, or the
+/// first refusal.
+fn set_option(via: fn(&str, serde_json::Value) -> Result<serde_json::Value, String>, sid: &str, id: &str, value: &str) -> Result<serde_json::Value, String> {
+    let others = same_named(&CONFIG.lock().unwrap(), id, value);
+    let set = |v: &str| via("session/set_config_option", serde_json::json!({ "sessionId": sid, "configId": id, "value": v }));
+    let first = set(value);
+    if first.is_ok() {
+        return first;
+    }
+    others.iter().find_map(|o| set(o).ok()).map(Ok).unwrap_or(first)
+}
+
 /// A picker choice: sent to Vibe for the open session, or kept for the next session's start.
 fn choose(id: &str, value: String) {
     let before = config_value(id);
-    let others = same_named(&CONFIG.lock().unwrap(), id, &value);
     set_current(&mut CONFIG.lock().unwrap(), id, &value);
     save_config();
     if settings().session.is_none() {
@@ -558,18 +585,15 @@ fn choose(id: &str, value: String) {
     }
     let id = id.to_string();
     std::thread::spawn(move || {
-        let set = |v: &str| ensure_session().and_then(|sid| call("session/set_config_option", serde_json::json!({ "sessionId": sid, "configId": id, "value": v })));
-        let mut r = set(&value);
-        for other in &others {
-            if r.is_ok() { break; }
-            if let Ok(ok) = set(other) { r = Ok(ok); }
-        }
-        match r {
+        match ensure_session().and_then(|sid| set_option(call, &sid, &id, &value)) {
             Ok(r) => took_session(&r),
             Err(e) => {
-                // nothing was accepted: show what Vibe is really using, not the row that was clicked
-                set_current(&mut CONFIG.lock().unwrap(), &id, &before);
-                save_config();
+                // nothing was accepted: show what Vibe is really using, not the row that was clicked -
+                // unless a later choice has been made meanwhile, which is then the one to leave alone
+                if config_value(&id) == value {
+                    set_current(&mut CONFIG.lock().unwrap(), &id, &before);
+                    save_config();
+                }
                 LOG.lock().unwrap().push(Entry::new(Kind::Info, format!("Couldn't change that setting: {e}")));
             }
         }
@@ -1243,8 +1267,9 @@ fn ensure_session() -> Result<String, String> {
                 }
             }
             for (cid, v) in want {
-                if let Ok(r) = request("session/set_config_option", serde_json::json!({ "sessionId": id, "configId": cid, "value": v })) {
-                    took_session(&r);
+                match set_option(request, &id, &cid, &v) {
+                    Ok(r) => took_session(&r),
+                    Err(e) => LOG.lock().unwrap().push(Entry::new(Kind::Info, format!("Couldn't set {cid} to {v}: {e}"))),
                 }
             }
             // listed at once, above the others
@@ -1265,9 +1290,7 @@ fn ensure_session() -> Result<String, String> {
 pub fn open_error(e: &str, vibe: &str) -> String {
     if e.contains("invalid session checkpoint") && e.contains("unknown field") {
         let v = if vibe.is_empty() { String::new() } else { format!(" {vibe}") };
-        return format!("This session was last saved by a newer Mistral Vibe than the one this app runs (Vibe{v}), so it can't be opened here yet. Nothing is lost: it still opens in the Vibe desktop app. To open it here, update the command-line Vibe to the desktop app's version (uv tool install --reinstall --force mistral-vibe==<version>), then open the session again.
-
-Vibe said: {e}");
+        return format!("Vibe{v} can't read this session's saved state: it has a field this version does not know. That usually means another Vibe (the desktop app's, most often a newer one) saved it since. The session's files are untouched. Updating the command-line Vibe to that version (uv tool install --reinstall --force mistral-vibe==<version>) should let it open here.\n\nVibe said: {e}");
     }
     format!("Couldn't open this session: {e}")
 }
@@ -2640,6 +2663,7 @@ fn send(text: String) {
             request("session/prompt", serde_json::json!({ "sessionId": id, "prompt": content }))
         });
         BUSY.store(false, Relaxed);
+        refresh_account(false); // the reply used some of the budget
         // the window may have moved on to another session meanwhile: only the one asked hears back
         let here = sid.is_none() || settings().session == sid;
         if here {
@@ -2823,7 +2847,7 @@ enum Act {
     Model,
     Effort,
     Mode,
-    Work,  // the Work button beside the mode: Mistral Work in its own window, on or off
+    Work,  // the Work button beside the mode: open Mistral Work in the browser, start its connector
     Usage, // the plan's budget beside it: read it again
     Folder,
     Panel,
@@ -2892,8 +2916,8 @@ fn tip_for(a: Act) -> Option<&'static str> {
         Act::Model => "Model",
         Act::Effort => "Thinking",
         Act::Mode => "Mode (Shift+Tab)",
-        Act::Work => "Open Mistral Work (free chat) in your browser and make sure the connector it acts on this PC through is running. The dot is lit while that connector answers.",
-        Act::Usage => "How much of this month's plan budget is used. Click to read it again.",
+        Act::Work => "Open Mistral Work in your browser, and start your connector if nothing answers on its port. The dot is lit while that port answers.",
+        Act::Usage => "How much of your plan's budget Vibe reports as used. Click to read it again.",
         Act::Send => "Send (Enter)",
         Act::Stop => "Stop (Esc)",
         Act::Min => "Minimize",
@@ -3526,8 +3550,10 @@ unsafe fn build(g: &Gfx, log: &[Entry], from: usize, width: f32, ui: &Ui, spans:
                     }
                     i += 1;
                 }
-                // a result that belongs to a subagent matches neither loop: step over it, or this never ends
-                i = i.max(start + 1);
+                if i == start {
+                    i += 1; // a result that belongs to a subagent matches neither loop: step over it, or this never ends
+                    continue;
+                }
                 let open = ui.expanded.contains(&start);
                 let mut ls = Vec::new();
                 let mut h = 22.0;
@@ -4997,16 +5023,6 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     pill(mr, Act::Mode, &mut hits)?;
     txt(&mode, &g.small, rect(mr.left + 11.0, mr.top, mr.right, mr.bottom), &b(if risky { 0xE8A33D } else { 0xC8C8C8 })?);
     lucide(rt, "chevron-down", rect(mr.right - 22.0, mr.top, mr.right - 8.0, mr.bottom), 12.0, &dim);
-    // Work: Mistral's free chat, in the browser; the dot is lit while its connector to this PC answers
-    let on = work_ready() == Some(true);
-    let wr = rect(mr.right + 4.0, row_y, mr.right + 4.0 + measure(g, "Work") + 34.0, row_y + 32.0);
-    if on {
-        rt.FillRoundedRectangle(&rrect(wr, 9.0), &b(0x3A2A1C)?);
-    }
-    pill(wr, Act::Work, &mut hits)?;
-    rt.FillEllipse(&D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: wr.left + 13.0, Y: row_y + 16.0 }, radiusX: 3.5, radiusY: 3.5 }, &b(if on { C_ACCENT } else { 0x6A6A6A })?);
-    txt("Work", &g.small, rect(wr.left + 23.0, wr.top, wr.right, wr.bottom), &b(if on { 0xFFB37A } else { 0xC8C8C8 })?);
-    let left_end = wr.right;
     // right: send (or stop), voice, the model and thinking, the context meter
     let busy = BUSY.load(Relaxed);
     let typed = GetWindowTextLengthW(HWND(EDIT.load(Relaxed) as *mut c_void)) > 0;
@@ -5047,6 +5063,20 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         sink.Close()?;
         rt.DrawGeometry(&geo, &b(if p > 90.0 { 0xF2B04D } else { 0x338CED })?, 2.0, None);
         hits.push((rect(c.X - 10.0, c.Y - 10.0, c.X + 10.0, c.Y + 10.0), Act::Panel));
+    }
+    // Work: opens Mistral Work in the browser; the dot is lit while the connector's port answers.
+    // Drawn only where it does not run into the model, like the budget after it.
+    let mut left_end = mr.right;
+    let wr = rect(mr.right + 4.0, row_y, mr.right + 4.0 + measure(g, "Work") + 34.0, row_y + 32.0);
+    if wr.right < mdl.left - 30.0 {
+        let on = work_ready() == Some(true);
+        if on {
+            rt.FillRoundedRectangle(&rrect(wr, 9.0), &b(0x3A2A1C)?);
+        }
+        pill(wr, Act::Work, &mut hits)?;
+        rt.FillEllipse(&D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: wr.left + 13.0, Y: row_y + 16.0 }, radiusX: 3.5, radiusY: 3.5 }, &b(if on { C_ACCENT } else { 0x6A6A6A })?);
+        txt("Work", &g.small, rect(wr.left + 23.0, wr.top, wr.right, wr.bottom), &b(if on { 0xFFB37A } else { 0xC8C8C8 })?);
+        left_end = wr.right;
     }
     // the plan's budget, between the two groups when there is room for it
     if let Some((_, pct, _)) = ACCOUNT.lock().unwrap().clone() {
@@ -8500,7 +8530,7 @@ shell = "bash"
     fn a_session_from_a_newer_vibe_says_so() {
         let e = "invalid session checkpoint JSON: unknown field `committed_token_usage`, expected one of `checkpoint_version`, `context` at line 1 column 47";
         let m = open_error(e, "3.1.5");
-        assert!(m.starts_with("This session was last saved by a newer Mistral Vibe") && m.contains("(Vibe 3.1.5)") && m.ends_with(e));
+        assert!(m.starts_with("Vibe 3.1.5 can't read this session's saved state") && m.ends_with(e));
         assert_eq!(open_error("no such session", ""), "Couldn't open this session: no such session");
     }
     #[test]
