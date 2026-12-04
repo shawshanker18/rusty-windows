@@ -5432,17 +5432,21 @@ unsafe fn measure(g: &Gfx, s: &str) -> f32 {
 /// titles that contain it.
 pub fn grouped(sessions: &[SessionInfo], pins: &[String], filter: &str) -> Vec<(String, Vec<usize>)> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    group_by_time(sessions, pins, filter, &archived(), SHOW_ARCHIVED.load(Relaxed), now, utc_offset())
+    group_by_time(sessions, pins, filter, &archived(), SHOW_ARCHIVED.load(Relaxed), now, utc_offset(), &categories())
 }
 
 pub const AGENT_RUNS: &str = "Agent runs";
 const TIME_GROUPS: [&str; 4] = ["Today", "Yesterday", "This week", "Earlier"];
 
-pub fn group_by_time(sessions: &[SessionInfo], pins: &[String], filter: &str, hidden: &[String], show_archived: bool, now: u64, offset: i64) -> Vec<(String, Vec<usize>)> {
+/// `cats` are your own categories: each is a group of its own after Pinned, A to Z; a pinned or
+/// archived session stays under Pinned or Archived.
+pub fn group_by_time(sessions: &[SessionInfo], pins: &[String], filter: &str, hidden: &[String], show_archived: bool, now: u64, offset: i64, cats: &[(String, String)]) -> Vec<(String, Vec<usize>)> {
     let f = filter.to_lowercase();
     let day = |t: u64| (t as i64 + offset).div_euclid(86_400);
     let today = day(now);
     let (mut pinned, mut by_time, mut runs, mut arch) = (Vec::new(), vec![Vec::new(); 4], Vec::new(), Vec::new());
+    let names = category_names(cats);
+    let mut own: Vec<Vec<usize>> = vec![Vec::new(); names.len()];
     for (i, s) in sessions.iter().enumerate() {
         if !f.is_empty() && !s.title.to_lowercase().contains(&f) {
             continue;
@@ -5453,6 +5457,8 @@ pub fn group_by_time(sessions: &[SessionInfo], pins: &[String], filter: &str, hi
             }
         } else if pins.contains(&s.id) {
             pinned.push(i);
+        } else if let Some(k) = cats.iter().find(|c| c.0 == s.id).and_then(|c| names.iter().position(|n| n.eq_ignore_ascii_case(&c.1))) {
+            own[k].push(i);
         } else if agent_run_folder(&s.cwd) {
             runs.push(i);
         } else {
@@ -5463,6 +5469,7 @@ pub fn group_by_time(sessions: &[SessionInfo], pins: &[String], filter: &str, hi
     // the order you pinned them in
     pinned.sort_by_key(|i| pins.iter().position(|p| *p == sessions[*i].id).unwrap_or(usize::MAX));
     let mut groups = vec![("Pinned".to_string(), pinned)];
+    groups.extend(names.into_iter().zip(own));
     groups.extend(TIME_GROUPS.iter().map(|n| n.to_string()).zip(by_time));
     groups.push((AGENT_RUNS.into(), runs));
     groups.push(("Archived".into(), arch));
@@ -5515,6 +5522,44 @@ fn toggle_pin(id: &str) {
     let _ = std::fs::write(f, list.join("
 "));
     *PINS.lock().unwrap() = Some(list);
+}
+
+/// Your own groups in the sidebar: (session id, category name), kept in mistral-categories.txt as
+/// "id<TAB>name" lines. A session is in at most one.
+static CATEGORIES: Mutex<Option<Vec<(String, String)>>> = Mutex::new(None);
+fn categories() -> Vec<(String, String)> {
+    CATEGORIES.lock().unwrap().get_or_insert_with(|| parse_categories(&std::fs::read_to_string(state_file("mistral-categories.txt")).unwrap_or_default())).clone()
+}
+pub fn parse_categories(text: &str) -> Vec<(String, String)> {
+    text.lines().filter_map(|l| l.split_once('\t')).map(|(id, name)| (id.trim().to_string(), name.trim().to_string())).filter(|(id, name)| !id.is_empty() && !name.is_empty()).collect()
+}
+/// Put session `id` in category `name`, or in none.
+fn set_category(id: &str, name: Option<&str>) {
+    let mut list = categories();
+    list.retain(|c| c.0 != id);
+    if let Some(n) = name {
+        list.push((id.to_string(), n.to_string()));
+    }
+    let _ = std::fs::write(state_file("mistral-categories.txt"), list.iter().map(|(i, n)| format!("{i}\t{n}")).collect::<Vec<_>>().join("\n"));
+    *CATEGORIES.lock().unwrap() = Some(list);
+}
+/// The names in use, once each, A to Z without regard to case.
+pub fn category_names(cats: &[(String, String)]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for (_, n) in cats {
+        if !names.iter().any(|x| x.eq_ignore_ascii_case(n)) {
+            names.push(n.clone());
+        }
+    }
+    names.sort_by_key(|n| n.to_lowercase());
+    names
+}
+/// A typed category name made fit to keep: one line, at most 32 characters; None when it is empty
+/// or one of the sidebar's own headings (two groups with one name could not be told apart).
+pub fn clean_category(name: &str) -> Option<String> {
+    let n: String = name.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(32).collect();
+    let taken = ["Pinned", AGENT_RUNS, "Archived"].iter().chain(TIME_GROUPS.iter()).any(|g| g.eq_ignore_ascii_case(&n));
+    (!n.is_empty() && !taken).then_some(n)
 }
 
 /// Sessions archived from this window (Vibe keeps them; they are only out of the list).
@@ -6922,6 +6967,19 @@ unsafe fn session_menu(hwnd: HWND, i: usize, title: bool, x: i32, y: i32) {
         items.push(Item::new(2, 0, if pinned { "Unpin\tP" } else { "Pin\tP" }));
         items.push(Item::new(3, 0, if is_unread { "Mark as read\tU" } else { "Mark as unread\tU" }));
     }
+    // your own groups: the ones in use (this session's ticked), a new one, or none
+    let cats = categories();
+    let names = category_names(&cats);
+    let mine = cats.iter().find(|c| c.0 == s.id).map(|c| c.1.clone());
+    let mut sub: Vec<Item> = names.iter().enumerate().map(|(k, n)| Item::new(100 + k as u32, 0, n).checked(mine.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(n)))).collect();
+    if !sub.is_empty() {
+        sub.push(Item::sep());
+    }
+    sub.push(Item::new(20, 0xE710, "New category\u{2026}"));
+    if mine.is_some() {
+        sub.push(Item::new(21, 0xE711, "No category"));
+    }
+    items.push(Item { sub, ..Item::new(9, 0, "Category") });
     items.push(Item::new(4, 0, if title { "Rename" } else { "Rename\tR" }));
     items.push(Item::new(5, 0, if title { "Fork" } else { "Fork\tF" }));
     if title {
@@ -6980,6 +7038,20 @@ unsafe fn session_menu(hwnd: HWND, i: usize, title: bool, x: i32, y: i32) {
                     Err(e) => say(format!("Couldn't fork the session: {e}")),
                 }
             });
+        }
+        20 => {
+            if let Some(typed) = crate::dialog::ask_text(Some(hwnd), "New category", "Sessions in a category are listed together under its name, above Today.", "", "Create") {
+                match clean_category(&typed) {
+                    Some(n) => set_category(&s.id, Some(&n)),
+                    None => say("That name can't be used for a category: it is empty, or one of the sidebar's own headings.".to_string()),
+                }
+            }
+        }
+        21 => set_category(&s.id, None),
+        k if k >= 100 => {
+            if let Some(n) = names.get(k as usize - 100) {
+                set_category(&s.id, Some(n));
+            }
         }
         13 => export_markdown(hwnd),
         15 => crate::settings::copy_text(&conversation_markdown(&LOG.lock().unwrap())),
@@ -8368,15 +8440,15 @@ mod tests {
             at("p", "E:/MySimGodot-wt-car", 30 * 86_400),
         ];
         let (none, no_hidden) = (std::collections::HashSet::new(), Vec::<String>::new());
-        let g = group_by_time(&s, &["p".into()], "", &no_hidden, false, now, 0);
+        let g = group_by_time(&s, &["p".into()], "", &no_hidden, false, now, 0, &[]);
         let names: Vec<(&str, usize)> = g.iter().map(|g| (g.0.as_str(), g.1.len())).collect();
         assert_eq!(names, [("Pinned", 1), ("Today", 1), ("Yesterday", 1), ("This week", 1), ("Earlier", 1), (AGENT_RUNS, 2)]);
         assert!(is_folded(&none, AGENT_RUNS) && !is_folded(&none, "Today"));
         assert!(!agent_run_folder("C:/Tools/rusty-windows"));
         // the day turns at local midnight, not UTC's
         let late = vec![at("x", "C:/a", 3 * 3600)]; // 18:06 UTC, now 21:06 UTC: in India 23:36 and 02:36 the next day
-        assert_eq!(group_by_time(&late, &[], "", &no_hidden, false, now, 0)[0].0, "Today");
-        assert_eq!(group_by_time(&late, &[], "", &no_hidden, false, now, 19_800)[0].0, "Yesterday");
+        assert_eq!(group_by_time(&late, &[], "", &no_hidden, false, now, 0, &[])[0].0, "Today");
+        assert_eq!(group_by_time(&late, &[], "", &no_hidden, false, now, 19_800, &[])[0].0, "Yesterday");
     }
 
     #[test]
@@ -8637,6 +8709,23 @@ shell = "bash"
         assert_eq!((reset_day("2026-12-31T23:00:00Z"), reset_day("soon"), reset_day("2026-13-01")), ("31 Dec".to_string(), String::new(), String::new()));
         assert_eq!(work_config(""), ("https://chat.mistral.ai/chat".to_string(), None, None));
         assert_eq!(work_config("port = 8765\nbridge=C:\\x\\start.vbs\n# note\nurl=\n"), ("https://chat.mistral.ai/chat".to_string(), Some("C:\\x\\start.vbs".to_string()), Some(8765)));
+    }
+
+    #[test]
+    fn your_categories_group_sessions_after_pinned() {
+        let now = 1_795_900_000u64;
+        let at = |id: &str, ago: u64| SessionInfo { id: id.into(), title: id.into(), cwd: "C:/Desktop".into(), modified: now - ago };
+        let s = vec![at("a", 60), at("b", 86_400), at("c", 60), at("p", 60), at("h", 60), at("w", 60)];
+        let cats: Vec<(String, String)> = [("b", "School"), ("c", "games"), ("p", "School"), ("h", "School"), ("gone", "Old"), ("w", "school")].iter().map(|(i, n)| (i.to_string(), n.to_string())).collect();
+        // "School" and "school" are one category; "Old" has no session left, so it has no heading
+        let g = group_by_time(&s, &["p".into()], "", &["h".to_string()], true, now, 0, &cats);
+        let shape: Vec<(&str, Vec<&str>)> = g.iter().map(|g| (g.0.as_str(), g.1.iter().map(|i| s[*i].id.as_str()).collect())).collect();
+        assert_eq!(shape, [("Pinned", vec!["p"]), ("games", vec!["c"]), ("School", vec!["b", "w"]), ("Today", vec!["a"]), ("Archived", vec!["h"])]);
+        assert_eq!(category_names(&cats), ["games", "Old", "School"]);
+        assert_eq!(parse_categories("a\tSchool\n\nbad line\nb\t  Work stuff \n\tno id\nc\t"), [("a".to_string(), "School".to_string()), ("b".to_string(), "Work stuff".to_string())]);
+        assert_eq!(clean_category("  My \n games  "), Some("My games".to_string()));
+        assert_eq!((clean_category(""), clean_category("today"), clean_category("PINNED"), clean_category("Agent Runs")), (None, None, None, None));
+        assert_eq!(clean_category(&"x".repeat(80)).unwrap().chars().count(), 32);
     }
 
     #[test]
