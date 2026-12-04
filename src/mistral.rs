@@ -144,17 +144,17 @@ fn animate(ms: u64) {
 const COL: f32 = 900.0;
 const COMPOSER_H: f32 = 112.0; // the message box: text on top, its controls in a row under it
 const BOTTOM: f32 = 128.0; // the box and the space under it
-const C_COMPOSER: u32 = 0x262626;
-const C_MAIN: u32 = 0x191919;
-const C_SIDE: u32 = 0x1F1F1F;
-const C_LINE: u32 = 0x303030;
-const C_TOPLINE: u32 = 0x353535;
-const C_BUBBLE: u32 = 0x252525;
-const C_SEL: u32 = 0x404040;
-const C_HOVER: u32 = 0x2A2A2A;
+const C_COMPOSER: u32 = 0x181818;
+const C_MAIN: u32 = 0x0B0B0B;
+const C_SIDE: u32 = 0x111111;
+const C_LINE: u32 = 0x242424;
+const C_TOPLINE: u32 = 0x282828;
+const C_BUBBLE: u32 = 0x1A1A1A;
+const C_SEL: u32 = 0x2C2C2C;
+const C_HOVER: u32 = 0x1D1D1D;
 const C_DIM: u32 = 0x9B9B9B;
-const C_ACCENT: u32 = 0xFF7000;
-const C_BLUE: u32 = 0x257DE0;
+const C_ACCENT: u32 = 0xFFFFFF;
+const C_BLUE: u32 = 0xD0D0D0;
 
 
 // ======================= model =======================
@@ -1858,9 +1858,9 @@ pub fn diff_colour(line: &str) -> u32 {
     if line.starts_with("+++") || line.starts_with("---") || line.starts_with("diff ") || line.starts_with("index ") {
         0x9B9B9B
     } else if line.starts_with("@@") {
-        0x6CB4EE
+        0xDADADA
     } else if line.starts_with('+') {
-        0x6CCB8E
+        0xD0D0D0
     } else if line.starts_with('-') {
         0xF0806F
     } else {
@@ -2367,7 +2367,7 @@ fn mcp_state(name: &str, off: bool) -> (&'static str, u32, String) {
         return ("Failed", 0xF0806F, live.map(|l| l.1).filter(|w| !w.is_empty()).unwrap_or_else(|| "Vibe could not connect to it.".into()));
     }
     match live {
-        Some((1, _)) => ("On", 0x6CCB8E, String::new()),
+        Some((1, _)) => ("On", 0xD0D0D0, String::new()),
         Some((2, why)) => ("Failed", 0xF0806F, why),
         _ => ("Starting\u{2026}", C_DIM, String::new()),
     }
@@ -3425,7 +3425,7 @@ unsafe fn text_layout_links(g: &Gfx, md: &str, width: f32) -> Option<(IDWriteTex
             Style::Link => {
                 // the app's link blue (sampled 2026-11-18), underlined
                 let _ = l.SetUnderline(true, r);
-                if let Ok(blue) = g.rt.CreateSolidColorBrush(&rgb(0x5AA6F2), None) {
+                if let Ok(blue) = g.rt.CreateSolidColorBrush(&rgb(0xFFFFFF), None) {
                     let _ = l.SetDrawingEffect(&blue, r);
                 }
             }
@@ -3508,7 +3508,7 @@ unsafe fn build(g: &Gfx, log: &[Entry], from: usize, width: f32, ui: &Ui, spans:
                         if let Ok(l) = g.dw.CreateTextLayout(&utf16(&s), &g.mono, width - 28.0, 1e6) {
                             // syntax colours (VS Code's dark palette)
                             for (start, len, tok) in highlight(&s, &lang) {
-                                let c = match tok { Tok::Keyword => 0x569CD6, Tok::Str => 0xCE9178, Tok::Comment => 0x6A9955, Tok::Number => 0xB5CEA8 };
+                                let c = match tok { Tok::Keyword => 0xFFFFFF, Tok::Str => 0xA8A8A8, Tok::Comment => 0x6F6F6F, Tok::Number => 0xD2D2D2 };
                                 if let Ok(br) = g.rt.CreateSolidColorBrush(&rgb(c), None) {
                                     let _ = l.SetDrawingEffect(&br, DWRITE_TEXT_RANGE { startPosition: start, length: len });
                                 }
@@ -3797,7 +3797,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
             let now_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
             // blue: it changed after you last opened it here (the app's unread dot)
             let unseen = seen_at(&sessions[i].id).is_some_and(|s| sessions[i].modified > s + 5);
-            let dot = if now_s.saturating_sub(sessions[i].modified) < 90 { Some(0x8A8A8A) } else if unseen { Some(0x257DE0) } else { None };
+            let dot = if now_s.saturating_sub(sessions[i].modified) < 90 { Some(0x8A8A8A) } else if unseen { Some(0xFFFFFF) } else { None };
             let tx = if name == "Pinned" {
                 lucide(rt, "message-circle", rect(18.0, y, 36.0, y + 32.0), 15.0, &soft);
                 44.0
@@ -3845,7 +3845,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                 lucide(rt, "ellipsis", d, 15.0, &white);
                 hits.push((d, Act::RowMenu(i)));
             } else if unread().contains(&sessions[i].id) && dot.is_none() {
-                rt.FillEllipse(&D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: side() - 22.0, Y: y + 16.0 }, radiusX: 3.0, radiusY: 3.0 }, &b(0x257DE0)?);
+                rt.FillEllipse(&D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: side() - 22.0, Y: y + 16.0 }, radiusX: 3.0, radiusY: 3.0 }, &b(0xFFFFFF)?);
             }
             y += 34.0;
         }
@@ -3868,7 +3868,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     let name = shown_name();
     let initial = name.chars().next().unwrap_or('?').to_uppercase().to_string();
     let iw = measure(g, &initial);
-    txt(&initial, &g.small, rect(26.0 - iw / 2.0 - 1.0, fy - 11.0, 40.0, fy + 11.0), &white);
+    txt(&initial, &g.small, rect(26.0 - iw / 2.0 - 1.0, fy - 11.0, 40.0, fy + 11.0), &b(if plan.is_some() { 0x0B0B0B } else { 0xFFFFFF })?);
     let nw = measure_side(g, &name);
     txt(&name, &g.side, rect(44.0, fy - 14.0, side() - 46.0, fy + 14.0), &white);
     if let Some(p) = plan {
@@ -4027,7 +4027,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                 // the app's filter box above the tree
                 let fb = rect(x + 12.0, top + 2.0, cw - 12.0, top + 32.0);
                 rt.FillRoundedRectangle(&rrect(fb, 6.0), &b(0x232323)?);
-                rt.DrawRoundedRectangle(&rrect(rect(fb.left + 0.5, fb.top + 0.5, fb.right - 0.5, fb.bottom - 0.5), 6.0), &b(0x3F7FD9)?, 1.0, None);
+                rt.DrawRoundedRectangle(&rrect(rect(fb.left + 0.5, fb.top + 0.5, fb.right - 0.5, fb.bottom - 0.5), 6.0), &b(0x8A8A8A)?, 1.0, None);
                 lucide(rt, "search", rect(fb.left + 8.0, fb.top, fb.left + 26.0, fb.bottom), 14.0, &soft);
                 if edit_text(HWND(PEDIT.load(Relaxed) as *mut c_void)).is_empty() {
                     txt("Filter, or ? to search in files", &g.small, rect(fb.left + 31.0, fb.top + 4.0, fb.right - 8.0, fb.bottom - 4.0), &dim);
@@ -4078,7 +4078,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                         lucide(rt, "code", rect(x + 30.0, y, x + 44.0, y + 32.0), 12.0, &soft);
                         let (dir, name) = path.rsplit_once('/').map_or(("", path.as_str()), |(d, n)| (d, n));
                         let nw = measure(g, name);
-                        txt(name, &g.small, rect(x + 48.0, y + 5.0, cw - 140.0, y + 27.0), &if *new { b(0x6CCB8E)? } else { white.clone() });
+                        txt(name, &g.small, rect(x + 48.0, y + 5.0, cw - 140.0, y + 27.0), &if *new { b(0xD0D0D0)? } else { white.clone() });
                         txt(dir, &g.small, rect(x + 54.0 + nw, y + 5.0, cw - 140.0, y + 27.0), &dim);
                         let del = if *d > 0 { format!("\u{2212}{d}") } else { String::new() };
                         let dw_ = if del.is_empty() { 0.0 } else { measure(g, &del) + 4.0 };
@@ -4151,7 +4151,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                 let boxr = rect(x + 10.0, bot - 38.0, cw - 10.0, bot - 4.0);
                 rt.FillRoundedRectangle(&rrect(boxr, 8.0), &b(0x1A1A1A)?);
                 rt.DrawRoundedRectangle(&rrect(boxr, 8.0), &b(C_SEL)?, 1.0, None);
-                txt(">", &g.mono, rect(x + 20.0, bot - 38.0, x + 34.0, bot - 4.0), &b(0x6CB4EE)?);
+                txt(">", &g.mono, rect(x + 20.0, bot - 38.0, x + 34.0, bot - 4.0), &b(0xDADADA)?);
             }
             Pane::Settings => {
                 let mut yy = top;
@@ -4178,7 +4178,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                 let mut yy = top + 4.0 - ui.pane_scroll;
                 let start = yy;
                 txt(&format!("{} agent", cap(&e.agent)), &g.head, rect(x + 17.0, yy, cw - 140.0, yy + 24.0), &white);
-                let (state, col) = if running { ("Working\u{2026}".to_string(), C_ACCENT) } else if e.failed { ("Failed".into(), 0xF0806F) } else { (format!("Done \u{00B7} {} turns", e.turns), 0x6CCB8E) };
+                let (state, col) = if running { ("Working\u{2026}".to_string(), C_ACCENT) } else if e.failed { ("Failed".into(), 0xF0806F) } else { (format!("Done \u{00B7} {} turns", e.turns), 0xD0D0D0) };
                 let sw = measure(g, &state) + 4.0;
                 txt(&state, &g.small, rect(cw - 17.0 - sw, yy + 2.0, cw - 12.0, yy + 22.0), &b(col)?);
                 yy += 34.0;
@@ -4495,7 +4495,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                 if hov(Act::Cube(*i)) {
                     rt.FillRoundedRectangle(&rrect(rr, 5.0), &b(C_HOVER)?);
                 }
-                let col = if matches!(e.status.as_str(), "in_progress" | "pending") { C_ACCENT } else if e.failed { 0xF0806F } else { 0x6CCB8E };
+                let col = if matches!(e.status.as_str(), "in_progress" | "pending") { C_ACCENT } else if e.failed { 0xF0806F } else { 0xD0D0D0 };
                 rt.FillEllipse(&D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: x + 27.0, Y: py + 14.0 }, radiusX: 3.5, radiusY: 3.5 }, &b(col)?);
                 txt(&format!("{}: {}", cap(&e.agent), e.task.lines().next().unwrap_or("")), &g.small, rect(x + 41.0, py, cw - 16.0, py + 28.0), &soft);
                 hits.push((rr, Act::Cube(*i)));
@@ -4754,7 +4754,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                                 }
                                 // Find: every match gets its own highlight, the current message's in orange
                                 if let Some(q) = find.as_ref().map(|f| f.0.as_str()).filter(|q| !q.is_empty()) {
-                                    let col = if cur_hit == Some(k) { 0xFF9632 } else { 0xC9A227 };
+                                    let col = if cur_hit == Some(k) { 0x8A8A8A } else { 0x4A4A4A };
                                     for (start, len) in match_ranges(plain, q) {
                                         let mut boxes = [DWRITE_HIT_TEST_METRICS::default(); 4];
                                         let mut n = 0u32;
@@ -4873,10 +4873,10 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
                         let cy = y + (n / cols) as f32 * (CUBE_H + CUBE_GAP);
                         let r = rect(cx, cy, cx + CUBE_W, cy + CUBE_H);
                         let running = matches!(e.status.as_str(), "in_progress" | "pending" | "");
-                        let col = if running { C_ACCENT } else if e.failed { 0xF0806F } else { 0x6CCB8E };
+                        let col = if running { C_ACCENT } else if e.failed { 0xF0806F } else { 0xD0D0D0 };
                         let hot = hov(Act::Cube(*i));
                         rt.FillRoundedRectangle(&rrect(r, 12.0), &b(if hot { 0x262626 } else { 0x1E1E1E })?);
-                        let edge = if sel == Some(*i) { C_ACCENT } else if running { 0x5A3A1A } else if hot { 0x444444 } else { C_LINE };
+                        let edge = if sel == Some(*i) { C_ACCENT } else if running { 0x5A5A5A } else if hot { 0x444444 } else { C_LINE };
                         rt.DrawRoundedRectangle(&rrect(rect(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5), 12.0), &b(edge)?, if sel == Some(*i) { 1.5 } else { 1.0 }, None);
                         // the cube's mark: a small rounded square in its state's colour, breathing while it works
                         let a = if running { 0.7 + 0.3 * (phase() * 2.4).sin() } else { 1.0 };
@@ -5071,7 +5071,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     let mw = measure(g, &mode);
     let mr = rect(plus.right + 4.0, row_y, plus.right + 4.0 + mw + 42.0, row_y + 32.0);
     pill(mr, Act::Mode, &mut hits)?;
-    txt(&mode, &g.small, rect(mr.left + 11.0, mr.top, mr.right, mr.bottom), &b(if risky { 0xE8A33D } else { 0xC8C8C8 })?);
+    txt(&mode, &g.small, rect(mr.left + 11.0, mr.top, mr.right, mr.bottom), &b(if risky { 0xFFFFFF } else { 0xC8C8C8 })?);
     lucide(rt, "chevron-down", rect(mr.right - 22.0, mr.top, mr.right - 8.0, mr.bottom), 12.0, &dim);
     // right: send (or stop), voice, the model and thinking, the context meter
     let busy = BUSY.load(Relaxed);
@@ -5079,13 +5079,13 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     let sr = rect(cr.right - 44.0, row_y, cr.right - 12.0, row_y + 32.0);
     let c = windows_numerics::Vector2 { X: (sr.left + sr.right) / 2.0, Y: (sr.top + sr.bottom) / 2.0 };
     let hot = hov(Act::Send) || hov(Act::Stop);
-    let fill = if busy { 0xF0F0F0 } else if typed { if hot { 0xFF8A2A } else { C_ACCENT } } else { 0x3A3A3A };
+    let fill = if busy { 0xF0F0F0 } else if typed { if hot { 0xD9D9D9 } else { C_ACCENT } } else { 0x3A3A3A };
     rt.FillEllipse(&D2D1_ELLIPSE { point: c, radiusX: 16.0, radiusY: 16.0 }, &b(fill)?);
     if busy {
         rt.FillRoundedRectangle(&rrect(rect(c.X - 5.0, c.Y - 5.0, c.X + 5.0, c.Y + 5.0), 2.0), &b(0x161616)?);
         hits.push((sr, Act::Stop));
     } else {
-        lucide(rt, "arrow-up", sr, 17.0, &if typed { white.clone() } else { b(0x8A8A8A)? });
+        lucide(rt, "arrow-up", sr, 17.0, &b(if typed { 0x0B0B0B } else { 0x8A8A8A })?);
         hits.push((sr, Act::Send));
     }
     let mic = rect(sr.left - 40.0, row_y, sr.left - 8.0, row_y + 32.0);
@@ -5112,7 +5112,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         sink.AddArc(&D2D1_ARC_SEGMENT { point: windows_numerics::Vector2 { X: c.X + 7.0 * a.sin(), Y: c.Y - 7.0 * a.cos() }, size: D2D_SIZE_F { width: 7.0, height: 7.0 }, rotationAngle: 0.0, sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE, arcSize: if a > std::f32::consts::PI { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL } });
         sink.EndFigure(D2D1_FIGURE_END_OPEN);
         sink.Close()?;
-        rt.DrawGeometry(&geo, &b(if p > 90.0 { 0xF2B04D } else { 0x338CED })?, 2.0, None);
+        rt.DrawGeometry(&geo, &b(if p > 90.0 { 0xFFFFFF } else { 0xD0D0D0 })?, 2.0, None);
         hits.push((rect(c.X - 10.0, c.Y - 10.0, c.X + 10.0, c.Y + 10.0), Act::Panel));
     }
     // Work: opens Mistral Work in the browser; the dot is lit while the connector's port answers.
@@ -5122,11 +5122,11 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     if wr.right < mdl.left - 30.0 {
         let on = work_ready() == Some(true);
         if on {
-            rt.FillRoundedRectangle(&rrect(wr, 9.0), &b(0x3A2A1C)?);
+            rt.FillRoundedRectangle(&rrect(wr, 9.0), &b(0x333333)?);
         }
         pill(wr, Act::Work, &mut hits)?;
         rt.FillEllipse(&D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: wr.left + 13.0, Y: row_y + 16.0 }, radiusX: 3.5, radiusY: 3.5 }, &b(if on { C_ACCENT } else { 0x6A6A6A })?);
-        txt("Work", &g.small, rect(wr.left + 23.0, wr.top, wr.right, wr.bottom), &b(if on { 0xFFB37A } else { 0xC8C8C8 })?);
+        txt("Work", &g.small, rect(wr.left + 23.0, wr.top, wr.right, wr.bottom), &b(if on { 0xFFFFFF } else { 0xC8C8C8 })?);
         left_end = wr.right;
     }
     // Loop: lit while on, with the round it is in
@@ -5136,11 +5136,11 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     let lr = rect(left_end + 4.0, row_y, left_end + 4.0 + measure(g, &loop_label) + 38.0, row_y + 32.0);
     if lr.right < mdl.left - 30.0 {
         if looping {
-            rt.FillRoundedRectangle(&rrect(lr, 9.0), &b(0x3A2A1C)?);
+            rt.FillRoundedRectangle(&rrect(lr, 9.0), &b(0x333333)?);
         }
         pill(lr, Act::Loop, &mut hits)?;
         lucide(rt, "rotate-cw", rect(lr.left + 8.0, lr.top, lr.left + 26.0, lr.bottom), 14.0, &b(if looping { C_ACCENT } else { 0x9B9B9B })?);
-        txt(&loop_label, &g.small, rect(lr.left + 29.0, lr.top, lr.right, lr.bottom), &b(if looping { 0xFFB37A } else { 0xC8C8C8 })?);
+        txt(&loop_label, &g.small, rect(lr.left + 29.0, lr.top, lr.right, lr.bottom), &b(if looping { 0xFFFFFF } else { 0xC8C8C8 })?);
         left_end = lr.right;
     }
     // the plan's budget, between the two groups when there is room for it
@@ -5150,7 +5150,7 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
         let ur = rect(left_end + 6.0, row_y, left_end + 6.0 + lw + 22.0, row_y + 32.0);
         if ur.right < mdl.left - 30.0 {
             pill(ur, Act::Usage, &mut hits)?;
-            txt(&label, &g.small, rect(ur.left + 11.0, ur.top, ur.right, ur.bottom), &b(if pct >= 90.0 { 0xF2B04D } else { 0x9B9B9B })?);
+            txt(&label, &g.small, rect(ur.left + 11.0, ur.top, ur.right, ur.bottom), &b(if pct >= 90.0 { 0xFFFFFF } else { 0x9B9B9B })?);
         }
     }
     let page = PAGE.load(Relaxed).max(std::env::var("SHELLBITS_PAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(0)); // the env var: renders only
@@ -5179,41 +5179,21 @@ unsafe fn draw(ui: &mut Ui, cw: f32, ch: f32, maximized: bool) -> windows::core:
     Ok(())
 }
 
-/// The app's mark, `s` DIPs across at (x, y): flat, two tones, no gradient. A bold prompt chevron
-/// and a solid cursor block in white on a warm orange squircle, with a darker facet under the
-/// diagonal so it reads at 16 px as well as at 256.
+/// The app's mark, `s` DIPs across at (x, y): black on white, nothing else. A solid capital M cut
+/// as one shape, its middle a sharp V, on a rounded white tile. Reads at 16 px and at 256.
 unsafe fn draw_logo(rt: &ID2D1RenderTarget, x: f32, y: f32, s: f32) -> windows::core::Result<()> {
     let v = |a: f32, b: f32| windows_numerics::Vector2 { X: x + a * s, Y: y + b * s };
+    rt.FillRoundedRectangle(&rrect(rect(x, y, x + s, y + s), s * 0.24), &rt.CreateSolidColorBrush(&rgb(0xFFFFFF), None)?);
     let f: ID2D1Factory = rt.GetFactory()?;
-    let tile = f.CreateRoundedRectangleGeometry(&rrect(rect(x, y, x + s, y + s), s * 0.25))?;
-    rt.FillGeometry(&tile, &rt.CreateSolidColorBrush(&rgb(0xFF7A1A), None)?, None);
-    // the facet: the tile's lower right half, a shade deeper
-    let half = f.CreatePathGeometry()?;
-    let sink = half.Open()?;
-    sink.BeginFigure(v(1.0, 0.0), D2D1_FIGURE_BEGIN_FILLED);
-    sink.AddLine(v(1.0, 1.0));
-    sink.AddLine(v(0.0, 1.0));
+    let m = f.CreatePathGeometry()?;
+    let sink = m.Open()?;
+    sink.BeginFigure(v(0.21, 0.75), D2D1_FIGURE_BEGIN_FILLED);
+    for (a, b) in [(0.21, 0.26), (0.36, 0.26), (0.50, 0.50), (0.64, 0.26), (0.79, 0.26), (0.79, 0.75), (0.645, 0.75), (0.645, 0.49), (0.50, 0.73), (0.355, 0.49), (0.355, 0.75)] {
+        sink.AddLine(v(a, b));
+    }
     sink.EndFigure(D2D1_FIGURE_END_CLOSED);
     sink.Close()?;
-    let facet = f.CreatePathGeometry()?;
-    let sink = facet.Open()?;
-    tile.CombineWithGeometry(&half, D2D1_COMBINE_MODE_INTERSECT, None, 0.05, &sink)?;
-    sink.Close()?;
-    rt.FillGeometry(&facet, &rt.CreateSolidColorBrush(&rgb(0xF05A0A), None)?, None);
-    // the chevron: one thick stroke with round ends and a round elbow
-    let props = D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, ..Default::default() };
-    let style = f.CreateStrokeStyle(&props, None)?;
-    let chevron = f.CreatePathGeometry()?;
-    let sink = chevron.Open()?;
-    sink.BeginFigure(v(0.25, 0.30), D2D1_FIGURE_BEGIN_HOLLOW);
-    sink.AddLine(v(0.47, 0.50));
-    sink.AddLine(v(0.25, 0.70));
-    sink.EndFigure(D2D1_FIGURE_END_OPEN);
-    sink.Close()?;
-    let white = rt.CreateSolidColorBrush(&rgb(0xFFFFFF), None)?;
-    rt.DrawGeometry(&chevron, &white, s * 0.125, Some(&style));
-    // the cursor: a solid block, as tall as the chevron's lower arm reaches
-    rt.FillRoundedRectangle(&rrect(rect(x + 0.58 * s, y + 0.58 * s, x + 0.77 * s, y + 0.765 * s), s * 0.035), &white);
+    rt.FillGeometry(&m, &rt.CreateSolidColorBrush(&rgb(0x0B0B0B), None)?, None);
     Ok(())
 }
 
@@ -6733,7 +6713,7 @@ unsafe fn page_act(hwnd: HWND, a: PageAct) {
 /// The Skills and connectors page (2) or the Agents and loops page (3), over `area`.
 unsafe fn draw_page(rt: &ID2D1RenderTarget, g: &Gfx, page: u8, area: D2D_RECT_F, cw: f32, hits: &mut Vec<(D2D_RECT_F, Act)>, hover: Option<Act>) -> windows::core::Result<()> {
     let b = |c: u32| rt.CreateSolidColorBrush(&rgb(c), None);
-    let (white, soft, dim, red, green, amber) = (b(0xF0F0F0)?, b(0xC8C8C8)?, b(C_DIM)?, b(0xF0806F)?, b(0x6CCB8E)?, b(0xE8A33D)?);
+    let (white, soft, dim, red, green, amber) = (b(0xF0F0F0)?, b(0xC8C8C8)?, b(C_DIM)?, b(0xF0806F)?, b(0xD0D0D0)?, b(0xFFFFFF)?);
     let txt = |s: &str, f: &IDWriteTextFormat, r: D2D_RECT_F, br: &ID2D1SolidColorBrush| rt.DrawText(&utf16(s), f, &r, br, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
     rt.FillRectangle(&area, &b(C_MAIN)?);
     hits.push((area, Act::PageBg));

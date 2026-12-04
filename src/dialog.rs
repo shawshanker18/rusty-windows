@@ -45,8 +45,8 @@ pub struct Theme {
     pub animate: bool,  // fade and rise in, fade out
 }
 pub const WINDOWS: Theme = Theme { accent: 0x4CC2FF, accent_hover: 0x47B1E8, accent_down: 0x42A1D2, on_accent: 0x000000, bg: 0x2B2B2B, bar: 0x202020, body: 0xFFFFFF, radius: 4.0, compact: false, animate: false };
-/// The Mistral Code window: its orange, one flat surface, softer body text, buttons at the right.
-pub const MISTRAL: Theme = Theme { accent: 0xFF7000, accent_hover: 0xFF8626, accent_down: 0xD95F00, on_accent: 0x1A0B00, bg: 0x212121, bar: 0x212121, body: 0xC4C4C4, radius: 7.0, compact: true, animate: true };
+/// The Mistral Code window: black and white, one flat surface, softer body text, buttons at the right.
+pub const MISTRAL: Theme = Theme { accent: 0xFFFFFF, accent_hover: 0xE2E2E2, accent_down: 0xC6C6C6, on_accent: 0x0B0B0B, bg: 0x151515, bar: 0x151515, body: 0xBDBDBD, radius: 7.0, compact: true, animate: true };
 thread_local!(static THEME: std::cell::Cell<Theme> = const { std::cell::Cell::new(WINDOWS) });
 pub fn set_theme(t: Theme) {
     THEME.with(|c| c.set(t));
