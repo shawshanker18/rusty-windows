@@ -7178,6 +7178,7 @@ unsafe fn gear_menu(hwnd: HWND) {
         Item::sep(),
         Item::new(4, 0xE8A5, "Open Vibe's config file"),
         Item::new(5, 0xE8B7, "Open Vibe's folder"),
+        Item::new(13, 0xE8B7, "Open memory folder"),
         Item::sep(),
         Item::new(6, 0xE7C4, if SHOW_ARCHIVED.load(Relaxed) { "Hide archived sessions" } else { "Show archived sessions" }),
         Item::new(7, 0xE78B, "New window\tCtrl+Shift+N"),
@@ -7210,6 +7211,12 @@ unsafe fn gear_menu(hwnd: HWND) {
             UI.with(|u| u.borrow_mut().items_key = None);
         }
         7 => new_window(),
+        13 => {
+            // what Mistral remembers between sessions (the memory skill's folder), made if it is not there yet
+            let dir = vibe_home().join("memory");
+            let _ = std::fs::create_dir_all(&dir);
+            windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &windows::core::HSTRING::from(dir.as_os_str()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+        }
         12 => {
             if let Some(n) = crate::dialog::ask_text(Some(hwnd), "Display name", "Shown at the bottom of the sidebar. Leave it empty to use your Windows account's name.", &shown_name(), "Save") {
                 let n = clean_name(&n);
