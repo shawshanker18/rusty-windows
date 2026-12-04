@@ -29,6 +29,34 @@ const BAR_H: f32 = BTN_H + 2.0 * PAD;
 const GAP: f32 = 8.0;
 const EDIT_H: f32 = 32.0; // the text box of ask_text (WinUI TextBox: 32 tall, 4 rounded, accent underline)
 
+/// How a dialog looks. The shell keeps Windows 11's own look (`WINDOWS`); a window with its own
+/// identity sets its theme once, on its thread, with `set_theme`.
+#[derive(Clone, Copy)]
+pub struct Theme {
+    pub accent: u32,
+    pub accent_hover: u32,
+    pub accent_down: u32,
+    pub on_accent: u32, // text on the accent button
+    pub bg: u32,
+    pub bar: u32,       // the button bar; the same as `bg` for none
+    pub body: u32,      // the text under the title
+    pub radius: f32,    // of buttons and the text box
+    pub compact: bool,  // buttons as wide as their words, at the right, not sharing the whole bar
+    pub animate: bool,  // fade and rise in, fade out
+}
+pub const WINDOWS: Theme = Theme { accent: 0x4CC2FF, accent_hover: 0x47B1E8, accent_down: 0x42A1D2, on_accent: 0x000000, bg: 0x2B2B2B, bar: 0x202020, body: 0xFFFFFF, radius: 4.0, compact: false, animate: false };
+/// The Mistral Code window: its orange, one flat surface, softer body text, buttons at the right.
+pub const MISTRAL: Theme = Theme { accent: 0xFF7000, accent_hover: 0xFF8626, accent_down: 0xD95F00, on_accent: 0x1A0B00, bg: 0x212121, bar: 0x212121, body: 0xC4C4C4, radius: 7.0, compact: true, animate: true };
+thread_local!(static THEME: std::cell::Cell<Theme> = const { std::cell::Cell::new(WINDOWS) });
+pub fn set_theme(t: Theme) {
+    THEME.with(|c| c.set(t));
+}
+fn theme() -> Theme {
+    THEME.with(|c| c.get())
+}
+const FADE_MS: f32 = 150.0;
+const RISE: f32 = 10.0; // how far below its place the dialog starts (DIPs)
+
 #[derive(Default)]
 struct St {
     title: String,
@@ -44,6 +72,8 @@ struct St {
     edit_y: f32,  // its top (DIPs)
     rt: Option<ID2D1DCRenderTarget>,
     dw: Option<IDWriteFactory>,
+    shown: Option<std::time::Instant>, // when it appeared, while it is still fading in
+    place: (i32, i32),                 // where it comes to rest (screen pixels)
 }
 
 thread_local!(static ST: RefCell<Option<St>> = const { RefCell::new(None) });
@@ -55,6 +85,28 @@ pub fn button_rects(n: usize, h: f32) -> Vec<D2D_RECT_F> {
     (0..n as usize).map(|i| {
         let x = PAD + i as f32 * (bw + GAP);
         rect(x, h - PAD - BTN_H, x + bw, h - PAD)
+    }).collect()
+}
+
+/// The buttons where this theme puts them: sharing the bar, or (compact) as wide as their words
+/// and at least 92, in the same order, ending at the right edge.
+unsafe fn rects(st: &St, h: f32) -> Vec<D2D_RECT_F> {
+    if !theme().compact {
+        return button_rects(st.buttons.len(), h);
+    }
+    let width = |label: &str| -> f32 {
+        let Some(dw) = &st.dw else { return 92.0 };
+        let Ok(f) = dw.CreateTextFormat(w!("Segoe UI Variable Text"), None, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 14.0, w!("en-us")) else { return 92.0 };
+        let mut m = DWRITE_TEXT_METRICS::default();
+        if let Ok(l) = dw.CreateTextLayout(&utf16(label), &f, 400.0, 40.0) { let _ = l.GetMetrics(&mut m); }
+        (m.width.ceil() + 36.0).max(92.0)
+    };
+    let widths: Vec<f32> = st.buttons.iter().map(|b| width(b)).collect();
+    let mut x = W - PAD - widths.iter().sum::<f32>() - GAP * widths.len().saturating_sub(1) as f32;
+    widths.into_iter().map(|bw| {
+        let r = rect(x, h - PAD - BTN_H, x + bw, h - PAD);
+        x += bw + GAP;
+        r
     }).collect()
 }
 
@@ -72,43 +124,51 @@ unsafe fn draw(st: &St, h: f32) -> windows::core::Result<()> {
     let rt = st.rt.clone().unwrap();
     let dw = st.dw.clone().unwrap();
     let b = |c: u32| rt.CreateSolidColorBrush(&rgb(c), None);
-    rt.Clear(Some(&rgb(0x2B2B2B)));
-    // the button bar is a shade darker, with a hairline above it
-    rt.FillRectangle(&rect(0.0, h - BAR_H, W, h), &b(0x202020)?);
-    rt.FillRectangle(&rect(0.0, h - BAR_H, W, h - BAR_H + 1.0), &b(0x1D1D1D)?);
+    let th = theme();
+    rt.Clear(Some(&rgb(th.bg)));
+    if th.bar != th.bg {
+        // the button bar is a shade darker, with a hairline above it
+        rt.FillRectangle(&rect(0.0, h - BAR_H, W, h), &b(th.bar)?);
+        rt.FillRectangle(&rect(0.0, h - BAR_H, W, h - BAR_H + 1.0), &b(0x1D1D1D)?);
+    }
     let title = dw.CreateTextFormat(w!("Segoe UI Variable Display"), None, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 20.0, w!("en-us"))?;
     title.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
     rt.DrawText(&utf16(&st.title), &title, &rect(PAD, PAD - 2.0, W - PAD, PAD + TITLE_H), &b(0xFFFFFF)?, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
     let body = body_layout(&dw, &st.body)?;
-    rt.DrawTextLayout(windows_numerics::Vector2 { X: PAD, Y: PAD + TITLE_H + 12.0 }, &body, &b(0xFFFFFF)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
+    rt.DrawTextLayout(windows_numerics::Vector2 { X: PAD, Y: PAD + TITLE_H + 12.0 }, &body, &b(th.body)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
     if st.edit != 0 {
         // the text box frame: the EDIT itself sits inside it
         let r = rect(PAD, st.edit_y, W - PAD, st.edit_y + EDIT_H);
-        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 4.0, radiusY: 4.0 }, &b(0x1F1F1F)?);
-        rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5), radiusX: 4.0, radiusY: 4.0 }, &b(0x3A3A3A)?, 1.0, None);
-        rt.FillRectangle(&rect(r.left + 1.0, r.bottom - 2.0, r.right - 1.0, r.bottom), &b(0x4CC2FF)?);
+        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: th.radius, radiusY: th.radius }, &b(0x1F1F1F)?);
+        let frame = D2D1_ROUNDED_RECT { rect: rect(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5), radiusX: th.radius, radiusY: th.radius };
+        if th.compact {
+            rt.DrawRoundedRectangle(&frame, &b(th.accent)?, 1.0, None); // one accent outline, as the app's message box has
+        } else {
+            rt.DrawRoundedRectangle(&frame, &b(0x3A3A3A)?, 1.0, None);
+            rt.FillRectangle(&rect(r.left + 1.0, r.bottom - 2.0, r.right - 1.0, r.bottom), &b(th.accent)?);
+        }
     }
-    let label = dw.CreateTextFormat(w!("Segoe UI Variable Text"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 14.0, w!("en-us"))?;
+    let label = dw.CreateTextFormat(w!("Segoe UI Variable Text"), None, if th.compact { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL }, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 14.0, w!("en-us"))?;
     label.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
     label.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-    for (i, r) in button_rects(st.buttons.len(), h).into_iter().enumerate() {
+    for (i, r) in rects(st, h).into_iter().enumerate() {
         let accent = i == st.default;
         let (fill, text) = match (accent, st.down == Some(i), st.hover == Some(i)) {
-            (true, true, _) => (0x42A1D2, 0x1A3A4A),
-            (true, _, true) => (0x47B1E8, 0x000000),
-            (true, _, _) => (0x4CC2FF, 0x000000),
+            (true, true, _) => (th.accent_down, if th.compact { th.on_accent } else { 0x1A3A4A }),
+            (true, _, true) => (th.accent_hover, th.on_accent),
+            (true, _, _) => (th.accent, th.on_accent),
             (false, true, _) => (0x272727, 0xCFCFCF),
             (false, _, true) => (0x323232, 0xFFFFFF),
             _ => (0x373737, 0xFFFFFF),
         };
-        let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: 4.0, radiusY: 4.0 };
+        let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: th.radius, radiusY: th.radius };
         rt.FillRoundedRectangle(&rr, &b(fill)?);
         if !accent {
-            let edge = D2D1_ROUNDED_RECT { rect: rect(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5), radiusX: 4.0, radiusY: 4.0 };
+            let edge = D2D1_ROUNDED_RECT { rect: rect(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5), radiusX: th.radius, radiusY: th.radius };
             rt.DrawRoundedRectangle(&edge, &b(0x3F3F3F)?, 1.0, None);
         }
         if st.keys && st.focus == i {
-            let ring = D2D1_ROUNDED_RECT { rect: rect(r.left - 3.0, r.top - 3.0, r.right + 3.0, r.bottom + 3.0), radiusX: 7.0, radiusY: 7.0 };
+            let ring = D2D1_ROUNDED_RECT { rect: rect(r.left - 3.0, r.top - 3.0, r.right + 3.0, r.bottom + 3.0), radiusX: th.radius + 3.0, radiusY: th.radius + 3.0 };
             rt.DrawRoundedRectangle(&ring, &b(0xFFFFFF)?, 2.0, None);
         }
         rt.DrawText(&utf16(&st.buttons[i]), &label, &r, &b(text)?, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
@@ -126,7 +186,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     let mut rc = RECT::default();
     let _ = GetClientRect(hwnd, &mut rc);
     let h = rc.bottom as f32 / s;
-    let btn_at = |x: f32, y: f32| with(|st| button_rects(st.buttons.len(), h).iter().position(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)).flatten();
+    let btn_at = |x: f32, y: f32| with(|st| rects(st, h).iter().position(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)).flatten();
     let repaint = || { let _ = InvalidateRect(Some(hwnd), None, false); };
     match msg {
         WM_PAINT => {
@@ -153,6 +213,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
+        WM_TIMER => {
+            // fading in: ease out, so it arrives gently
+            if let Some((t, place)) = with(|st| st.shown.map(|at| ((at.elapsed().as_secs_f32() * 1000.0 / FADE_MS).min(1.0), st.place))).flatten() {
+                let e = 1.0 - (1.0 - t).powi(3);
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), (e * 255.0) as u8, LWA_ALPHA);
+                let _ = SetWindowPos(hwnd, None, place.0, place.1 + ((1.0 - e) * RISE * s) as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                if t >= 1.0 {
+                    let _ = KillTimer(Some(hwnd), 1);
+                    with(|st| st.shown = None);
+                }
+            }
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
             let (x, y) = at(lp);
             let k = btn_at(x, y);
@@ -247,7 +320,8 @@ unsafe fn run(owner: Option<HWND>, title: &str, body: &str, buttons: &[&str], de
     let sc = crate::flyout::primary_scale();
     let (pw, ph) = ((W * sc).round() as i32, (height(body_h, text.is_some()) * sc).round() as i32);
     let (x, y) = ((area.left + area.right - pw) / 2, (area.top + area.bottom - ph) / 2);
-    let ex = if owner.is_none() { WS_EX_TOPMOST | WS_EX_DLGMODALFRAME } else { WS_EX_DLGMODALFRAME };
+    let animate = theme().animate;
+    let ex = if owner.is_none() { WS_EX_TOPMOST | WS_EX_DLGMODALFRAME } else { WS_EX_DLGMODALFRAME } | if animate { WS_EX_LAYERED } else { WINDOW_EX_STYLE(0) };
     let Ok(hwnd) = CreateWindowExW(ex, w!("shellbits_dialog"), &windows::core::HSTRING::from(title), WS_POPUP, x, y, pw, ph, owner, None, Some(inst.into()), None) else {
         ST.with(|s| *s.borrow_mut() = prev);
         return (None, None);
@@ -268,6 +342,11 @@ unsafe fn run(owner: Option<HWND>, title: &str, body: &str, buttons: &[&str], de
     let edge: u32 = 0x3B3B3B;
     let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &edge as *const _ as *const _, 4);
     if let Some(o) = owner { let _ = EnableWindow(o, false); }
+    if animate {
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+        with(|st| { st.shown = Some(std::time::Instant::now()); st.place = (x, y); });
+        SetTimer(Some(hwnd), 1, 10, None);
+    }
     let _ = ShowWindow(hwnd, SW_SHOW);
     crate::flyout::force_foreground(hwnd);
     let edit = HWND(with(|st| st.edit).unwrap_or(0) as *mut _);
@@ -296,6 +375,14 @@ unsafe fn run(owner: Option<HWND>, title: &str, body: &str, buttons: &[&str], de
         String::from_utf16_lossy(&buf[..n])
     });
     if let Some(o) = owner { let _ = EnableWindow(o, true); let _ = SetForegroundWindow(o); }
+    if animate {
+        // a short fade out: the owner is already usable again
+        let _ = KillTimer(Some(hwnd), 1);
+        for a in [190u8, 120, 60, 0] {
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), a, LWA_ALPHA);
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+    }
     let _ = DestroyWindow(hwnd);
     ST.with(|s| *s.borrow_mut() = prev);
     (result, typed)
@@ -315,6 +402,9 @@ Visual Studio Code";
     let props = D2D1_RENDER_TARGET_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE }, r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE, ..Default::default() };
     let rt = f.CreateDCRenderTarget(&props)?;
     crate::flyout::crisp_text(&rt);
+    if keys.contains('m') {
+        set_theme(MISTRAL); // the Mistral Code window's look
+    }
     let st = St { title: "Uninstall".into(), body: body.into(), buttons: vec!["Uninstall".into(), "Cancel".into()], default: 1, focus: 1, keys: keys.contains('k'), rt: Some(rt.clone()), dw: Some(dw), ..Default::default() };
     let dc = CreateCompatibleDC(None);
     let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -hh, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };

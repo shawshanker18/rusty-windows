@@ -7849,6 +7849,7 @@ pub unsafe fn run(folder: Option<String>) -> windows::core::Result<()> {
     let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     BufferedPaintInit()?;
+    crate::dialog::set_theme(crate::dialog::MISTRAL); // this window's own dialogs: its orange, flat, animated
     let home = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\".into());
     let cwd = std::env::current_dir().ok().map(|d| d.display().to_string());
     let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.display().to_string()));
