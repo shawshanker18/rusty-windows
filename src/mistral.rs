@@ -541,6 +541,29 @@ fn work_toggle() {
     });
 }
 
+/// Every model Mistral's catalog lists for this account, as (name, locked): from the newest entry of
+/// Vibe's catalog cache. Vibe leaves a model the plan does not include ("requires": higher plan) out
+/// of its choices; the picker still shows it, greyed, so it is plain why it cannot be picked.
+pub fn catalog_models(cache_json: &str) -> Vec<(String, bool)> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(cache_json) else { return Vec::new() };
+    let newest = v.as_object().into_iter().flatten().map(|(_, e)| e).max_by_key(|e| e["stored_at_timestamp"].as_u64().unwrap_or(0));
+    newest.and_then(|e| e["payload"]["models"].as_array()).into_iter().flatten()
+        .filter_map(|m| m["label"].as_str().map(|l| (l.to_string(), !m["requires"].is_null())))
+        .collect()
+}
+
+/// The catalog's models that are locked and not already among Vibe's choices (by name).
+pub fn locked_extra(catalog: &[(String, bool)], offered: &[(String, String, String)]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (label, locked) in catalog {
+        let key = name_key(label, "");
+        if *locked && !offered.iter().any(|o| name_key(&o.1, &o.0) == key) && !out.iter().any(|x| name_key(x, "") == key) {
+            out.push(label.clone());
+        }
+    }
+    out
+}
+
 /// One of Vibe's session options (mode, model, thinking): (current value, [(value, name, description)]).
 pub fn config_of(cfg: &serde_json::Value, id: &str) -> Option<(String, Vec<(String, String, String)>)> {
     let o = cfg.as_array()?.iter().find(|o| o["id"] == id)?;
@@ -7489,6 +7512,15 @@ unsafe fn click_inner(hwnd: HWND, act: Act) {
                 let label = if id == "mode" { format!("{n}\t{}", mode_help(v)) } else { n.clone() };
                 Item::new(k as u32 + 1, 0, label.trim_end_matches('\t')).checked(*v == cur)
             }));
+            if id == "model" {
+                // the rest of Mistral's models: shown, greyed, with why
+                let locked = locked_extra(&catalog_models(&std::fs::read_to_string(vibe_home().join("model_catalog_cache.json")).unwrap_or_default()), &opts);
+                if !locked.is_empty() {
+                    items.push(Item::sep());
+                    items.push(head("Needs a higher Mistral plan"));
+                    items.extend(locked.iter().map(|n| Item { enabled: false, ..Item::new(999, 0xE72E, n) }));
+                }
+            }
             let thinking = if id == "model" { config_of(&cfg, "thinking") } else { None };
             if let Some((tc, topts)) = &thinking {
                 items.push(Item::sep());
@@ -8793,6 +8825,24 @@ shell = "bash"
         assert_eq!((reset_day("2026-12-31T23:00:00Z"), reset_day("soon"), reset_day("2026-13-01")), ("31 Dec".to_string(), String::new(), String::new()));
         assert_eq!(work_config(""), ("https://chat.mistral.ai/chat".to_string(), None, None));
         assert_eq!(work_config("port = 8765\nbridge=C:\\x\\start.vbs\n# note\nurl=\n"), ("https://chat.mistral.ai/chat".to_string(), Some("C:\\x\\start.vbs".to_string()), Some(8765)));
+    }
+
+    #[test]
+    fn locked_models_are_listed_not_hidden() {
+        let cache = r#"{
+            "old": { "stored_at_timestamp": 1, "payload": { "models": [ { "label": "Old Model", "requires": null } ] } },
+            "new": { "stored_at_timestamp": 9, "payload": { "models": [
+                { "label": "Mistral Large 4", "requires": { "kind": "higher_plan" } },
+                { "label": "Mistral Medium 3.5", "requires": null },
+                { "label": "GLM 5.3 Flash (Mistral Hosted)", "requires": { "kind": "higher_plan" } },
+                { "label": "GLM 5.3 Flash (Mistral Hosted)", "requires": null },
+                { "label": "DeepSeek V4.1 Flash (Mistral Hosted)", "requires": { "kind": "higher_plan" } } ] } } }"#;
+        let cat = catalog_models(cache);
+        assert_eq!(cat.len(), 5); // the newest entry only
+        let offered = vec![("mistral-medium-3.5".to_string(), "Mistral Medium 3.5".to_string(), String::new()), ("zai-glm-5-3-flash".to_string(), "GLM-5.3 Flash (Mistral Hosted)".to_string(), String::new())];
+        // a locked twin of a model already offered is not listed again
+        assert_eq!(locked_extra(&cat, &offered), ["Mistral Large 4", "DeepSeek V4.1 Flash (Mistral Hosted)"]);
+        assert!(catalog_models("not json").is_empty() && catalog_models("{}").is_empty());
     }
 
     #[test]
