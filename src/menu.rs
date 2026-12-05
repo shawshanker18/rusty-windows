@@ -179,7 +179,9 @@ unsafe fn draw(st: &mut St, w: f32) -> windows::core::Result<()> {
         if (st.hover == Some(k) || (st.child && st.open == Some(k))) && it.enabled {
             rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(PAD, y0, w - PAD, y1), radiusX: 4.0, radiusY: 4.0 }, &b(c_hover)?);
         }
-        let fg = b(if it.enabled { 0xFFFFFF } else { 0x7A7A7A })?;
+        // what cannot be undone is red, so it is not picked by a slip of the hand
+        let risky = ["Delete", "Remove"].iter().any(|w| it.label.starts_with(w));
+        let fg = b(if !it.enabled { 0x7A7A7A } else if risky { 0xF0806F } else { 0xFFFFFF })?;
         if it.checked {
             rt.DrawText(&utf16("\u{E73E}"), &icons12, &rect(12.0, y0, 32.0, y1), &fg, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
         } else if it.glyph != 0 {

@@ -165,11 +165,14 @@ unsafe fn draw(st: &St, h: f32) -> windows::core::Result<()> {
             (false, _, true) => (0x323232, 0xFFFFFF),
             _ => (0x373737, 0xFFFFFF),
         };
+        // in a themed dialog, the button that deletes is red (text and edge), not just another grey one
+        let risky = th.compact && !accent && ["Delete", "Remove", "Discard"].iter().any(|w| st.buttons[i].starts_with(w));
+        let text = if risky { 0xF0806F } else { text };
         let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: th.radius, radiusY: th.radius };
         rt.FillRoundedRectangle(&rr, &b(fill)?);
         if !accent {
             let edge = D2D1_ROUNDED_RECT { rect: rect(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5), radiusX: th.radius, radiusY: th.radius };
-            rt.DrawRoundedRectangle(&edge, &b(0x3F3F3F)?, 1.0, None);
+            rt.DrawRoundedRectangle(&edge, &b(if risky { 0x7A3A34 } else { 0x3F3F3F })?, 1.0, None);
         }
         if st.keys && st.focus == i {
             let ring = D2D1_ROUNDED_RECT { rect: rect(r.left - 3.0, r.top - 3.0, r.right + 3.0, r.bottom + 3.0), radiusX: th.radius + 3.0, radiusY: th.radius + 3.0 };
@@ -411,7 +414,8 @@ Visual Studio Code";
     if keys.contains('m') {
         set_theme(MISTRAL); // the Mistral Code window's look
     }
-    let st = St { title: "Uninstall".into(), body: body.into(), buttons: vec!["Uninstall".into(), "Cancel".into()], default: 1, focus: 1, keys: keys.contains('k'), rt: Some(rt.clone()), dw: Some(dw), ..Default::default() };
+    let first = if keys.contains('d') { "Delete" } else { "Uninstall" }; // 'd': a button that deletes
+    let st = St { title: first.into(), body: body.into(), buttons: vec![first.into(), "Cancel".into()], default: 1, focus: 1, keys: keys.contains('k'), rt: Some(rt.clone()), dw: Some(dw), ..Default::default() };
     let dc = CreateCompatibleDC(None);
     let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -hh, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
     let mut bits = std::ptr::null_mut();

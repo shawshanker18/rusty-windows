@@ -5343,10 +5343,10 @@ fn agent_work(child: &str) -> Vec<(u8, String)> {
 
 /// The empty conversation's starting points: (icon, label, what goes in the box).
 const STARTERS: [(&str, &str, &str); 4] = [
-    ("search", "Explain this codebase", "Give me a tour of this codebase: what it does, how it is laid out, and where I should start reading."),
-    ("terminal", "Find and fix a bug", "Find the most likely bug in this project, show me the evidence, then fix it and check the fix."),
-    ("file-pen", "Write tests", "Write tests for the code that changed most recently here, following this project's conventions, and run them."),
-    ("diff", "Review my changes", "Review my uncommitted changes for bugs, missed cases and anything risky. Verify each finding before reporting it."),
+    ("search", "Brutal review", "/brutal-review "),
+    ("list", "Run agents side by side", "/orchestrate "),
+    ("file-pen", "Edit video or images", "/media-edit "),
+    ("clock", "Remember or recall", "/memory "),
 ];
 
 /// The app centres the column over the whole area right of the sidebar, unless that would run
